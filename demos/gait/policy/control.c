@@ -13,6 +13,15 @@ size_t hw_state_size(void)
     return sizeof(struct hw_state);
 }
 
+uint32_t hw_set_mode(struct hw_state *state, uint32_t mode)
+{
+    if (mode >= HW_MOTIONS) {
+        return 0;
+    }
+    state->mode = mode;
+    return hw_schedule(mode).frames;
+}
+
 static float smooth(float x)
 {
     x = clampf(x, 0.0f, 1.0f);
@@ -37,13 +46,14 @@ static void raise_ankle(double hip, double knee, double rise, float delta[3])
 static void adapt_step(struct hw_state *s, const struct hw_reference *ref,
                        const struct hw_input *input, struct hw_output *out, float pitch)
 {
-    if (s->tick < HW_STAND + HW_TRANSFER || s->tick >= HW_WALK_END - HW_TRANSFER) {
+    struct hw_schedule timing = hw_schedule(s->mode);
+    if (s->tick < HW_STAND + HW_TRANSFER || s->tick >= timing.end - HW_TRANSFER) {
         return;
     }
     int frame = s->tick - HW_STAND - HW_TRANSFER;
-    int step = frame / HW_STEP;
+    int step = frame / timing.ticks;
     int stance = step % 2;
-    float phase = (frame % HW_STEP) / (float)HW_STEP;
+    float phase = (frame % timing.ticks) / (float)timing.ticks;
     s->body_pitch += 0.18f * (pitch - s->body_pitch);
     s->pitch_rate += 0.18f * (input->gyro[1] - s->pitch_rate);
 
@@ -55,7 +65,7 @@ static void adapt_step(struct hw_state *s, const struct hw_reference *ref,
     }
     float target = s->sole_grade - clampf(s->sole_grade, -0.022f, 0.022f);
     s->grade += clampf(0.12f * (target - s->grade), -0.004f, 0.004f);
-    float fade = smooth((HW_STEPS + 0.95f - step - phase) / 0.80f);
+    float fade = smooth((timing.steps + 0.95f - step - phase) / 0.80f);
     float grade = s->grade * fade;
     float error = s->body_pitch - ref->pitch;
     /* Move the swing ankle under the predicted fall while keeping the foot parallel. */
@@ -96,12 +106,117 @@ static void adapt_step(struct hw_state *s, const struct hw_reference *ref,
     }
 }
 
+/* Level the range fan with the measured torso attitude. Discard returns from
+ * the moving legs and limit how fast a new surface can change the command. */
+static float look_ahead(struct hw_state *s, const struct hw_input *in, float pitch)
+{
+    if (in->range_us != s->range_us) {
+        float x[4], z[4];
+        s->range_us = in->range_us;
+        for (int i = 0; i < 4; ++i) {
+            float angle = (-4 + 13 * i) * 0.017453293f - pitch + 0.003f * in->gyro[1];
+            x[i] = in->range_mm[i] * (float)sin(angle);
+            z[i] = -in->range_mm[i] * (float)cos(angle);
+        }
+        float near = (z[2] - z[0]) / fmaxf(150, x[2] - x[0]);
+        float far = (z[3] - z[1]) / fmaxf(180, x[3] - x[1]);
+        if (z[1] < -460 && z[1] > -720 && z[3] < -425 && z[3] > -720 && fabsf(far) < 0.22f) {
+            if (!(z[0] < -460 && z[0] > -720 && z[2] < -440 && z[2] > -720 &&
+                  fabsf(near - far) < 0.102f)) {
+                near = far;
+            }
+            s->near_grade += 0.34f * (near - s->near_grade);
+            s->far_grade += 0.34f * (far - s->far_grade);
+        } else {
+            s->near_grade *= 0.90f;
+            s->far_grade *= 0.90f;
+        }
+    }
+    float slope = s->near_grade + 0.55f * (s->far_grade - s->near_grade);
+    float aim = slope - clampf(slope, -0.030f, 0.030f);
+    s->preview_grade += clampf(0.14f * (aim - s->preview_grade), -0.0025f, 0.0025f);
+    return s->preview_grade < 0.0f ? 0.5f * s->preview_grade : s->preview_grade;
+}
+
+static void running_feedback(struct hw_state *s, const struct hw_reference *ref,
+                             const struct hw_input *in, struct hw_output *out,
+                             struct hw_schedule timing, float pitch)
+{
+    int f = (int)s->tick - HW_STAND - HW_TRANSFER;
+    float t = f / (float)timing.ticks;
+    float phase = t - floorf(t);
+    int stance = f >= 0 ? (f / timing.ticks) % 2 : 0;
+    float fade = smooth((t + 0.5f) / 0.68f) * smooth((timing.steps + 1.5f - t) / 0.68f);
+    float error = s->body_pitch - ref->pitch;
+    float grade = fade * look_ahead(s, in, pitch);
+    float velocity = 0.30f * HW_HZ * (grade - s->preview_offset);
+    s->preview_offset = grade;
+
+    /* Compare pelvis travel relative to the supporting ankle with the previous
+     * reference sample, accounting for one control period of sensor latency. */
+    if (phase >= 0.25f && phase <= 0.72f) {
+        int j = 6 * stance + 2;
+        const struct hw_reference *previous = ref - 1;
+        float hip = in->q[j] + pitch;
+        float target = previous->q[j] + previous->pitch;
+        float dx = (float)(0.15 * (sin(hip) - sin(target)) +
+                           0.16 * (sin(hip + in->q[j + 1]) - sin(target + previous->q[j + 1])));
+        s->stance_error += 0.11f * (clampf(dx, -0.125f, 0.125f) - s->stance_error);
+    }
+    float excess = s->stance_error - clampf(s->stance_error, -0.012f, 0.012f);
+    float catch_up = clampf(-1.6f * excess, -0.16f, 0.16f);
+    for (int side = 0; side < 2; ++side) {
+        int j = 6 * side + 2;
+        float load = side ? 1.0f - ref->left_load : ref->left_load;
+        float weight = load * fade;
+        out->q[j] += weight * (0.12f * error + 0.018f * s->pitch_rate);
+        out->q[j + 2] += weight * (0.12f * error + 0.006f * s->pitch_rate);
+
+        out->q[j] -= 0.18f * grade;
+        out->q[j + 2] -= 0.10f * grade;
+        out->dq[j] -= 0.18f * velocity;
+        out->dq[j + 2] -= 0.10f * velocity;
+        float transfer = side == stance ? smooth(1.0f - phase / 0.6f)
+                                        : smooth((phase - 0.70f) / 0.30f);
+        float shift = fade * (1.0f - load + 0.15f * load * transfer) * catch_up;
+        out->q[j] += shift;
+        out->q[j + 2] -= shift;
+        /* Keep the toe clear during forward swing without lifting the heel at landing. */
+        float u = side != stance ? phase : (phase < 0.5f ? phase + 1 : phase - 1);
+        float toe = -0.030f * fade * smooth((u - 0.13f) / 0.28f) * smooth((0.78f - u) / 0.24f);
+        out->q[j + 2] += toe;
+        out->dq[j + 2] += 0.60f * HW_HZ * (toe - s->toe_offset[side]);
+        s->toe_offset[side] = toe;
+    }
+}
+
+static void lateral_recovery(struct hw_state *s, const struct hw_reference *ref,
+                             struct hw_output *out, struct hw_schedule timing, float roll)
+{
+    float t = ((int)s->tick - HW_STAND - HW_TRANSFER) / (float)timing.ticks;
+    float fade = smooth((t + 0.5f) / 0.68f) * smooth((timing.steps + 1.5f - t) / 0.68f);
+    s->body_roll += 0.15f * (roll - s->body_roll);
+    float predicted = s->body_roll + 0.12f * s->roll_rate;
+    float excursion = predicted - clampf(predicted, -0.060f, 0.060f);
+    float target = clampf(-0.65f * excursion, -0.16f, 0.16f);
+    s->lateral_step += 0.16f * (target - s->lateral_step);
+    for (int side = 0; side < 2; ++side) {
+        float load = side ? 1.0f - ref->left_load : ref->left_load;
+        s->held_roll[side] = load < 0.25f ? s->lateral_step : 0.95f * s->held_roll[side];
+        float shift = fade * s->held_roll[side];
+        out->q[6 * side] += 0.70710678f * shift;
+        out->q[6 * side + 1] += 0.70710678f * shift;
+        out->q[6 * side + 5] -= shift;
+    }
+}
+
 void hw_control(struct hw_state *state, const struct hw_reference *plan,
                 const struct hw_input *input, struct hw_output *output)
 {
     const float dt = 1.0f / HW_HZ;
     state->tick = input->elapsed_us / (1000000 / HW_HZ);
-    uint32_t idx = state->tick < HW_FRAMES ? state->tick : HW_FRAMES - 1;
+    struct hw_schedule timing = hw_schedule(state->mode);
+    uint32_t idx = state->tick < timing.frames ? state->tick : timing.frames - 1;
     const struct hw_reference *target = &plan[idx];
 
     memcpy(output->q, target->q, sizeof(output->q));
@@ -113,9 +228,9 @@ void hw_control(struct hw_state *state, const struct hw_reference *plan,
     float x = input->quat[1];
     float y = input->quat[2];
     float z = input->quat[3];
-    float roll = atan2f(2.0f * (w * x + y * z), 1.0f - 2.0f * (x * x + y * y));
+    float roll = (float)atan2(2.0f * (w * x + y * z), 1.0f - 2.0f * (x * x + y * y));
     float pitch = (float)asin(clampf(2.0f * (w * y - z * x), -1.0f, 1.0f));
-    float yaw = atan2f(2.0f * (w * z + x * y), 1.0f - 2.0f * (y * y + z * z));
+    float yaw = (float)atan2(2.0f * (w * z + x * y), 1.0f - 2.0f * (y * y + z * z));
 
     /* A six axis IMU has no absolute heading. Acquire the local forward direction
      * after both feet have settled, before weight transfer begins. */
@@ -155,10 +270,10 @@ void hw_control(struct hw_state *state, const struct hw_reference *plan,
                      clampf(1.0f - target->left_load, 0.0f, 1.0f)};
     /* Maintain lateral damping through the last transfer onto level ground. */
     float damping = 0.0f;
-    if (idx >= HW_STAND && idx < HW_WALK_END + HW_HZ) {
+    if (idx >= HW_STAND && idx < timing.end + HW_HZ) {
         state->roll_rate += 0.18f * (droll - state->roll_rate);
         damping = smooth((idx - HW_STAND) / 60.0f) *
-                  smooth((HW_WALK_END + HW_HZ - idx) / 120.0f);
+                  smooth((timing.end + HW_HZ - idx) / 120.0f);
     }
 
     for (int side = 0; side < 2; ++side) {
@@ -177,4 +292,19 @@ void hw_control(struct hw_state *state, const struct hw_reference *plan,
         output->q[b + 5] += damping * w_st * clampf(0.065f * state->roll_rate, -0.12f, 0.12f);
     }
     adapt_step(state, target, input, output, pitch);
+    if (idx >= HW_STAND && idx < timing.end) {
+        if (state->mode == HW_RUN || state->mode == HW_TRACK_RUN) {
+            running_feedback(state, target, input, output, timing, pitch);
+        } else if (state->mode == HW_TRACK_WALK) {
+            lateral_recovery(state, target, output, timing, roll);
+        }
+    }
+    /* Leave room for servo tracking error inside the mechanical ankle limits. */
+    for (int j = 4; j < 12; j += 6) {
+        float angle = clampf(output->q[j], -0.765f, 0.765f);
+        if (angle != output->q[j] && angle * output->dq[j] > 0) {
+            output->dq[j] = 0;
+        }
+        output->q[j] = angle;
+    }
 }

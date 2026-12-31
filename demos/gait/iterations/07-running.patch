@@ -1,0 +1,585 @@
+diff --git v6/control.c range/control.c
+index fa27f56..4d51dd5 100644
+--- v6/control.c
++++ range/control.c
+@@ -13,6 +13,15 @@ size_t hw_state_size(void)
+     return sizeof(struct hw_state);
+ }
+
++uint32_t hw_set_mode(struct hw_state *state, uint32_t mode)
++{
++    if (mode >= HW_MOTIONS) {
++        return 0;
++    }
++    state->mode = mode;
++    return hw_schedule(mode).frames;
++}
++
+ static float smooth(float x)
+ {
+     x = clampf(x, 0.0f, 1.0f);
+@@ -37,13 +46,14 @@ static void raise_ankle(double hip, double knee, double rise, float delta[3])
+ static void adapt_step(struct hw_state *s, const struct hw_reference *ref,
+                        const struct hw_input *input, struct hw_output *out, float pitch)
+ {
+-    if (s->tick < HW_STAND + HW_TRANSFER || s->tick >= HW_WALK_END - HW_TRANSFER) {
++    struct hw_schedule timing = hw_schedule(s->mode);
++    if (s->tick < HW_STAND + HW_TRANSFER || s->tick >= timing.end - HW_TRANSFER) {
+         return;
+     }
+     int frame = s->tick - HW_STAND - HW_TRANSFER;
+-    int step = frame / HW_STEP;
++    int step = frame / timing.ticks;
+     int stance = step % 2;
+-    float phase = (frame % HW_STEP) / (float)HW_STEP;
++    float phase = (frame % timing.ticks) / (float)timing.ticks;
+     s->body_pitch += 0.18f * (pitch - s->body_pitch);
+     s->pitch_rate += 0.18f * (input->gyro[1] - s->pitch_rate);
+
+@@ -55,7 +65,7 @@ static void adapt_step(struct hw_state *s, const struct hw_reference *ref,
+     }
+     float target = s->sole_grade - clampf(s->sole_grade, -0.022f, 0.022f);
+     s->grade += clampf(0.12f * (target - s->grade), -0.004f, 0.004f);
+-    float fade = smooth((HW_STEPS + 0.95f - step - phase) / 0.80f);
++    float fade = smooth((timing.steps + 0.95f - step - phase) / 0.80f);
+     float grade = s->grade * fade;
+     float error = s->body_pitch - ref->pitch;
+     /* Move the swing ankle under the predicted fall while keeping the foot parallel. */
+@@ -96,12 +106,68 @@ static void adapt_step(struct hw_state *s, const struct hw_reference *ref,
+     }
+ }
+
++/* Level the range fan with the measured torso attitude. Discard returns from
++ * the moving legs and limit how fast a new surface can change the command. */
++static float look_ahead(struct hw_state *s, const struct hw_input *in, float pitch)
++{
++    if (in->range_us != s->range_us) {
++        float x[4], z[4];
++        s->range_us = in->range_us;
++        for (int i = 0; i < 4; ++i) {
++            float angle = (-4 + 13 * i) * 0.017453293f - pitch + 0.003f * in->gyro[1];
++            x[i] = in->range_mm[i] * sinf(angle);
++            z[i] = -in->range_mm[i] * cosf(angle);
++        }
++        float near = (z[2] - z[0]) / fmaxf(150, x[2] - x[0]);
++        float far = (z[3] - z[1]) / fmaxf(180, x[3] - x[1]);
++        if (z[1] < -460 && z[1] > -720 && z[3] < -425 && z[3] > -720 && fabsf(far) < 0.22f) {
++            if (!(z[0] < -460 && z[0] > -720 && z[2] < -440 && z[2] > -720 &&
++                  fabsf(near - far) < 0.102f)) {
++                near = far;
++            }
++            s->near_grade += 0.34f * (near - s->near_grade);
++            s->far_grade += 0.34f * (far - s->far_grade);
++        } else {
++            s->near_grade *= 0.90f;
++            s->far_grade *= 0.90f;
++        }
++    }
++    float slope = s->near_grade + 0.55f * (s->far_grade - s->near_grade);
++    float aim = slope - clampf(slope, -0.030f, 0.030f);
++    s->preview_grade += clampf(0.14f * (aim - s->preview_grade), -0.0025f, 0.0025f);
++    return s->preview_grade < 0.0f ? 0.5f * s->preview_grade : s->preview_grade;
++}
++
++static void running_feedback(struct hw_state *s, const struct hw_reference *ref,
++                             struct hw_output *out, struct hw_schedule timing, float preview)
++{
++    int f = (int)s->tick - HW_STAND - HW_TRANSFER;
++    float t = f / (float)timing.ticks;
++    float fade = smooth((t + 0.5f) / 0.68f) * smooth((timing.steps + 1.5f - t) / 0.68f);
++    float error = s->body_pitch - ref->pitch;
++    float grade = fade * preview;
++    float velocity = 0.30f * HW_HZ * (grade - s->preview_offset);
++    s->preview_offset = grade;
++    for (int side = 0; side < 2; ++side) {
++        int j = 6 * side + 2;
++        float weight = (side ? 1.0f - ref->left_load : ref->left_load) * fade;
++        out->q[j] += weight * (0.12f * error + 0.018f * s->pitch_rate);
++        out->q[j + 2] += weight * (0.12f * error + 0.006f * s->pitch_rate);
++
++        out->q[j] -= 0.18f * grade;
++        out->q[j + 2] -= 0.10f * grade;
++        out->dq[j] -= 0.18f * velocity;
++        out->dq[j + 2] -= 0.10f * velocity;
++    }
++}
++
+ void hw_control(struct hw_state *state, const struct hw_reference *plan,
+                 const struct hw_input *input, struct hw_output *output)
+ {
+     const float dt = 1.0f / HW_HZ;
+     state->tick = input->elapsed_us / (1000000 / HW_HZ);
+-    uint32_t idx = state->tick < HW_FRAMES ? state->tick : HW_FRAMES - 1;
++    struct hw_schedule timing = hw_schedule(state->mode);
++    uint32_t idx = state->tick < timing.frames ? state->tick : timing.frames - 1;
+     const struct hw_reference *target = &plan[idx];
+
+     memcpy(output->q, target->q, sizeof(output->q));
+@@ -155,10 +221,10 @@ void hw_control(struct hw_state *state, const struct hw_reference *plan,
+                      clampf(1.0f - target->left_load, 0.0f, 1.0f)};
+     /* Maintain lateral damping through the last transfer onto level ground. */
+     float damping = 0.0f;
+-    if (idx >= HW_STAND && idx < HW_WALK_END + HW_HZ) {
++    if (idx >= HW_STAND && idx < timing.end + HW_HZ) {
+         state->roll_rate += 0.18f * (droll - state->roll_rate);
+         damping = smooth((idx - HW_STAND) / 60.0f) *
+-                  smooth((HW_WALK_END + HW_HZ - idx) / 120.0f);
++                  smooth((timing.end + HW_HZ - idx) / 120.0f);
+     }
+
+     for (int side = 0; side < 2; ++side) {
+@@ -177,4 +243,8 @@ void hw_control(struct hw_state *state, const struct hw_reference *plan,
+         output->q[b + 5] += damping * w_st * clampf(0.065f * state->roll_rate, -0.12f, 0.12f);
+     }
+     adapt_step(state, target, input, output, pitch);
++    if ((state->mode == HW_RUN || state->mode == HW_TRACK_RUN) &&
++        idx >= HW_STAND && idx < timing.end) {
++        running_feedback(state, target, output, timing, look_ahead(state, input, pitch));
++    }
+ }
+diff --git v6/preview.c range/preview.c
+index a638963..81cfc8d 100644
+--- v6/preview.c
++++ range/preview.c
+@@ -6,7 +6,9 @@
+ #include <mujoco/mujoco.h>
+ #include "walk.h"
+
+-enum { NQ = 29, NV = 28, LAST = HW_FRAMES - 1 };
++enum { NQ = 29, NV = 28 };
++static struct hw_schedule timing;
++static int last;
+ static const double dt = 1.0 / HW_HZ;
+ static const double stride = 0.192;
+ static const double half_width = 0.057;
+@@ -22,8 +24,8 @@ struct pose {
+     double cop[2], error[2], load;
+ };
+
+-static struct pose path[HW_FRAMES];
+-static struct hw_reference reference[HW_FRAMES];
++static struct pose path[HW_MAX_FRAMES];
++static struct hw_reference reference[HW_MAX_FRAMES];
+ static int sole[2], axis[HW_AXES];
+
+ static double clip(double value, double low, double high)
+@@ -79,17 +81,17 @@ static void targets(int i)
+ {
+     struct pose *p = path + i;
+     struct hw_reference *ref = reference + i;
+-    double t = (i - HW_STAND - HW_TRANSFER) / (double)HW_STEP;
+-    int k = (int)clip(floor(t), 0, HW_STEPS);
++    double t = (i - HW_STAND - HW_TRANSFER) / (double)timing.ticks;
++    int k = (int)clip(floor(t), 0, timing.steps);
+     double phase = clip(t - k, 0, 1);
+     int stance = k % 2;
+     int sw = 1 - stance;
+-    double envelope = smooth(t + 1) * smooth(HW_STEPS + 2 - t);
+-    double walk_env = smooth((t + 0.7) / 0.7) * smooth((HW_STEPS + 1.7 - t) / 0.7);
++    double envelope = smooth(t + 1) * smooth(timing.steps + 2 - t);
++    double walk_env = smooth((t + 0.7) / 0.7) * smooth((timing.steps + 1.7 - t) / 0.7);
+     const double ds = 0.040;
+     double u = clip((phase - ds) / (1.0 - 2.0 * ds), 0, 1);
+     double before = k ? (k - 1) * stride : 0;
+-    double after = k < HW_STEPS ? (k + 1) * stride : k * stride;
++    double after = k < timing.steps ? (k + 1) * stride : k * stride;
+
+     /* Extend weight transfer beyond the geometric contact crossover. */
+     const double transfer = 0.092;
+@@ -97,8 +99,8 @@ static void targets(int i)
+     if (k == 0 && phase < transfer) {
+         left = 0.5 + 0.5 * smooth((t + 0.6) / (0.6 + transfer));
+     }
+-    if (k == HW_STEPS && phase > 1 - transfer) {
+-        left = 0.5 + 0.5 * smooth((HW_STEPS + 1.6 - t) / (0.6 + transfer));
++    if (k == timing.steps && phase > 1 - transfer) {
++        left = 0.5 + 0.5 * smooth((timing.steps + 1.6 - t) / (0.6 + transfer));
+     }
+     p->load = stance ? 1 - left : left;
+
+@@ -115,7 +117,7 @@ static void targets(int i)
+     double st_pitch = 0.0;
+     if (k > 0 && phase < hs_tail) {
+         st_pitch = hs_angle * (1.0 - smooth((ds + phase) / hs_span));
+-    } else if (k < HW_STEPS && phase > to_start) {
++    } else if (k < timing.steps && phase > to_start) {
+         st_pitch = gain * smooth(liftoff * (phase - to_start) / to_span);
+     }
+
+@@ -126,7 +128,7 @@ static void targets(int i)
+     double sw_xz[2] = {before + 0.036, 0.0};
+     if (t < 0.0) {
+         place_rocker(before + 0.036, 0.0, sw_xz);
+-    } else if (t > HW_STEPS + 1.0) {
++    } else if (t > timing.steps + 1.0) {
+         place_rocker(after + 0.036, 0.0, sw_xz);
+     } else if (phase <= ds) {
+         if (k > 0) {
+@@ -136,7 +138,7 @@ static void targets(int i)
+             place_rocker(before + 0.036, 0.0, sw_xz);
+         }
+     } else if (phase >= 1.0 - ds) {
+-        if (k < HW_STEPS) {
++        if (k < timing.steps) {
+             sw_pitch = hs_angle * (1.0 - smooth((phase - (1.0 - ds)) / hs_span));
+             place_rocker(after + 0.036, sw_pitch, sw_xz);
+         } else {
+@@ -144,14 +146,14 @@ static void targets(int i)
+         }
+     } else {
+         double th0 = (k > 0) ? to_angle : 0.0;
+-        double th1 = (k < HW_STEPS) ? hs_angle : 0.0;
++        double th1 = (k < timing.steps) ? hs_angle : 0.0;
+         double s0[2], s1[2], a0[2], a1[2];
+         place_rocker(before + 0.036, th0, s0);
+         place_rocker(after + 0.036, th1, s1);
+         ankle_from_sole(s0[0], s0[1], th0, a0);
+         ankle_from_sole(s1[0], s1[1], th1, a1);
+
+-        double full = k > 0 && k < HW_STEPS ? 1.0 : 0.32;
++        double full = k > 0 && k < timing.steps ? 1.0 : 0.32;
+         double v = 1.0 - u;
+         double slope = k > 0 ? gain * 30 * pow(liftoff, 3) * pow(1 - liftoff, 2) *
+                                   (1 - 2 * ds) / to_span : 0;
+@@ -166,7 +168,8 @@ static void targets(int i)
+         double ax = a0[0] + (a1[0] - a0[0]) * smooth(ux) + a0[1] * tangent;
+         double arch = pow(sin(pi * u), 2);
+         ax -= arch * full * 0.004 * (1 - u);
+-        double az = min_ankle_z(sw_pitch, 0.015 * arch) + 0.011 * pow(arch, 0.65);
++        double clearance = timing.steps == HW_TRACK_STEPS ? 0.022 : 0.011;
++        double az = min_ankle_z(sw_pitch, 0.015 * arch) + clearance * pow(arch, 0.65);
+         sole_from_ankle(ax, az, sw_pitch, sw_xz);
+     }
+
+@@ -217,6 +220,90 @@ static void targets(int i)
+     }
+ }
+
++/* Overlapping swings leave time for both feet to clear the ground. */
++static void flight_foot(struct pose *p, int step, double time)
++{
++    const double spacing = 0.190, lead = 0.21;
++    int side = 1 - (step & 1);
++    double begin = step ? step - lead : 0;
++    double end = step < timing.steps ? step + 1 + lead : step + 1;
++    double u = clip((time - begin) / (end - begin), 0, 1);
++    double arch = sin(pi * u) * sin(pi * u);
++    double x0 = fmax(0, step - 1) * spacing;
++    double x1 = fmin(timing.steps, step + 1) * spacing;
++    double amp = step == 0 || step == timing.steps ? 0.55 : 1.0;
++    double angle = amp * arch * (0.25 * sin(2 * pi * u) + 0.20);
++    double ax = x0 + (x1 - x0) * smooth(u);
++    double az = 0.100 + amp * (0.037 * arch + 0.021 * 4 * arch * (1 - arch));
++    az = fmax(az, min_ankle_z(angle, 0.0) + 0.008 * amp * arch);
++    double sole_xz[2];
++    sole_from_ankle(ax, az, angle, sole_xz);
++    p->foot[side][0] = sole_xz[0];
++    p->foot[side][1] = side ? -0.050 : 0.050;
++    p->foot[side][2] = sole_xz[1];
++    p->foot_pitch[side] = angle;
++}
++
++static void running_targets(int i)
++{
++    struct pose *p = path + i;
++    struct hw_reference *ref = reference + i;
++    const double spacing = 0.190, transfer = 0.115;
++    double t = (i - HW_STAND - HW_TRANSFER) / (double)timing.ticks;
++    int k = (int)clip(floor(t), 0, timing.steps);
++    double phase = clip(t - k, 0, 1);
++    int stance = k & 1;
++    double env = smooth((t + 0.75) / 0.84) * smooth((timing.steps + 1.75 - t) / 0.84);
++    double bounce = smooth(t) * smooth(timing.steps + 1 - t);
++    double arms = smooth(t + 1) * smooth(timing.steps + 2 - t);
++    p->foot[stance][0] = spacing * k + 0.036;
++    p->foot[stance][1] = stance ? -0.050 : 0.050;
++    if (phase < 0.5 && k > 0) {
++        flight_foot(p, k - 1, t);
++    } else if (phase >= 0.5 && k < timing.steps) {
++        flight_foot(p, k + 1, t);
++    }
++    flight_foot(p, k, t);
++    double load = smooth(0.5 + phase / (2 * transfer)) *
++                  smooth(0.5 + (1 - phase) / (2 * transfer));
++    if (k == 0 && phase < transfer) {
++        load = 0.5 + 0.5 * smooth((t + 0.75) / (0.75 + transfer));
++    }
++    if (k == timing.steps && phase > 1 - transfer) {
++        load = 0.5 + 0.5 * smooth((timing.steps + 1.75 - t) / (0.75 + transfer));
++    }
++    p->load = stance ? 1 - load : load;
++    double offset = 0.025 * (smooth(phase) - 0.5);
++    double st_x = spacing * k + 0.020 + offset;
++    double sw_x = spacing * (phase < 0.5 ? k - 1 : k + 1) + 0.020 +
++                  0.025 * (phase < 0.5 ? 0.5 : -0.5);
++    if ((k == 0 && phase < 0.5) || (k == timing.steps && phase > 0.5)) {
++        sw_x = st_x;
++    }
++    p->cop[0] = load * st_x + (1 - load) * sw_x + (1 - env) * (-0.010 - offset);
++    p->cop[1] = (2 * p->load - 1) * 0.045;
++
++    /* Compress during support and extend before toe off. */
++    double pitch = 0.035 + env * 0.030;
++    double h = 0.396 + 0.017 * (cos(2 * pi * t) - 1 + 0.055 * (cos(4 * pi * t) - 1));
++    p->q[2] = 0.4096 + (0.396 - 0.4096) * env + bounce * (h - 0.396);
++    p->q[3] = cos(0.5 * pitch);
++    p->q[5] = sin(0.5 * pitch);
++    ref->pitch = (float)pitch;
++    ref->left_load = (float)p->load;
++    for (int side = 0; side < 2; ++side) {
++        double sign = side ? -1 : 1;
++        double *arm = p->q + 7 + 5 * side;
++        double *leg = p->q + 17 + 6 * side;
++        arm[0] = sign * (0.035 + env * 0.22) + 0.235 * cos(pi * t) * arms;
++        arm[1] = -sign * 0.155;
++        arm[3] = sign * (0.29 + 0.72 * env);
++        leg[2] = -0.15;
++        leg[3] = 0.30;
++        leg[4] = -0.17;
++    }
++}
++
+ /* Track both sole poses with target foot pitch using damped 6-axis Jacobian. */
+ static double inverse_kinematics(const mjModel *m, mjData *d, struct pose *p)
+ {
+@@ -289,7 +376,7 @@ static void inverse_dynamics(const mjModel *m, mjData *d, int i)
+     double prev[NV], next[NV], tau[NV], moment[3];
+     mju_copy(d->qpos, p->q, NQ);
+     mj_differentiatePos(m, prev, dt, path[i ? i - 1 : 0].q, p->q);
+-    mj_differentiatePos(m, next, dt, p->q, path[i < LAST ? i + 1 : LAST].q);
++    mj_differentiatePos(m, next, dt, p->q, path[i < last ? i + 1 : last].q);
+     for (int j = 0; j < NV; ++j) {
+         d->qvel[j] = (prev[j] + next[j]) * 0.5;
+         d->qacc[j] = (next[j] - prev[j]) / dt;
+@@ -331,10 +418,10 @@ static void inverse_dynamics(const mjModel *m, mjData *d, int i)
+ /* Invert the linear pendulum operator for an entire finite walk, including stops. */
+ static void correct_pelvis(int axis_index)
+ {
+-    double diagonal[HW_FRAMES], delta[HW_FRAMES];
++    double diagonal[HW_MAX_FRAMES], delta[HW_MAX_FRAMES];
+     const double lambda = 0.45 / (9.81 * dt * dt);
+-    for (int i = 0; i <= LAST; ++i) {
+-        double denom = 1 + (i == 0 || i == LAST ? 1 : 2) * lambda;
++    for (int i = 0; i <= last; ++i) {
++        double denom = 1 + (i == 0 || i == last ? 1 : 2) * lambda;
+         double b = path[i].error[axis_index];
+         if (i > 0) {
+             denom -= lambda * diagonal[i - 1];
+@@ -343,8 +430,8 @@ static void correct_pelvis(int axis_index)
+         diagonal[i] = lambda / denom;
+         delta[i] = b / denom;
+     }
+-    for (int i = LAST; i >= 0; --i) {
+-        if (i < LAST) {
++    for (int i = last; i >= 0; --i) {
++        if (i < last) {
+             delta[i] += diagonal[i] * delta[i + 1];
+         }
+         path[i].q[axis_index] += delta[i] * 0.65;
+@@ -352,11 +439,11 @@ static void correct_pelvis(int axis_index)
+ }
+
+ /* Cap walking pelvis height along the straight-leg compass arc while keeping standing straight. */
+-static void adjust_pelvis_z(const double z_nominal[HW_FRAMES])
++static void adjust_pelvis_z(const double z_nominal[HW_MAX_FRAMES])
+ {
+     const double eps = 0.00048;
+-    double bounds[HW_FRAMES];
+-    for (int i = 0; i <= LAST; ++i) {
++    double bounds[HW_MAX_FRAMES];
++    for (int i = 0; i <= last; ++i) {
+         struct pose *p = path + i;
+         double z_lim = z_nominal[i];
+         for (int side = 0; side < 2; ++side) {
+@@ -375,22 +462,22 @@ static void adjust_pelvis_z(const double z_nominal[HW_FRAMES])
+         bounds[i] = z_lim + 0.00020;
+     }
+     for (int sm = 0; sm < 60; ++sm) {
+-        double tmp[HW_FRAMES];
++        double tmp[HW_MAX_FRAMES];
+         tmp[0] = path[0].q[2];
+-        tmp[LAST] = path[LAST].q[2];
+-        for (int i = 1; i < LAST; ++i) {
++        tmp[last] = path[last].q[2];
++        for (int i = 1; i < last; ++i) {
+             tmp[i] = 0.25 * path[i - 1].q[2] + 0.50 * path[i].q[2] + 0.25 * path[i + 1].q[2];
+         }
+-        for (int i = 1; i < LAST; ++i) {
++        for (int i = 1; i < last; ++i) {
+             path[i].q[2] = tmp[i];
+         }
+     }
+     /* Spread corrections in time to avoid impulses when the limiting leg changes. */
+-    for (int i = 0; i <= LAST; ++i) {
++    for (int i = 0; i <= last; ++i) {
+         double excess = path[i].q[2] - bounds[i];
+         if (excess > 0) {
+             for (int j = i - 36; j <= i + 36; ++j) {
+-                if (j >= 0 && j <= LAST) {
++                if (j >= 0 && j <= last) {
+                     path[j].q[2] -= excess * exp(-(j-i) * (j-i) / 128.0);
+                 }
+             }
+@@ -400,10 +487,15 @@ static void adjust_pelvis_z(const double z_nominal[HW_FRAMES])
+
+ int main(int argc, char **argv)
+ {
+-    if (argc != 3) {
+-        fprintf(stderr, "Usage: preview scene.xml reference.bin\n");
++    if (argc != 4 || strlen(argv[3]) != 1 || argv[3][0] < '0' ||
++        argv[3][0] >= '0' + HW_MOTIONS) {
++        fprintf(stderr, "Usage: preview scene.xml reference.bin mode\n");
+         return 2;
+     }
++    int mode = argv[3][0] - '0';
++    int running = mode == HW_RUN || mode == HW_TRACK_RUN;
++    timing = hw_schedule(mode);
++    last = (int)timing.frames - 1;
+     char error[1024];
+     mjModel *m = mj_loadXML(argv[1], NULL, error, sizeof(error));
+     if (!m || m->nq != NQ || m->nv != NV || m->nu != HW_AXES) {
+@@ -420,9 +512,13 @@ int main(int argc, char **argv)
+     for (int j = 0; j < HW_AXES; ++j) {
+         axis[j] = 6 + (j + 10) % HW_AXES;
+     }
+-    static double z_nominal[HW_FRAMES];
+-    for (int i = 0; i <= LAST; ++i) {
+-        targets(i);
++    static double z_nominal[HW_MAX_FRAMES];
++    for (int i = 0; i <= last; ++i) {
++        if (running) {
++            running_targets(i);
++        } else {
++            targets(i);
++        }
+         z_nominal[i] = path[i].q[2];
+         path[i].error[1] = path[i].cop[1];
+         path[i].error[0] = path[i].cop[0] / 0.65;
+@@ -430,10 +526,11 @@ int main(int argc, char **argv)
+     correct_pelvis(0);
+     correct_pelvis(1);
+     adjust_pelvis_z(z_nominal);
+-    for (int pass = 0; pass < 16; ++pass) {
++    int passes = running ? 9 : 16;
++    for (int pass = 0; pass < passes; ++pass) {
+         double ik = 0, zmp = 0;
+         int bad = 0;
+-        for (int i = 0; i <= LAST; ++i) {
++        for (int i = 0; i <= last; ++i) {
+             if (pass == 0 && i > 0) {
+                 memcpy(path[i].q + 17, path[i - 1].q + 17, 12 * sizeof(double));
+             }
+@@ -443,7 +540,7 @@ int main(int argc, char **argv)
+                 bad = i;
+             }
+         }
+-        for (int i = 0; i <= LAST; ++i) {
++        for (int i = 0; i <= last; ++i) {
+             inverse_dynamics(m, d, i);
+             zmp = fmax(zmp, mju_norm(path[i].error, 2));
+         }
+@@ -456,7 +553,7 @@ int main(int argc, char **argv)
+                     p->foot[1][2], p->foot_pitch[1]);
+             return 1;
+         }
+-        if (pass < 15) {
++        if (pass < passes - 1) {
+             correct_pelvis(0);
+             correct_pelvis(1);
+             if (pass < 7) {
+@@ -464,7 +561,7 @@ int main(int argc, char **argv)
+             }
+         }
+     }
+-    for (int i = 0; i <= LAST; ++i) {
++    for (int i = 0; i <= last; ++i) {
+         for (int a = 0; a < HW_AXES; ++a) {
+             int j = m->dof_jntid[axis[a]];
+             double q = reference[i].q[a];
+@@ -480,7 +577,8 @@ int main(int argc, char **argv)
+     mj_deleteData(d);
+     mj_deleteModel(m);
+     FILE *out = fopen(argv[2], "wb");
+-    if (!out || fwrite(reference, sizeof(reference), 1, out) != 1 || fclose(out)) {
++    if (!out || fwrite(reference, sizeof(*reference), timing.frames, out) != timing.frames ||
++        fclose(out)) {
+         perror("reference");
+         return 1;
+     }
+diff --git v6/walk.h range/walk.h
+index 3929bd5..967dcf6 100644
+--- v6/walk.h
++++ range/walk.h
+@@ -8,13 +8,38 @@ enum {
+     HW_AXES = 22,
+     HW_HZ = 250,
+     HW_STAND = 2 * HW_HZ,
+-    HW_STEP = 101,
+-    HW_STEPS = 28,
+     HW_TRANSFER = 64,
+-    HW_WALK_END = HW_STAND + 2 * HW_TRANSFER + (HW_STEPS + 1) * HW_STEP,
+-    HW_FRAMES = HW_WALK_END + 4 * HW_HZ + 1,
++    HW_WALK = 0,
++    HW_RUN = 1,
++    HW_TRACK_WALK = 2,
++    HW_TRACK_RUN = 3,
++    HW_MOTIONS = 4,
++    HW_TRACK_STEPS = 96,
++    HW_WALK_TICKS = 101,
++    HW_RUN_TICKS = 67,
++    HW_MAX_FRAMES = HW_STAND + 2 * HW_TRANSFER + (HW_TRACK_STEPS + 1) * HW_WALK_TICKS +
++                    4 * HW_HZ + 1,
+ };
+
++#define HW_MOTION_API 1
++#define HW_RANGE_API 1
++
++struct hw_schedule {
++    int ticks;
++    int steps;
++    uint32_t end;
++    uint32_t frames;
++};
++
++static inline struct hw_schedule hw_schedule(unsigned int mode)
++{
++    int run = mode == HW_RUN || mode == HW_TRACK_RUN;
++    int ticks = run ? HW_RUN_TICKS : HW_WALK_TICKS;
++    int steps = mode >= HW_TRACK_WALK ? HW_TRACK_STEPS : (run ? 30 : 28);
++    uint32_t end = HW_STAND + 2 * HW_TRANSFER + (steps + 1) * ticks;
++    return (struct hw_schedule){ticks, steps, end, end + 4 * HW_HZ + 1};
++}
++
+ /* Joint order is left leg, right leg, left arm, right arm. All units are SI. */
+ struct hw_reference {
+     float q[HW_AXES];
+@@ -35,6 +60,8 @@ struct hw_input {
+     float accel[3];
+     float voltage;
+     uint32_t elapsed_us;
++    uint16_t range_mm[4];
++    uint32_t range_us;
+ };
+
+ struct hw_output {
+@@ -45,6 +72,7 @@ struct hw_output {
+
+ struct hw_state {
+     uint32_t tick;
++    uint32_t mode;
+     float roll_i;
+     float pitch_i;
+     float yaw_i;
+@@ -55,8 +83,12 @@ struct hw_state {
+     float sole_grade;
+     float grade;
+     float leg_offset[2][3];
++    uint32_t range_us;
++    float near_grade, far_grade, preview_grade;
++    float preview_offset;
+ };
+
++uint32_t hw_set_mode(struct hw_state *state, uint32_t mode);
+ void hw_control(struct hw_state *state, const struct hw_reference *plan,
+                 const struct hw_input *input, struct hw_output *output);
+ void hw_servo(const struct hw_output *command, const double *q, const double *dq,

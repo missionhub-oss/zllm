@@ -3,6 +3,7 @@ import time
 import numpy as np
 from bridge import PERIOD_NS, Board
 from build import CONFIG
+from contacts import GroundLog
 from sensors import PORT_FRAMES, REPORT_WORDS
 from terrain import FLAT
 
@@ -12,8 +13,8 @@ def record(controller, plant, n, terrain=FLAT):
     trace = {
         key: np.empty((n, width))
         for key, width in {
-            "qpos": 29,
-            "qvel": 28,
+            "qpos": m.nq,
+            "qvel": m.nv,
             "sole": 6,
             "requested": 22,
             "torque": 22,
@@ -32,12 +33,9 @@ def record(controller, plant, n, terrain=FLAT):
         control_us=np.empty(n),
         response_ns=np.empty(n, np.uint64),
         wall_ns=np.empty(n, np.uint64),
-        input=np.zeros((n, 78), np.float32),
+        input=np.zeros((n, 81), np.float32),
         command=np.empty((n, 66), np.float32),
-        contacts=np.empty((n, 2), bool),
         ground_z=np.empty(n),
-        ground_contacts=np.zeros((n, 2, len(terrain.points) - 1), bool),
-        nonfoot_contact=np.zeros(n, bool),
         report=np.empty((n, REPORT_WORDS), np.uint32),
         can_tx=np.empty((n, PORT_FRAMES, 3), np.uint32),
         can_arrival_ns=np.empty((n, 22, 2), np.uint64),
@@ -54,8 +52,7 @@ def record(controller, plant, n, terrain=FLAT):
             energy=np.empty(n),
             saturation_s=np.empty(n),
         )
-    feet = [m.geom(side + "_foot").id for side in ("left", "right")]
-    ground = {m.geom(name).id: i for i, name in enumerate(terrain.names)}
+    ground = GroundLog(m, d, terrain, n)
     xs, zs = np.array(terrain.points).T
     soles = [d.site(side + "_sole").xpos for side in ("left", "right")]
     start = time.monotonic_ns()
@@ -71,7 +68,8 @@ def record(controller, plant, n, terrain=FLAT):
         plant.dispatch(tx, command, now, delay, trace["command_due_ns"][i])
         if not np.isfinite(command).all():
             raise RuntimeError("Nonfinite control output")
-        plant.advance(controller.elapsed_ns)
+        plant.advance(controller.elapsed_ns, ground)
+        ground.measure(i)
         trace["time"][i] = d.time
         trace["sample_ns"][i] = now
         trace["clock_ns"][i] = controller.elapsed_ns
@@ -89,15 +87,6 @@ def record(controller, plant, n, terrain=FLAT):
         trace["measured_bus"][i] = telemetry["bus"]
         trace["board_temp"][i] = telemetry["temperature"]
         trace["ground_z"][i] = np.interp(d.qpos[0], xs, zs)
-        trace["contacts"][i] = False
-        for a, b in d.contact.geom:
-            if a in ground or b in ground:
-                floor, other = (a, b) if a in ground else (b, a)
-                if other in feet:
-                    trace["contacts"][i, feet.index(other)] = True
-                    trace["ground_contacts"][i, feet.index(other), ground[floor]] = True
-                else:
-                    trace["nonfoot_contact"][i] = True
         if plant.electric:
             trace["current"][i] = telemetry["current"]
             trace["temperature"][i] = telemetry["winding"]
@@ -113,4 +102,5 @@ def record(controller, plant, n, terrain=FLAT):
     count = i + 1
     if isinstance(controller, Board):
         controller.finish(count)
-    return {key: array[:count] for key, array in trace.items()}
+    trace = {key: array[:count] for key, array in trace.items()}
+    return trace, ground.finish(trace)

@@ -10,6 +10,22 @@ const container = document.querySelector('main');
 const play = document.querySelector('#play');
 const slider = document.querySelector('#timeline');
 const reset = document.querySelector('#reset');
+const selector = document.querySelector('#gaits');
+const label = document.querySelector('#label');
+const modeButtons = [...selector.querySelectorAll('button')];
+function chooseMotion(change) {
+  const paired = clip.trials.length === 2;
+  selector.hidden = !paired;
+  label.hidden = paired;
+  label.textContent = clip.trials[0].metadata.mode.endsWith('run') ? '跑步' : '步行';
+  for (const button of modeButtons) {
+    button.onclick = () => {
+      for (const other of modeButtons) other.setAttribute('aria-pressed', String(button === other));
+      change(clip.trials[Number(button.dataset.mode)]);
+    };
+  }
+  change(clip.trials[0]);
+}
 function fit() {
   if (window.self === window.top) container.style.height = Math.max(innerHeight, 394) + 'px';
 }
@@ -25,7 +41,6 @@ function film() {
   document.querySelector('nav').hidden = true;
   const video = document.createElement('video');
   video.playsInline = video.muted = video.autoplay = true;
-  video.src = 'data:video/webm;base64,' + document.querySelector('#backup').textContent;
   stage.append(video);
   video.onplay = () => playIcon(true);
   video.onpause = () => playIcon(false);
@@ -33,12 +48,18 @@ function film() {
   reset.onclick = () => { video.currentTime = 0; video.play(); };
   slider.max = 1000;
   slider.oninput = () => { video.pause(); video.currentTime = video.duration * slider.value / 1000; };
-  video.ontimeupdate = () => { slider.value = 1000 * video.currentTime / video.duration; };
+  video.ontimeupdate = () => {
+    if (video.duration) slider.value = 1000 * video.currentTime / video.duration;
+  };
+  chooseMotion(trial => {
+    slider.value = 0;
+    video.src = 'data:video/webm;base64,' + trial.video;
+    video.play().catch(() => playIcon(false));
+  });
 }
 
 function interactive(canvas) {
-const motion = unpack(clip.motion);
-const follow = unpack(clip.follow);
+let motion, follow, last;
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0xeef2f4);
 scene.fog = new THREE.FogExp2(0xeef2f4, 0.155);
@@ -71,24 +92,60 @@ grid.position.z = 0.0001;
 grid.material.transparent = true;
 grid.material.opacity = 0.29;
 scene.add(grid);
+const moving = [];
+const loader = new THREE.TextureLoader();
+const textures = new Map();
+const surface = (key, x, y) => {
+  if (!clip.textures[key]) return null;
+  if (!textures.has(key)) {
+    const map = loader.load('data:image/png;base64,' + clip.textures[key]);
+    map.colorSpace = THREE.SRGBColorSpace;
+    map.wrapS = map.wrapT = THREE.RepeatWrapping;
+    map.anisotropy = 4;
+    textures.set(key, map);
+  }
+  const map = textures.get(key).clone();
+  map.repeat.set(x, y);
+  map.needsUpdate = true;
+  return map;
+};
+function geometry(type, size) {
+  if (type === 'ELLIPSOID') {
+    return new THREE.SphereGeometry(1, 20, 14).scale(...size.map(v => v / 2));
+  }
+  if (type === 'CAPSULE') {
+    return new THREE.CapsuleGeometry(size[0] / 2, size[1], 8, 24).rotateX(Math.PI / 2);
+  }
+  if (type === 'CYLINDER') {
+    return new THREE.CylinderGeometry(size[0] / 2, size[0] / 2, size[1], 32).rotateX(Math.PI / 2);
+  }
+  return new THREE.BoxGeometry(...size);
+}
 for (const piece of clip.track) {
-  const {name, position, rotation, size, color} = piece;
+  const {name, position, rotation, size, color, type, material} = piece;
   if (name === 'surround') {
     floor.position.z = position[2];
     grid.position.z += position[2];
+    if (clip.textures[material]) {
+      floor.material.map = surface(material, 70, 70);
+      floor.material.color.set(0xffffff);
+      grid.visible = false;
+    }
     continue;
   }
-  const trim = name.startsWith('trim_');
+  const map = surface(material, size[0], size[1]);
+  const albedo = new THREE.Color(...color).convertSRGBToLinear();
   const section = new THREE.Mesh(
-    new THREE.BoxGeometry(...size),
+    geometry(type, size),
     new THREE.MeshStandardMaterial({
-      color: trim ? new THREE.Color(...color).convertSRGBToLinear() : 0xdce4e7,
-      roughness: 0.82,
+      map, color: map ? 0xffffff : material === 'ground' ? 0xdce4e7 : albedo,
+      roughness: material === 'surface_wet' ? 0.13 : material === 'surface_mud' ? 0.46 : 0.83,
     })
   );
   section.position.fromArray(position);
   section.quaternion.fromArray(rotation);
   section.receiveShadow = section.castShadow = true;
+  if (piece.moving) moving.push(section);
   scene.add(section);
 }
 
@@ -106,12 +163,13 @@ const parts = clip.meshes.map(({ vertices, indices, name }) => {
   scene.add(part);
   return part;
 });
+parts.push(...moving);
 
 const camera = new THREE.PerspectiveCamera(30, 1, 0.01, 60);
 camera.up.set(0, 0, 1);
 const orbit = new OrbitControls(camera, renderer.domElement);
 orbit.minDistance = 0.55;
-orbit.maxDistance = clip.track.length ? 10 : 6;
+orbit.maxDistance = moving.length ? 32 : clip.track.length ? 10 : 6;
 orbit.enablePan = false;
 orbit.maxPolarAngle = Math.PI * 0.5;
 orbit.target.set(0, 0, 0.35);
@@ -121,7 +179,7 @@ function view(deg) {
   angle = deg;
   const a = THREE.MathUtils.degToRad(deg);
   const r = Math.max(clip.track.length ? 2.65 : 2.25, 1.20 / camera.aspect);
-  camera.position.copy(orbit.target).add(new THREE.Vector3(r * Math.sin(a), -r * Math.cos(a), 0.18));
+  camera.position.copy(orbit.target).add(new THREE.Vector3(r * Math.sin(a), -r * Math.cos(a), moving.length ? 0.55 : 0.18));
   buttons.forEach(b => b.setAttribute('aria-pressed', String(Number(b.dataset.angle) === deg)));
   orbit.update();
 }
@@ -139,15 +197,23 @@ orbit.addEventListener('start', () => {
   buttons.forEach(b => b.setAttribute('aria-pressed', 'false'));
 });
 
-slider.max = String(clip.frames - 1);
 let playing = true, frame = 0, then = performance.now();
 function setPlaying(value) {
   playing = value;
   then = performance.now();
   playIcon(playing);
 }
+chooseMotion(trial => {
+  motion = unpack(trial.motion);
+  follow = unpack(trial.follow);
+  last = trial.frames - 1;
+  slider.max = String(last);
+  slider.value = '0';
+  frame = 0;
+  setPlaying(true);
+});
 play.onclick = () => {
-  if (frame >= clip.frames - 1) frame = 0;
+  if (frame >= last) frame = 0;
   setPlaying(!playing);
 };
 slider.oninput = () => { frame = Number(slider.value); setPlaying(false); };
@@ -163,7 +229,7 @@ const delta = new THREE.Vector3();
 function draw(now) {
   if (playing && !document.hidden) {
     frame += Math.max(0, now - then) * clip.fps / 1000;
-    if (frame >= clip.frames - 1) { frame = clip.frames - 1; setPlaying(false); }
+    if (frame >= last) { frame = last; setPlaying(false); }
   }
   then = now;
   const i = Math.floor(frame);

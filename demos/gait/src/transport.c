@@ -16,7 +16,11 @@ struct hw_port {
 
 _Static_assert(offsetof(struct hw_port, rx) == 0x100, "RX buffer");
 _Static_assert(offsetof(struct hw_port, tx) == 0x400, "TX buffer");
+#ifdef HW_RANGE_API
+_Static_assert(sizeof(struct hw_input) == 324, "Sensor layout");
+#else
 _Static_assert(sizeof(struct hw_input) == 312, "Sensor layout");
+#endif
 _Static_assert(sizeof(struct hw_output) == 264, "Motor layout");
 
 int hw_submit(struct hw_mailbox *io, struct hw_port *port, uint32_t seq,

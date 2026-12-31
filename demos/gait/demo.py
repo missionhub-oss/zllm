@@ -75,7 +75,7 @@ if __name__ == "__main__":
     parser.add_argument("--out", type=Path)
     parser.add_argument("--build-only", action="store_true")
     parser.add_argument("--no-video", action="store_true")
-    add_arguments(parser)
+    add_arguments(parser, paired=True)
     args = parser.parse_args()
     terrain = from_args(args)
     python = prepare()
@@ -83,22 +83,34 @@ if __name__ == "__main__":
     run(python, HERE / "build.py", *options)
     if not args.build_only:
         out = args.out.resolve() if args.out else WORK / "runs" / f"ax650-{time.time_ns()}"
-        course = (
-            []
-            if terrain.kind == "flat"
-            else [
-                "--terrain",
-                terrain.kind,
-                "--slope-deg",
-                str(terrain.slope_deg),
-                "--start-m",
-                str(terrain.start_m),
-            ]
-        )
-        run(python, HERE / "run.py", "--seed", str(args.seed), "--out", out, *course)
-        run(python, HERE / "verify.py", out)
+        course = ["--terrain", terrain.kind]
+        if args.slope_deg is not None:
+            course += ["--slope-deg", str(args.slope_deg)]
+        if args.start_m is not None:
+            course += ["--start-m", str(args.start_m)]
+        if args.tx_phase_us is not None:
+            course += ["--tx-phase-us", str(args.tx_phase_us)]
+        paired = args.gait == "both"
+        if paired:
+            out.mkdir(parents=True, exist_ok=False)
+        for gait in ("walk", "run") if paired else (args.gait,):
+            folder = out / gait if paired else out
+            run(
+                python,
+                HERE / "run.py",
+                "--seed",
+                str(args.seed),
+                "--out",
+                folder,
+                "--gait",
+                gait,
+                *course,
+            )
+            run(python, HERE / "verify.py", folder)
+            if not args.no_video:
+                run(python, HERE / "render.py", folder, "--output", folder / "gait.mp4")
+            print(folder / "result.json")
         if not args.no_video:
-            run(python, HERE / "render.py", out, "--output", out / "gait.mp4")
-            run(python, HERE / "render.py", out, "--output", out / "gait.html")
+            sources = [out / "walk", "--with-run", out / "run"] if paired else [out]
+            run(python, HERE / "render.py", *sources, "--output", out / "gait.html")
             print(out / "gait.html")
-        print(out / "result.json")

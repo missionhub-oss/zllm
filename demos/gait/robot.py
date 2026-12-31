@@ -137,8 +137,13 @@ def make_scene(assets, *, visual=True, friction=0.85, terrain=FLAT):
             texuniform="true",
             specular="0.05",
         )
-        for floor in ground:
-            floor.set("material", "ground")
+        if terrain.kind == "track":
+            from surfaces import dress_track
+
+            dress_track(root)
+        else:
+            for floor in ground:
+                floor.set("material", "ground")
         ET.SubElement(
             world,
             "light",
@@ -161,6 +166,6 @@ def make_scene(assets, *, visual=True, friction=0.85, terrain=FLAT):
 
 def load_scene(assets, **kwargs):
     model = mj.MjModel.from_xml_string(make_scene(assets, **kwargs))
-    if (model.nq, model.nv, model.nu) != (29, 28, 22):
+    if model.nq < 29 or model.nv < 28 or model.nu != 22:
         raise ValueError("Unexpected number of joints")
     return model

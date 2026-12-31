@@ -61,6 +61,48 @@ class Imu:
             self.sample_us = (step - 1) * 500
 
 
+class Ranger:
+    # Four downward beams on a rigid bracket at the front of the torso.
+    def __init__(self, model, data, seed, duration):
+        self.model, self.data = model, data
+        self.base = data.body("base")
+        self.mount = np.array([0.105, 0.0, 0.18])
+        angles = np.radians([-4, 9, 22, 35])
+        self.beams = np.column_stack((np.sin(angles), np.zeros(4), -np.cos(angles)))
+        rng = np.random.default_rng(np.random.SeedSequence([seed, 650, 4]))
+        self.noise = rng.normal(0.0, 1.5, size=(duration // 40 + 1, 4))
+        self.raw = np.zeros_like(self.noise, dtype=np.uint16)
+        self.ready = self.count = 0
+
+    def sample(self, step):
+        if step % 40 == 0:
+            rotation = self.base.xmat.reshape(3, 3)
+            origin = self.base.xpos + rotation @ self.mount
+            for j, beam in enumerate(self.beams):
+                distance = mj.mj_ray(
+                    self.model,
+                    self.data,
+                    origin,
+                    rotation @ beam,
+                    None,
+                    True,
+                    self.base.id,
+                    None,
+                )
+                if 0.04 <= distance <= 1.5:
+                    self.raw[self.count, j] = np.clip(
+                        np.rint(distance * 1000 + self.noise[self.count, j]), 40, 1500
+                    )
+            self.count += 1
+        elif step % 40 == 8:
+            self.ready = self.count
+
+    def report(self, packet):
+        if self.ready:
+            packet[13:15].view("<u2")[:] = self.raw[self.ready - 1]
+            packet[15] = self.ready * 20000
+
+
 class Instruments:
     def __init__(self, params, model, data, idx, electric, seed, reference):
         frames = len(reference)
@@ -88,6 +130,7 @@ class Instruments:
         self.qidx, self.vidx = 7 + idx, 6 + idx
         self.bias = np.radians(params["encoder_bias_deg"])
         self.delay = round(params["bus_delay_us"] * 1000)
+        self.tx_phase = params["tx_phase_us"] * 1000
         self.electric = electric
         self.telemetry = np.zeros((), dtype=TELEMETRY)
         self.port = self.telemetry.ctypes.data
@@ -107,6 +150,7 @@ class Instruments:
         self.steps = self.saturated = 0
         self.codes = np.empty((frames * 8 + 64, 22, 6), dtype=np.uint16)
         self.imu = Imu(data, seed, len(self.codes))
+        self.ranger = Ranger(model, data, seed, len(self.codes))
 
     def measure(self, t, packet):
         if self.lib.hw_network_measure(
@@ -118,23 +162,29 @@ class Instruments:
             packet.ctypes.data,
         ):
             raise RuntimeError("Expired actuator report")
+        self.ranger.report(packet)
 
     def dispatch(self, tx, command, sample, response, timestamps):
         if self.lib.hw_unpack_commands(tx.ctypes.data, command.ctypes.data):
             raise RuntimeError("Malformed actuator command")
+        # The gateway opens a transmit slot each cycle. Late commands retain
+        # their measured completion time and all frames still queue on the bus.
+        release = sample + max(response, self.tx_phase) + self.delay
         if self.lib.hw_network_dispatch(
             self.network,
             tx.ctypes.data,
             sample,
-            sample + response + self.delay,
+            release,
             timestamps.ctypes.data,
         ):
             raise RuntimeError("Actuator queue overflow")
 
-    def advance(self, stop):
+    def advance(self, stop, capture=None):
         last = stop // DT_NS
         if not self.steps < last <= self.steps + 64:
-            raise RuntimeError(f"Invalid virtual time {stop} after {self.steps} mechanical steps")
+            raise RuntimeError(
+                f"Invalid virtual time {stop} after {self.steps} mechanical steps"
+            )
         while self.steps < last:
             # The plant uses true joint motion solely as a physical transducer input.
             self.q[:] = self.data.qpos[self.qidx]
@@ -145,13 +195,19 @@ class Instruments:
             self.saturated += self.telemetry["stats"][3] > 0
             self.codes[self.steps] = self.telemetry["codes"]
             mj.mj_step(self.model, self.data)
+            if capture is not None:
+                capture.sample()
             self.steps += 1
             self.imu.sample(self.steps)
+            self.ranger.sample(self.steps)
 
-    def save(self, out):
+    def save(self, out, support):
         np.savez_compressed(
             out / "samples.npz",
             motor=self.codes[: self.steps],
             imu=self.imu.raw[: self.steps // 2],
             imu_bias=self.imu.bias,
+            support=support & 7,
+            feature_contacts=support >> 3,
+            range_mm=self.ranger.raw[: self.ranger.count],
         )

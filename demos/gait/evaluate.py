@@ -4,7 +4,10 @@ from pathlib import Path
 
 import numpy as np
 from build import CONFIG
+from contacts import FEATURES
 from reference import evaluate_gait, evaluate_single_cycle, load_reference
+from terrain import load_course
+from track import FINISH_M
 
 
 def angles(qpos):
@@ -26,7 +29,50 @@ def angles(qpos):
     )
 
 
-def evaluate(trace, task):
+def criteria(task, mode):
+    if mode.startswith("track_"):
+        course = CONFIG["track"]
+        task = {
+            **task,
+            "distance_m": FINISH_M,
+            "walking_s": course["walking_s"],
+            "max_lateral_m": course["max_lateral_m"],
+        }
+    if mode.endswith("run"):
+        task = {**task, "walking_s": task["distance_m"] / CONFIG["running"]["min_speed_m_s"]}
+    return task
+
+
+def track_metrics(trace, stations):
+    q = trace["qpos"]
+    metrics = {}
+    for j, (start, name, _) in enumerate(stations):
+        end = stations[j + 1][0] if j + 1 < len(stations) else FINISH_M
+        use = (q[:, 0] >= max(start, 0)) & (q[:, 0] < end)
+        times = trace["time"][use]
+        observations = trace["ground_contacts"][:, :, j] & (trace["normal_n"] >= 20)
+        speed = trace["slip_m_s"][observations]
+        metrics[name] = {
+            "entry_s": float(times[0]) if len(times) else None,
+            "median_mu": float(np.median(trace["friction"][observations]))
+            if len(speed)
+            else None,
+            "slip_p95_m_s": float(np.percentile(speed, 95)) if len(speed) else None,
+            "flight_count": int(np.count_nonzero(trace["flight_ms"][use])),
+        }
+    hits = trace["feature_contacts"]
+    return {
+        "sections": metrics,
+        "touched": {name: bool((hits & (1 << i)).any()) for i, name in enumerate(FEATURES)},
+        "mud_sink_m": float(-np.min(q[:, 29:37])),
+        "pebble_shift_m": np.linalg.norm(
+            (q[-1, 37:] - q[0, 37:]).reshape(-1, 7)[:, :2], axis=1
+        ).tolist(),
+    }
+
+
+def evaluate(trace, task, mode="walk", terrain=None):
+    task = criteria(task, mode)
     t = trace["time"]
     qpos = trace["qpos"]
     velocity = trace["qvel"]
@@ -55,7 +101,9 @@ def evaluate(trace, task):
     if "ground_contacts" in trace and trace["ground_contacts"].shape[2] > 1:
         contacts = trace["ground_contacts"]
         seconds = np.einsum("i,ijk->jk", np.diff(t, prepend=0.0), contacts)
-        checks["course"] = np.all(seconds >= 0.05) and np.all(contacts[-1, :, -1])
+        checks["course"] = np.all(seconds >= CONFIG["track"]["min_contact_s"]) and np.all(
+            contacts[-1, :, -1]
+        )
         ground = trace["ground_z"]
         course = {
             "min_hip_clearance_m": float(np.min(qpos[:, 2] - ground)),
@@ -76,6 +124,8 @@ def evaluate(trace, task):
     }
     if course:
         result["course"] = course
+    if mode.startswith("track_"):
+        result["track"] = track_metrics(trace, terrain.stations)
     if "energy" in trace:
         result.update(
             energy_j=float(trace["energy"][-1]),
@@ -84,6 +134,42 @@ def evaluate(trace, task):
             peak_temp_c=float(np.max(trace["temperature"])),
             saturation_s=float(trace["saturation_s"][-1]),
         )
+    if mode.endswith("run"):
+        limits = CONFIG["running"]
+        distance = task["distance_m"]
+        finish = arrival or float(t[-1])
+        mean_speed = min(distance, float(path[-1, 0])) / max(0.001, finish - task["standing_s"])
+        flights = trace["flight_ms"][(t >= task["standing_s"]) & (t <= finish)]
+        periods = flights[flights != 0]
+        left, right = int(np.sum(periods > 0)), int(np.sum(periods < 0))
+        needed = (
+            limits["track_landings_per_side"]
+            if mode.startswith("track_")
+            else limits["min_landings_per_side"]
+        )
+        running = min(left, right) >= needed and mean_speed >= limits["min_speed_m_s"]
+        if "track" in result:
+            running &= all(
+                part["flight_count"] > 0 for part in result["track"]["sections"].values()
+            )
+        knees = np.degrees(angles(qpos)[:, 2:4])
+        rest = (t < 1.0) | (t >= t[-1] - 1.0)
+        standing = float(np.percentile(knees[rest], 95))
+        posture = (
+            standing <= task["max_standing_knee_deg"] and np.max(tilt) <= limits["max_tilt_deg"]
+        )
+        result.update(
+            mean_speed_m_s=mean_speed,
+            flight_count=len(periods),
+            left_landings=left,
+            right_landings=right,
+            median_flight_ms=float(np.median(np.abs(periods))) if len(periods) else 0.0,
+            standing_knee_deg=standing,
+            posture_pass=bool(posture),
+            running_pass=bool(result["motion_pass"] and running),
+            success=bool(result["motion_pass"] and running and posture),
+        )
+        return result, {"landing_ms": periods.tolist(), "minimum_landings_per_side": needed}
     # Compare equal dimensionless periods T*sqrt(g/L). Preserve the raw times in the trace.
     scale = np.sqrt(task["human_leg_m"] / task["robot_leg_m"])
     reference = load_reference()
@@ -139,6 +225,11 @@ if __name__ == "__main__":
     parser.add_argument("run", type=Path)
     args = parser.parse_args()
     with np.load(args.run / "trace.npz") as data:
-        metrics, details = evaluate(dict(data), CONFIG["task"])
+        info = json.loads((args.run / "config.json").read_text())
+        terrain = load_course(info["terrain"]) if "terrain" in info else None
+        metrics, details = evaluate(
+            dict(data), CONFIG["task"], info.get("mode", "walk"), terrain
+        )
     print(json.dumps(metrics, indent=2, allow_nan=False))
-    print("Failed gait checks", details["failed_checks"])
+    if "failed_checks" in details:
+        print("Failed gait checks", details["failed_checks"])

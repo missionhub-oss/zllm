@@ -1,0 +1,76 @@
+diff --git range/control.c stance/control.c
+index 4d51dd5..9c64db6 100644
+--- range/control.c
++++ stance/control.c
+@@ -139,18 +139,36 @@ static float look_ahead(struct hw_state *s, const struct hw_input *in, float pit
+ }
+
+ static void running_feedback(struct hw_state *s, const struct hw_reference *ref,
+-                             struct hw_output *out, struct hw_schedule timing, float preview)
++                             const struct hw_input *in, struct hw_output *out,
++                             struct hw_schedule timing, float pitch)
+ {
+     int f = (int)s->tick - HW_STAND - HW_TRANSFER;
+     float t = f / (float)timing.ticks;
++    float phase = t - floorf(t);
++    int stance = f >= 0 ? (f / timing.ticks) % 2 : 0;
+     float fade = smooth((t + 0.5f) / 0.68f) * smooth((timing.steps + 1.5f - t) / 0.68f);
+     float error = s->body_pitch - ref->pitch;
+-    float grade = fade * preview;
++    float grade = fade * look_ahead(s, in, pitch);
+     float velocity = 0.30f * HW_HZ * (grade - s->preview_offset);
+     s->preview_offset = grade;
++
++    /* Compare pelvis travel relative to the supporting ankle with the previous
++     * reference sample, accounting for one control period of sensor latency. */
++    if (phase >= 0.25f && phase <= 0.72f) {
++        int j = 6 * stance + 2;
++        const struct hw_reference *previous = ref - 1;
++        float hip = in->q[j] + pitch;
++        float target = previous->q[j] + previous->pitch;
++        float dx = 0.15f * (sinf(hip) - sinf(target)) +
++                   0.16f * (sinf(hip + in->q[j + 1]) - sinf(target + previous->q[j + 1]));
++        s->stance_error += 0.11f * (clampf(dx, -0.125f, 0.125f) - s->stance_error);
++    }
++    float excess = s->stance_error - clampf(s->stance_error, -0.012f, 0.012f);
++    float catch_up = clampf(-1.6f * excess, -0.16f, 0.16f);
+     for (int side = 0; side < 2; ++side) {
+         int j = 6 * side + 2;
+-        float weight = (side ? 1.0f - ref->left_load : ref->left_load) * fade;
++        float load = side ? 1.0f - ref->left_load : ref->left_load;
++        float weight = load * fade;
+         out->q[j] += weight * (0.12f * error + 0.018f * s->pitch_rate);
+         out->q[j + 2] += weight * (0.12f * error + 0.006f * s->pitch_rate);
+
+@@ -158,6 +176,11 @@ static void running_feedback(struct hw_state *s, const struct hw_reference *ref,
+         out->q[j + 2] -= 0.10f * grade;
+         out->dq[j] -= 0.18f * velocity;
+         out->dq[j + 2] -= 0.10f * velocity;
++        float transfer = side == stance ? smooth(1.0f - phase / 0.6f)
++                                        : smooth((phase - 0.70f) / 0.30f);
++        float shift = fade * (1.0f - load + 0.15f * load * transfer) * catch_up;
++        out->q[j] += shift;
++        out->q[j + 2] -= shift;
+     }
+ }
+
+@@ -245,6 +268,6 @@ void hw_control(struct hw_state *state, const struct hw_reference *plan,
+     adapt_step(state, target, input, output, pitch);
+     if ((state->mode == HW_RUN || state->mode == HW_TRACK_RUN) &&
+         idx >= HW_STAND && idx < timing.end) {
+-        running_feedback(state, target, output, timing, look_ahead(state, input, pitch));
++        running_feedback(state, target, input, output, timing, pitch);
+     }
+ }
+diff --git range/walk.h stance/walk.h
+index 967dcf6..2d5aa5c 100644
+--- range/walk.h
++++ stance/walk.h
+@@ -86,6 +86,7 @@ struct hw_state {
+     uint32_t range_us;
+     float near_grade, far_grade, preview_grade;
+     float preview_offset;
++    float stance_error;
+ };
+
+ uint32_t hw_set_mode(struct hw_state *state, uint32_t mode);

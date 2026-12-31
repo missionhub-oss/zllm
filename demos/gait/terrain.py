@@ -3,6 +3,8 @@ from dataclasses import dataclass
 from itertools import pairwise
 from xml.etree import ElementTree as ET
 
+from track import Track
+
 KINDS = ("flat", "uphill", "downhill", "hill", "valley")
 
 
@@ -54,6 +56,11 @@ class Terrain:
         if self.kind == "flat":
             return ["floor"]
         return [f"floor_{i}" for i in range(len(self.points) - 1)]
+
+    def index(self, geom_name):
+        if geom_name in self.names:
+            return self.names.index(geom_name)
+        return None
 
     def add_ground(self, world, *, visual=False):
         if self.kind == "flat":
@@ -116,14 +123,22 @@ class Terrain:
 FLAT = Terrain()
 
 
-def add_arguments(parser, *, batch=False):
-    kinds = (*KINDS, "mixed") if batch else KINDS
+def add_arguments(parser, *, batch=False, paired=False):
+    kinds = (*KINDS, "track", "mixed") if batch else (*KINDS, "track")
+    gaits = ("walk", "run", "both") if paired else ("walk", "run")
+    parser.add_argument("--gait", choices=gaits, default="walk")
+    parser.add_argument("--tx-phase-us", choices=(0, 250), type=int)
     parser.add_argument("--terrain", choices=kinds, default="flat")
     parser.add_argument("--slope-deg", type=float)
     parser.add_argument("--start-m", type=float)
 
 
 def from_args(args):
+    if args.terrain == "track":
+        return Track(
+            8.0 if args.slope_deg is None else args.slope_deg,
+            start_m=11.60 if args.start_m is None else args.start_m,
+        )
     if args.terrain == "mixed":
         if args.slope_deg is not None or args.start_m is not None:
             raise ValueError("Mixed terrain draws its own ramp angles and starting positions")
@@ -144,3 +159,9 @@ def mixed_course(seed):
     rng = np.random.default_rng(np.random.SeedSequence([seed, 650]))
     kind = "hill" if rng.integers(2) else "valley"
     return Terrain(kind, rng.uniform(3.0, 5.0), rng.uniform(0.55, 1.10))
+
+
+def load_course(data):
+    if data["kind"] == "track":
+        return Track(**{"start_m": 11.15, **data})
+    return Terrain(**data)

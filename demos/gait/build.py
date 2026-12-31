@@ -1,4 +1,5 @@
 import argparse
+import ctypes as ct
 import hashlib
 import json
 import os
@@ -6,6 +7,7 @@ import subprocess
 import sys
 import time
 import tomllib
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -16,6 +18,30 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 WORK = Path(os.getenv("WALK_WORK", ROOT / ".walk-work")).resolve()
 CONFIG = tomllib.loads((HERE / "experiment.toml").read_text())
+MOTIONS = ("walk", "run", "track_walk", "track_run")
+
+
+def reference_path(mode):
+    return WORK / ("reference.bin" if mode == "walk" else mode + ".bin")
+
+
+def make_references(xml, mjdir):
+    reference = reference_path("walk")
+    if not hasattr(ct.CDLL(str(WORK / "control.so")), "hw_set_mode"):
+        run(WORK / "preview", xml, reference, DYLD_LIBRARY_PATH=str(mjdir))
+        return reference, [reference]
+    paths = [reference_path(mode) for mode in MOTIONS]
+
+    def generate(i):
+        run(WORK / "preview", xml, paths[i], str(i), DYLD_LIBRARY_PATH=str(mjdir))
+
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        list(executor.map(generate, range(len(paths))))
+    combined = WORK / "motions.bin"
+    with combined.open("wb") as stream:
+        for path in paths:
+            stream.write(path.read_bytes())
+    return combined, paths
 
 
 def digest(path):
@@ -24,7 +50,9 @@ def digest(path):
 
 
 def run(*command, cwd=None, **extra):
-    subprocess.run(command, cwd=cwd, check=True, env={**os.environ, "TMPDIR": str(WORK), **extra})
+    subprocess.run(
+        command, cwd=cwd, check=True, env={**os.environ, "TMPDIR": str(WORK), **extra}
+    )
 
 
 def build_qemu():
@@ -95,10 +123,9 @@ def build(policy, zephyr, with_qemu, native_only):
         "-o",
         WORK / "preview",
     )
-    reference = WORK / "reference.bin"
-    run(WORK / "preview", xml, reference, DYLD_LIBRARY_PATH=str(mjdir))
     shared = cc + ["-shared", "-fPIC"]
     run(*shared, policy / "control.c", "-lm", "-o", WORK / "control.so")
+    reference, paths = make_references(xml, mjdir)
     run(
         *shared,
         HERE / "src/transport.c",
@@ -122,10 +149,11 @@ def build(policy, zephyr, with_qemu, native_only):
     inputs = {
         name: digest(policy / name) for name in ("preview.c", "walk.h", "control.c", "servo.c")
     }
-    inputs["reference.bin"] = digest(reference)
+    inputs.update({path.name: digest(path) for path in paths})
     policy_id = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
     manifest = {
         "policy_id": policy_id,
+        "range_enabled": len(paths) > 1,
         "sources": inputs,
         "model": REVISION,
         "mujoco": mj.__version__,
@@ -136,7 +164,9 @@ def build(policy, zephyr, with_qemu, native_only):
         "bus": digest(HERE / "drive/network.c"),
         "codec": digest(HERE / "src/frames.c"),
         "physics": digest(xml),
-        "binaries": {lib: digest(WORK / lib) for lib in ("transport.so", "plant.so", "control.so")},
+        "binaries": {
+            lib: digest(WORK / lib) for lib in ("transport.so", "plant.so", "control.so")
+        },
     }
     if not native_only:
         if not zephyr or not (zephyr / "Kconfig").is_file():

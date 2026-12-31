@@ -4,14 +4,14 @@ import os
 import subprocess
 import time
 from contextlib import ExitStack
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
 import mujoco as mj
 import numpy as np
 from bridge import PERIOD_NS, Board, Native
-from build import CONFIG, HERE, ROOT, WORK, digest
+from build import CONFIG, HERE, ROOT, WORK, digest, reference_path
 from evaluate import evaluate
 from observe import record
 from robot import JOINTS, SIDES, fetch, make_scene
@@ -26,6 +26,7 @@ def write_json(path, value):
 
 def conditions(seed):
     params = {
+        "tx_phase_us": CONFIG["gateway"]["tx_phase_us"],
         "initial_roll_deg": 0,
         "initial_pitch_deg": 0,
         "initial_yaw_deg": 0,
@@ -72,15 +73,39 @@ def initialize(assets, params, ref, terrain=FLAT):
     return model, data, idx
 
 
-def trial(out, backend, seed, plant_name="electric", qemu=None, terrain=FLAT):
+def course_for_seed(terrain, seed):
+    if terrain.kind == "track":
+        return replace(terrain, friction_scale=conditions(seed)["friction"] / 0.85)
+    return terrain
+
+
+def trial(
+    out,
+    backend,
+    seed,
+    plant_name="electric",
+    qemu=None,
+    terrain=FLAT,
+    gait="walk",
+    tx_phase_us=None,
+):
     started = time.monotonic()
     out.mkdir(parents=True, exist_ok=False)
     assets = fetch(WORK / "src/berkeley")
     params = conditions(seed)
+    if tx_phase_us is not None:
+        params["tx_phase_us"] = tx_phase_us
     build = json.loads((WORK / "build.json").read_text())
     binary = (qemu or WORK / "build-qemu/qemu-system-aarch64").resolve()
-    reference = np.fromfile(WORK / "reference.bin", "<f4").reshape(-1, 70)
-    if digest(WORK / "reference.bin") != build["sources"]["reference.bin"]:
+    terrain = course_for_seed(terrain, seed)
+    mode = "track_" + gait if terrain.kind == "track" else gait
+    path = reference_path(mode)
+    if path.name not in build["sources"]:
+        raise RuntimeError(
+            f"Firmware does not include {mode}. Rebuild with the current policy."
+        )
+    reference = np.fromfile(path, "<f4").reshape(-1, 70)
+    if digest(path) != build["sources"][path.name]:
         raise RuntimeError("Reference was modified after the build")
     for name, checksum in build["binaries"].items():
         if digest(WORK / name) != checksum:
@@ -100,6 +125,7 @@ def trial(out, backend, seed, plant_name="electric", qemu=None, terrain=FLAT):
         "build": build,
         "settings": params,
         "terrain": asdict(terrain),
+        "mode": mode,
         "started_utc": datetime.now(UTC).isoformat(),
         "git": subprocess.check_output(
             ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True
@@ -120,16 +146,20 @@ def trial(out, backend, seed, plant_name="electric", qemu=None, terrain=FLAT):
     write_json(out / "config.json", info)
     with ExitStack() as stack:
         if backend == "qemu":
-            ctl = Board(stack, WORK, out, binary, len(reference), build["policy_id"])
+            ctl = Board(stack, WORK, out, binary, len(reference), build["policy_id"], mode)
         else:
-            ctl = Native(WORK, reference)
-        trace = record(ctl, plant, len(reference), terrain)
+            ctl = Native(WORK, reference, mode)
+        trace, support = record(ctl, plant, len(reference), terrain)
         info["clocks"] = ctl.clocks
     info["wall_s"] = time.monotonic() - started
     info["control_frames"] = len(trace["time"])
     info["missed_deadlines"] = int(trace["clock_ns"][-1] // PERIOD_NS - len(trace["time"]))
     info["mechanical_steps"] = plant.steps
     info["control_us_p99"] = float(np.percentile(trace["control_us"], 99))
+    if params["tx_phase_us"]:
+        info["tx_phase_overruns"] = int(
+            np.sum(trace["response_ns"] > params["tx_phase_us"] * 1000)
+        )
     info["sensor_age_ms_p99"] = float(
         np.percentile((trace["sample_ns"][:, None, None] - trace["motor_sample_ns"]) / 1e6, 99)
     )
@@ -137,8 +167,8 @@ def trial(out, backend, seed, plant_name="electric", qemu=None, terrain=FLAT):
         np.max(abs(trace["clock_ns"] / 1000 - trace["time"] * 1e6))
     )
     np.savez_compressed(out / "trace.npz", **trace)
-    plant.save(out)
-    metrics, gait = evaluate(trace, CONFIG["task"])
+    plant.save(out, support)
+    metrics, gait = evaluate(trace, CONFIG["task"], mode, terrain)
     info.update(metrics)
     write_json(out / "gait.json", gait)
     info["evidence"] = {
@@ -168,4 +198,13 @@ if __name__ == "__main__":
     parser.add_argument("--qemu", type=Path, default=os.getenv("WALK_QEMU"))
     add_arguments(parser)
     args = parser.parse_args()
-    trial(args.out.resolve(), args.backend, args.seed, args.plant, args.qemu, from_args(args))
+    trial(
+        args.out.resolve(),
+        args.backend,
+        args.seed,
+        args.plant,
+        args.qemu,
+        from_args(args),
+        args.gait,
+        args.tx_phase_us,
+    )

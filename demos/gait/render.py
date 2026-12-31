@@ -4,24 +4,34 @@ import json
 import os
 import shutil
 import subprocess
+import tempfile
+from io import BytesIO
 from pathlib import Path
+from xml.etree import ElementTree as ET
 
 import mujoco as mj
 import numpy as np
 from build import HERE, WORK, digest, run
 from PIL import Image
+from robot import fetch
 from scipy.ndimage import gaussian_filter1d
 from scipy.spatial.transform import Rotation
+from surfaces import apply_textures
 
 
 def track(model):
     parts = []
-    for g in np.flatnonzero(model.geom_bodyid == 0):
+    for g in range(model.ngeom):
         geom = model.geom(g)
-        if not geom.name.startswith(("floor_", "trim_", "surround")):
+        if not geom.name.startswith(("floor_", "trim_", "surround", "paint_")):
             continue
+        material = int(model.geom_matid[g])
         parts.append(
             {
+                "id": g,
+                "moving": bool(model.geom_bodyid[g]),
+                "type": mj.mjtGeom(int(model.geom_type[g])).name.removeprefix("mjGEOM_"),
+                "material": model.material(material).name if material >= 0 else "",
                 "name": geom.name,
                 "position": geom.pos.tolist(),
                 "size": (2 * geom.size).tolist(),
@@ -30,6 +40,50 @@ def track(model):
             }
         )
     return parts
+
+
+def texture_pack(model):
+    textures = {}
+    for i in range(model.ntex):
+        name = model.texture(i).name
+        if not name.startswith("surface_"):
+            continue
+        h, w, start = model.tex_height[i], model.tex_width[i], model.tex_adr[i]
+        pixels = model.tex_data[start : start + h * w * 3].reshape(h, w, 3)
+        out = BytesIO()
+        Image.fromarray(pixels).save(out, format="PNG")
+        textures[name] = base64.b64encode(out.getvalue()).decode("ascii")
+    return textures
+
+
+def recording(directory):
+    result = json.loads((directory / "result.json").read_text())
+    for name in ("trace.npz", "scene.xml", "config.json"):
+        if digest(directory / name) != result["evidence"][name]:
+            raise ValueError(f"Recording mismatch in {name}")
+    with np.load(directory / "trace.npz") as archive:
+        trace = {key: archive[key] for key in ("time", "qpos", "ground_z") if key in archive}
+    trace["metadata"] = {
+        "git": result["git"],
+        "policy": result["policy_id"],
+        "firmware": result["build"].get("elf"),
+        "seed": result["seed"],
+        "mode": result.get("mode", "walk"),
+        "terrain": result.get("terrain"),
+        "trace": result["evidence"]["trace.npz"],
+        "scene": result["evidence"]["scene.xml"],
+    }
+    return trace
+
+
+def playback_model(path):
+    root = ET.parse(path).getroot()
+    compiler = root.find("compiler")
+    if not Path(compiler.get("meshdir")).is_dir():
+        compiler.set("meshdir", str(fetch(WORK / "src/berkeley") / "meshes"))
+    model = mj.MjModel.from_xml_string(ET.tostring(root, encoding="unicode"))
+    apply_textures(model)
+    return model
 
 
 def samples(model, trace, fps):
@@ -64,7 +118,15 @@ def video(model, trace, path, width, height, fps, azimuth, cover_time):
     model.vis.quality.shadowsize = 2048
     model.vis.quality.offsamples = 4
     camera = mj.MjvCamera()
-    ramps = bool(track(model))
+    pieces = track(model)
+    ramps = bool(pieces)
+    long_track = any(part["name"] == "floor_start_0" for part in pieces)
+    if long_track:
+        model.vis.map.znear = 0.001
+        model.vis.map.zfar = 4
+        model.vis.map.fogstart = 0.80
+        model.vis.map.fogend = 2.20
+        model.vis.map.shadowscale = 0.12
     camera.distance, camera.elevation, camera.azimuth = 2.10, -5, azimuth
     opt = mj.MjvOption()
     opt.geomgroup[3:] = 0
@@ -90,13 +152,15 @@ def video(model, trace, path, width, height, fps, azimuth, cover_time):
         "-c:v",
         "libx264",
         "-crf",
-        "16",
+        "18",
         "-pix_fmt",
         "yuv420p",
         "-movflags",
         "+faststart",
         "-metadata",
         "title=zLLM MuJoCo simulation",
+        "-metadata",
+        "comment=" + json.dumps(trace["metadata"], separators=(",", ":")),
         str(path),
     ]
     with (
@@ -109,10 +173,21 @@ def video(model, trace, path, width, height, fps, azimuth, cover_time):
                 t = frame / fps
                 wide = np.clip(max(2.2 - t, t - trace["time"][-1] + 3.4) / 1.7, 0, 1)
                 wide = wide * wide * (3 - 2 * wide)
-                camera.distance = 2.64 + 4.15 * wide
-                camera.azimuth = azimuth + (90 - azimuth) * wide
-                camera.elevation = -5 - 4 * wide
-                camera.lookat[:] += wide * (np.array([2.60, 0, 0.30]) - camera.lookat)
+                if long_track:
+                    side = np.clip((position[0] - 10.6) / 1.2, 0, 1)
+                    side = side * side * (3 - 2 * side)
+                    near_angle = azimuth + (92 - azimuth) * side
+                    camera.distance = 2.67 + 19.7 * wide
+                    camera.azimuth = near_angle + (70 - near_angle) * wide
+                    camera.elevation = (-12 + 5 * side) * (1 - wide) - 33 * wide
+                    center = np.array([7.95, 0.0, 0.18])
+                    camera.lookat[0] += 0.12
+                else:
+                    camera.distance = 2.64 + 4.15 * wide
+                    camera.azimuth = azimuth + (90 - azimuth) * wide
+                    camera.elevation = -5 - 4 * wide
+                    center = np.array([2.60, 0.0, 0.30])
+                camera.lookat[:] += wide * (center - camera.lookat)
             model.light_pos[0, :2] = position[:2] + [1.4, -1.0]
             renderer.update_scene(data, camera=camera, scene_option=opt)
             rgb = renderer.render()
@@ -128,7 +203,7 @@ def packed(array, dtype):
     return base64.b64encode(np.ascontiguousarray(array, dtype=dtype)).decode("ascii")
 
 
-def web_page(model, trace, path, fps):
+def web_page(model, recordings, path, fps):
     import fast_simplification
 
     project, web = WORK / "web", HERE / "web"
@@ -171,52 +246,85 @@ def web_page(model, trace, path, fps):
                 "name": model.body(model.geom_bodyid[geom]).name,
             }
         )
-    motion, follow = [], []
-    for data, position in samples(model, trace, fps):
-        rotations = Rotation.from_matrix(data.geom_xmat[parts].reshape(-1, 3, 3)).as_quat()
-        motion.append(np.column_stack((data.geom_xpos[parts], rotations)))
-        follow.append(position)
+    course = track(model)
+    parts += [part["id"] for part in course if part["moving"]]
     payload = {
         "fps": fps,
-        "frames": len(motion),
         "meshes": meshes,
-        "track": track(model),
-        "motion": packed(motion, "<f4"),
-        "follow": packed(follow, "<f4"),
+        "track": course,
+        "textures": texture_pack(model),
+        "trials": [],
     }
+    for trace, film in recordings:
+        motion, follow = [], []
+        for data, position in samples(model, trace, fps):
+            rotations = Rotation.from_matrix(data.geom_xmat[parts].reshape(-1, 3, 3)).as_quat()
+            motion.append(np.column_stack((data.geom_xpos[parts], rotations)))
+            follow.append(position)
+        payload["trials"].append(
+            {
+                "frames": len(motion),
+                "motion": packed(motion, "<f4"),
+                "follow": packed(follow, "<f4"),
+                "metadata": trace["metadata"],
+                "video": fallback_video(model, trace, film, fps),
+            }
+        )
     html = (web / "index.html").read_text().replace("/*MOTION*/", json.dumps(payload))
-    film = path.with_suffix(".mp4")
-    if not film.exists():
-        video(model, trace, film, 1280, 720, fps, 105, 5.0)
-    fallback = subprocess.check_output(
-        [
+    license_text = (project / "node_modules/three/LICENSE").read_text()
+    html = html.replace("/*VIEWER*/", bundle.read_text().replace("</script", "<\\/script"))
+    path.write_text(html + "\n<!--\n" + license_text + "\n-->\n")
+
+
+def fallback_video(model, trace, film, fps):
+    with tempfile.TemporaryDirectory(dir=WORK) as tmp:
+        target = Path(tmp) / "fallback.webm"
+        if not film.exists():
+            film = Path(tmp) / "video.mp4"
+            video(model, trace, film, 1280, 720, fps, 105, 5.0)
+        else:
+            tags = subprocess.check_output(
+                [
+                    "ffprobe",
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "format_tags=comment",
+                    "-of",
+                    "json",
+                    str(film),
+                ]
+            )
+            comment = json.loads(tags)["format"].get("tags", {}).get("comment")
+            if not comment or json.loads(comment) != trace["metadata"]:
+                raise ValueError("Regenerate gait.mp4 from this recording before embedding it")
+        run(
             "ffmpeg",
+            "-nostdin",
             "-loglevel",
             "error",
             "-i",
-            str(film),
+            film,
             "-an",
             "-vf",
             "fps=30,scale=960:540",
             "-c:v",
             "libvpx-vp9",
+            "-threads",
+            "4",
             "-row-mt",
             "1",
-            "-speed",
+            "-deadline",
+            "realtime",
+            "-cpu-used",
             "5",
             "-crf",
-            "29",
+            "31",
             "-b:v",
             "0",
-            "-f",
-            "webm",
-            "pipe:1",
-        ]
-    )
-    html = html.replace("/*FALLBACK*/", base64.b64encode(fallback).decode("ascii"))
-    license_text = (project / "node_modules/three/LICENSE").read_text()
-    html = html.replace("/*VIEWER*/", bundle.read_text().replace("</script", "<\\/script"))
-    path.write_text(html + "\n<!--\n" + license_text + "\n-->\n")
+            target,
+        )
+        return base64.b64encode(target.read_bytes()).decode("ascii")
 
 
 if __name__ == "__main__":
@@ -225,6 +333,9 @@ if __name__ == "__main__":
     )
     parser.add_argument("run", type=Path)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument(
+        "--with-run", type=Path, help="Include a matching run in the walking replay"
+    )
     parser.add_argument("--width", type=int, default=1920)
     parser.add_argument("--height", type=int, default=1080)
     parser.add_argument("--fps", type=int, default=60)
@@ -233,15 +344,27 @@ if __name__ == "__main__":
     args = parser.parse_args()
     args.output.parent.mkdir(exist_ok=True, parents=True)
     os.environ["TMPDIR"] = str(WORK)
-    scene = mj.MjModel.from_xml_path(str(args.run / "scene.xml"))
-    with np.load(args.run / "trace.npz") as recording:
-        poses = {key: recording[key] for key in ("time", "qpos")}
-        if "ground_z" in recording:
-            poses["ground_z"] = recording["ground_z"]
+    if args.fps <= 0 or args.width <= 0 or args.height <= 0:
+        parser.error("Choose positive dimensions and frame rate")
+    if args.with_run and args.output.suffix != ".html":
+        parser.error("--with-run needs an HTML output")
+    poses = recording(args.run)
+    scene = playback_model(args.run / "scene.xml")
     if args.azimuth is None:
-        args.azimuth = 96 if track(scene) else 111
+        args.azimuth = 110 if scene.nq > 29 else (96 if track(scene) else 111)
     if args.output.suffix == ".html":
-        web_page(scene, poses, args.output, args.fps)
+        recordings = [(poses, args.run / "gait.mp4")]
+        if args.with_run:
+            other = recording(args.with_run)
+            a, b = poses["metadata"], other["metadata"]
+            if (
+                not a["mode"].endswith("walk")
+                or not b["mode"].endswith("run")
+                or any(a[k] != b[k] for k in ("scene", "seed", "firmware", "policy", "terrain"))
+            ):
+                parser.error("The two recordings must use matching course, seed and firmware")
+            recordings.append((other, args.with_run / "gait.mp4"))
+        web_page(scene, recordings, args.output, args.fps)
     elif args.output.suffix == ".mp4":
         video(
             scene,

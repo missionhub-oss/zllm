@@ -73,6 +73,19 @@ int hw_sensors(const struct hw_report *report, struct hw_input *input)
     memcpy(input->gyro, report->imu + 5, sizeof(input->gyro));
     memcpy(input->accel, report->imu + 8, sizeof(input->accel));
     input->elapsed_us = report->imu[12];
+#ifdef HW_RANGE_API
+    memcpy(input->range_mm, report->imu + 13, sizeof(input->range_mm));
+    input->range_us = report->imu[15];
+    if (input->range_us > input->elapsed_us ||
+        input->elapsed_us - input->range_us > 30000) {
+        return -ETIMEDOUT;
+    }
+    for (int i = 0; i < 4; ++i) {
+        if (input->range_mm[i] > 1500) {
+            return -ERANGE;
+        }
+    }
+#endif
     float norm = 0;
     for (int i = 0; i < 4; ++i) {
         norm += input->quat[i] * input->quat[i];

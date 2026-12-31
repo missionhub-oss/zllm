@@ -18,6 +18,76 @@ python3.12 demos/gait/demo.py --out .walk-work/runs/gait
 
 已有本地环境时，可以设置 `ZEPHYR_BASE` 指向 Zephyr `v4.5.0-rc2` 的 west 工作区源码目录，设置 `WALK_QEMU` 指向由本补丁构建的 `qemu-system-aarch64`。默认按 [QEMU 固定提交](https://github.com/processmission/qemu/commit/2011cb7c9eb33f5d8b19e52688a5bdd7f4f91738) 构建。Linux 无显示环境可以设置 `MUJOCO_GL=egl` 并安装 EGL 驱动。仅需要运行评测时可传 `--no-video`。
 
+## 16 米综合跑道
+
+在同一条路上分别步行和跑步。两次使用同一个 Zephyr 固件，每次从静止开始，途中连续通过 12 个路段，越过 16 米的终点线后减速并站稳。一条命令完成构建、执行、复核和录像。打开输出目录中的 `gait.html` 即可切换两次回放。两个原速视频分别保存在 `walk/gait.mp4` 和 `run/gait.mp4`。
+
+```sh
+python3.12 demos/gait/demo.py --terrain track --gait both --out .walk-work/runs/track
+```
+
+只需要一种步态时，使用 `--gait walk` 或 `--gait run`。已有固件时，可以直接执行以下命令再跑一次。
+
+```sh
+export TMPDIR="$PWD/.walk-work"
+export PYTHONDONTWRITEBYTECODE=1
+PY="$PWD/.walk-work/venv/bin/python"
+DEMO="$PWD/demos/gait"
+OUT="$PWD/.walk-work/runs/track_run"
+"$PY" "$DEMO/run.py" --terrain track --gait run --out "$OUT"
+"$PY" "$DEMO/verify.py" "$OUT"
+"$PY" "$DEMO/render.py" "$OUT" --output "$OUT/gait.mp4"
+"$PY" "$DEMO/render.py" "$OUT" --output "$OUT/gait.html"
+```
+
+固件包含短程步行、短程跑步、长程步行和长程跑步四份参考轨迹。Zephyr Shell 分别接受 `zllm gait start`、`zllm gait start run`、`zllm gait start track_walk` 和 `zllm gait start track_run`。程序启动后不再接收人工步态指令。长程步行计划 96 步，每步 404 毫秒。长程跑步计划 100 步，每步 268 毫秒。路面类型、碰撞结果、全局位置和评测结果均不传入控制器。终点线只供评测，机器人根据选定的步数减速，停止位置会随摩擦和滑动距离变化。
+
+可用 `ffprobe -v error -show_entries format_tags=comment .walk-work/runs/track/run/gait.mp4` 查看录像绑定的提交、固件、策略、种子、地形、场景和原始轨迹摘要。用 `verify.py` 核验对应的实验目录。摘要可检查文件是否对应，无法证明真机执行。
+
+### 路面与障碍物
+
+[跑道模型](track.py) 以米为单位，宽 1.84 米。表中是种子 0 的滑动摩擦系数。其他种子按同一个比例改变各路面的摩擦。地面接触优先级高于脚掌，每次接触均记录物理引擎实际使用的系数。
+
+| 距起点 | 路面和障碍物 | 摩擦系数 |
+| --- | --- | --- |
+| 0 至 1.35 | 平整起步区 | 0.88 |
+| 1.35 至 2.70 | 光滑木地板 | 0.46 |
+| 2.70 至 4.05 | 粗糙橡胶 | 1.16 |
+| 4.05 至 5.45 | 湿滑地砖 | 0.24 |
+| 5.45 至 6.95 | 有凸起和凹陷的土路 | 0.73 |
+| 6.95 至 8.40 | 58 块嵌石和 8 颗可滚动的扁石 | 0.72，松动石子为 0.60 |
+| 8.40 至 9.70 | 泥地，8 个可分别下沉和回弹的接触面 | 0.47 |
+| 9.70 至 11.60 | 10 毫米圆杆、15 毫米橡胶减速带和两侧立柱 | 0.91，减速带为 0.98 |
+| 11.60 至 13.20 | 上坡，最大坡角 8° | 0.96 |
+| 13.20 至 14.00 | 坡顶平台，高约 15.6 厘米 | 0.94 |
+| 14.00 至 15.60 | 下坡，最大坡角 8° | 0.96 |
+| 15.60 起 | 终点和减速区 | 0.88 |
+
+通过 `--start-m 11.15` 可将减速带到坡脚的间距从 70 厘米缩短到 25 厘米。坡角通过 `--slope-deg` 调整。所有石子、横杆、减速带和立柱都参与碰撞。松动石子有独立质量和六个运动自由度。泥地用带弹簧和阻尼的竖直滑动面近似承重、下陷和耗能。湿滑区使用低摩擦接触。[材质代码](surfaces.py) 只负责外观。模型未求解积水流动、泥浆飞溅、土壤塑性形变或含水量变化，摩擦和刚度参数未经现场标定。
+
+### 传感与判定
+
+身体前方的四束测距光线每 20 毫秒采样一次。光线与机器人和环境的实际几何体求交，量程为 40 至 1500 毫米，模拟 1.5 毫米标准差的测量噪声，量化到 1 毫米，延迟 4 毫秒后写入外设寄存器。固件结合 IMU 姿态估算前方高差，比较远近测量并过滤遮挡。跑步时还用髋、膝编码器估计骨盆相对支撑踝的位置，按误差改变下一脚的落点。开发阶段使用 GPT 6.3 Astra 和 Gemini 4 Neon。运行过程中只执行 C 控制代码。
+
+验收以通过终点线、最大横向偏移不超过 65 厘米、没有跌倒和身体触地、在终点区连续站稳 3 秒为基础。双脚必须在每段路面分别累计接触至少 50 毫秒，碰到立柱会判定失败。步行限时从起步算 45 秒。跑步还要求从起步到越过终点线的平均速度不低于 0.58 米每秒，左右脚分别至少 12 次在对侧脚离地后落地，并且每一段都有有效腾空。每次有效腾空须连续至少 12 毫秒，按每 0.5 毫秒的物理接触记录核对。同脚反弹不计入。人体参考数据来自平地步行，跑步单独评测。
+
+单次结果中 `motion_pass` 表示是否完成路线，`posture_pass` 表示姿态检查。步行的 `gait_pass` 采用独立人体参考，跑步的 `running_pass` 采用速度和腾空检查。`success` 要求对应的检查同时通过。`result.json` 中的 `track` 包含各段实际摩擦、脚底滑移速度、泥地沉降和松动石子的位移。速度按接触点相对地面的切向速度计算，同一只脚有多个接触点时按法向力加权。统计排除法向力不足 20 牛的轻触。
+
+### 整条跑道的独立复测
+
+下面的命令使用同一份固件。两组测试使用配对的 100 个种子，从 81001 到 81100，随机化姿态、摩擦、电池、电机、编码器、通信延迟和负载。每次试验都会重新启动主板。先保存全部种子、轨迹、控制代码和固件摘要，再启动首个试验。按 [实验配置](experiment.toml) 统计，单项至少 95 次成功且没有执行错误才通过。保留未通过和提前停止的记录。测试程序按完整验收结果返回退出码，行走通过率与人体步态通过率分开统计。
+
+```sh
+"$PY" "$DEMO/batch.py" test --terrain track --gait walk --jobs 4 --out .walk-work/runs/test_walk
+"$PY" "$DEMO/batch.py" test --terrain track --gait run --jobs 4 --out .walk-work/runs/test_run
+"$PY" "$DEMO/run.py" --terrain track --gait run --seed 81001 --out .walk-work/runs/repeat_run
+"$PY" "$DEMO/verify.py" .walk-work/runs/test_run/81001 --compare .walk-work/runs/repeat_run
+"$PY" "$DEMO/verify.py" .walk-work/runs/track_run --physics
+"$PY" "$DEMO/test_io.py" .walk-work/runs/track_run --out .walk-work/runs/track_faults
+```
+
+`--physics` 以记录中的初始条件、随机种子、QEMU 虚拟时钟及命令延迟重新初始化 MuJoCo 和全部传感器。复算时重新执行主机上的同源 C 控制器，逐项检查关节命令、原始采样、自由基座运动、石子、泥地和接触记录。精确比较适用于相同的主机与依赖版本。常规 `verify.py` 可单独核验原始报文和指令。
+
 ## 上坡和下坡
 
 不指定地形时使用平地。下列命令在同一次行走中依次经过起点平地、上坡、坡顶平台、下坡和终点平地。
@@ -80,6 +150,7 @@ flowchart LR
 * [在线控制](policy/control.c) 在 Zephyr 中读取实际收到的姿态和角速度，按支撑状态修正左右腿。程序不会读取 MuJoCo 的全局位置、接触真值或评测得分。主控没有链接推理引擎、官方步态权重或 NPU 驱动。
 * [本地伺服回路](policy/servo.c) 每 0.5 毫秒使用关节测量值计算力矩请求。[驱动板模型](drive/README.md) 计算 10 kHz 电流环、20 kHz PWM、三相电流、电池压降、再生和温升。机械引擎接收减速器输出的实际力矩。初始位姿只在复位时写入。控制期间基座和足部均由物理引擎积分。
 * [传感器](sensors.py) 对陀螺仪和加速度计读数施加偏置、采样噪声与量化，用 VQF 估计姿态。每毫秒更新一次估计，每 5 毫秒发送一次姿态。姿态传感器器件内部算法、USB 控制器和轴承间隙未经真机标定。
+* [接触记录](contacts.py) 独立采集足底接触、受力、相对滑动和腾空事件。测距读数与足底接触记录相互独立，只有前者通过网关发给主控。网关在 IMU 报告之后的三个寄存器中保存四个 16 位距离码和一个 32 位采样时间。读数为零表示超出量程，超过 30 毫秒未更新会停止发出新指令。
 
 ### 通信与时钟
 
@@ -92,6 +163,8 @@ flowchart LR
 [同步程序](bridge.py) 从 QMP 读取 `QEMU_CLOCK_VIRTUAL`。QEMU 用 `-S` 暂停启动。在第一条指令执行前设置虚拟定时器。虚拟时间达到 250 毫秒时检查 Shell，随后每 4 毫秒发送一个启动命令字节，给 UART 留出处理时间。500 毫秒时确认固件进入运行状态并开始正式采样。实际暂停时刻以 QMP 读数为准。
 
 每个控制窗口由主板虚拟定时器触发暂停，传感器和机械模型推进到该时刻，再继续运行 CPU。主机计算期间虚拟时间停止。未满一个 0.5 毫秒机械步的余量保留到下一个窗口。指令到达之前保持上一条目标。用单线程 TCG 和 `-icount shift=4,align=off,sleep=off` 复测。该指令计时模型不能预测 AX650 实板的最坏执行时间。详见 [QEMU 计时说明](https://www.qemu.org/docs/master/devel/tcg-icount.html)。
+
+网关在采样后的第 250 微秒开放本周期的 CAN 发送。如果固件尚未算完，网关等到固件实际交付命令才发送。总线延迟、排队和逐帧占用时间另计。`tx_phase_overruns` 记录晚于该时刻完成的周期数，`missed_deadlines` 记录错过 4 毫秒控制周期的次数。加上 `--tx-phase-us 0` 可以复测固件交付后立即启动发送的方式。
 
 ## 测试和复现
 
@@ -122,7 +195,7 @@ DEMO="$PWD/demos/gait"
 | --- | --- |
 | `config.json`、`result.json` | UTC 时间、Git 提交、工作目录状态、固件及策略标识、物理参数、耗时、验收结果与文件摘要 |
 | `trace.npz` | 每个控制窗口的输入、输出、关节姿态、触地、功率、能耗、CAN 帧、采样及到达时间 |
-| `samples.npz` | 每 0.5 毫秒留存一次 22 轴的相电流、母线电压、温度与编码器原始码，每毫秒留存一次 IMU 原始样本 |
+| `samples.npz` | 每 0.5 毫秒留存 22 轴的相电流、母线电压、温度、编码器原始码和地面接触，每毫秒留存 IMU 样本，每 20 毫秒留存四束测距原始码 |
 | `uart.log`、`zephyr.tlg` | 主板启动、固件标识、Shell 启动命令、每个控制周期的 Zephyr 遥测 |
 | `gait.json` | 各通道误差、支撑时间、周期分数和失败项 |
 | `frozen.json`、`trials.jsonl`、`summary.json` | 批次冻结清单、逐次记录、成功次数和执行错误 |

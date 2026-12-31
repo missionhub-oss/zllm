@@ -8,15 +8,24 @@ from dataclasses import asdict
 from pathlib import Path
 
 from build import CONFIG, HERE, ROOT, WORK, digest
-from run import trial, write_json
-from terrain import FLAT, Terrain, add_arguments, from_args, mixed_course
+from evaluate import criteria
+from run import course_for_seed, trial, write_json
+from terrain import FLAT, add_arguments, from_args, load_course, mixed_course
 from verify import audit
 
 
 def run_one(out, seed, frozen, qemu):
     try:
         course = frozen["courses"][str(seed)]
-        trial(out, "qemu", seed, qemu=qemu, terrain=Terrain(**course))
+        trial(
+            out,
+            "qemu",
+            seed,
+            qemu=qemu,
+            terrain=load_course(course),
+            gait=frozen["gait"],
+            tx_phase_us=frozen["tx_phase_us"],
+        )
         data = audit(out)
         if (
             data["policy_id"] != frozen["policy_id"]
@@ -28,6 +37,8 @@ def run_one(out, seed, frozen, qemu):
             or data["gait_reference"] != frozen["gait_reference"]
             or data["gait_limits"] != frozen["gait_limits"]
             or data["terrain"] != course
+            or data["mode"] != frozen["mode"]
+            or data["settings"]["tx_phase_us"] != frozen["tx_phase_us"]
         ):
             raise RuntimeError("Build or setup changed within a frozen batch")
         return {
@@ -35,6 +46,7 @@ def run_one(out, seed, frozen, qemu):
             for key in (
                 "seed",
                 "terrain",
+                "mode",
                 "distance_m",
                 "peak_lateral_m",
                 "simulation_s",
@@ -48,9 +60,15 @@ def run_one(out, seed, frozen, qemu):
                 "gait_cycle_pass_ratio",
                 "energy_j",
                 "missed_deadlines",
+                "tx_phase_overruns",
                 "wall_s",
                 "success",
+                "flight_count",
+                "median_flight_ms",
+                "mean_speed_m_s",
+                "running_pass",
             )
+            if key in data
         } | {"record": digest(out / "result.json")}
     except (
         AssertionError,
@@ -65,15 +83,12 @@ def run_one(out, seed, frozen, qemu):
         return failure
 
 
-def batch(out, suite, jobs, qemu, terrain=FLAT):
+def batch(out, suite, jobs, qemu, terrain=FLAT, gait="walk", tx_phase_us=None):
     protocol = CONFIG["evaluation"]
+    long_route = terrain and terrain.kind == "track"
+    first = CONFIG["track"]["first_test_seed"] if long_route else protocol["first_test_seed"]
     seeds = (
-        list(
-            range(
-                protocol["first_test_seed"],
-                protocol["first_test_seed"] + protocol["test_count"],
-            )
-        )
+        list(range(first, first + protocol["test_count"]))
         if suite == "test"
         else protocol[suite]
     )
@@ -82,14 +97,21 @@ def batch(out, suite, jobs, qemu, terrain=FLAT):
     binary = (qemu or WORK / "build-qemu/qemu-system-aarch64").resolve()
     if not binary.is_file() or build.get("elf") != digest(WORK / "firmware/zephyr/zephyr.elf"):
         raise ValueError("Build QEMU and the Zephyr firmware first")
+    mode = "track_" + gait if long_route else gait
     frozen = {
         "suite": suite,
+        "gait": gait,
+        "tx_phase_us": CONFIG["gateway"]["tx_phase_us"] if tx_phase_us is None else tx_phase_us,
+        "mode": mode,
         "seeds": seeds,
-        "courses": {str(seed): asdict(terrain or mixed_course(seed)) for seed in seeds},
+        "courses": {
+            str(seed): asdict(course_for_seed(terrain or mixed_course(seed), seed))
+            for seed in seeds
+        },
         "policy_id": build["policy_id"],
         "elf": build["elf"],
         "qemu": digest(binary),
-        "task": CONFIG["task"],
+        "task": criteria(CONFIG["task"], mode),
         "protocol": digest(HERE / "experiment.toml"),
         "git": subprocess.check_output(
             ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True
@@ -110,7 +132,12 @@ def batch(out, suite, jobs, qemu, terrain=FLAT):
                 print(json.dumps(record, allow_nan=False), file=log, flush=True)
     counts = {
         field: sum(r.get(field, False) for r in reports)
-        for field in ("motion_pass", "posture_pass", "gait_pass", "success")
+        for field in (
+            "motion_pass",
+            "posture_pass",
+            "gait_pass" if gait == "walk" else "running_pass",
+            "success",
+        )
     }
     counts["errors"] = sum("error" in r for r in reports)
     result = {**frozen, **counts, "trials": len(reports), "wall_s": time.monotonic() - start}
@@ -136,6 +163,14 @@ if __name__ == "__main__":
     parser.add_argument("--qemu", type=Path, default=os.getenv("WALK_QEMU"))
     add_arguments(parser, batch=True)
     args = parser.parse_args()
-    summary = batch(args.out.resolve(), args.suite, args.jobs, args.qemu, from_args(args))
+    summary = batch(
+        args.out.resolve(),
+        args.suite,
+        args.jobs,
+        args.qemu,
+        from_args(args),
+        args.gait,
+        args.tx_phase_us,
+    )
     if summary["errors"] or not summary.get("accepted", True):
         raise SystemExit(1)

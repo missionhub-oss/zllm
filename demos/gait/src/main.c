@@ -19,6 +19,20 @@ static K_SEM_DEFINE(start_walk, 0, 1);
 static K_SEM_DEFINE(frame_ready, 0, 1);
 DEVICE_MMIO_TOPLEVEL_STATIC(gateway, DT_NODELABEL(gateway));
 
+#ifdef HW_MOTION_API
+static const char *const motion_names[HW_MOTIONS] = {"walk", "run", "track_walk", "track_run"};
+static uint32_t selected_motion;
+
+static uint32_t reference_offset(uint32_t mode)
+{
+    uint32_t offset = 0;
+    for (uint32_t i = 0; i < mode; ++i) {
+        offset += hw_schedule(i).frames;
+    }
+    return offset;
+}
+#endif
+
 static int read_gateway(struct hw_input *input)
 {
     mm_reg_t mmio = DEVICE_MMIO_TOPLEVEL_GET(gateway);
@@ -63,6 +77,23 @@ static int walk_start(const struct shell *sh, size_t argc, char **argv)
     if (hw_read(&link_io->status) != HW_IDLE) {
         return -EBUSY;
     }
+#ifdef HW_MOTION_API
+    uint32_t mode = 0;
+    if (argc > 2) {
+        return -EINVAL;
+    }
+    if (argc == 2) {
+        while (mode < HW_MOTIONS && strcmp(argv[1], motion_names[mode])) {
+            ++mode;
+        }
+        if (mode == HW_MOTIONS) {
+            shell_error(sh, "Choose walk, run, track_walk or track_run");
+            return -EINVAL;
+        }
+    }
+    selected_motion = mode;
+    shell_print(sh, "Motion %s", motion_names[mode]);
+#endif
     shell_print(sh, "Starting 250 Hz joint control");
     k_sem_give(&start_walk);
     return 0;
@@ -73,12 +104,12 @@ static int walk_status(const struct shell *sh, size_t argc, char **argv)
     ARG_UNUSED(argc);
     ARG_UNUSED(argv);
     shell_print(sh, "policy %s  state %u  frames %u/%u", WALK_POLICY_ID,
-                hw_read(&link_io->status), hw_read(&link_io->response), HW_FRAMES);
+                hw_read(&link_io->status), hw_read(&link_io->response), link_io->frames);
     return 0;
 }
 
 SHELL_STATIC_SUBCMD_SET_CREATE(walk_cmds,
-    SHELL_CMD(start, NULL, "Start a single autonomous walk", walk_start),
+    SHELL_CMD(start, NULL, "Start an autonomous gait", walk_start),
     SHELL_CMD(status, NULL, "Read the active policy and step count", walk_status),
     SHELL_SUBCMD_SET_END);
 SHELL_SUBCMD_ADD((zllm), gait, &walk_cmds, "Humanoid gait simulation", NULL, 0, 0);
@@ -86,19 +117,27 @@ SHELL_SUBCMD_ADD((zllm), gait, &walk_cmds, "Humanoid gait simulation", NULL, 0, 
 int main(void)
 {
     struct hw_state state = {0};
-    size_t bytes = zllm_tlog_buffer_bytes(HW_FRAMES);
+    const struct hw_reference *plan = walk_reference;
+#ifdef HW_MOTION_API
+    uint32_t frames = hw_schedule(HW_WALK).frames;
+    uint32_t total = reference_offset(HW_MOTIONS);
+    uint32_t capacity = HW_MAX_FRAMES;
+#else
+    uint32_t frames = HW_FRAMES, total = HW_FRAMES, capacity = HW_FRAMES;
+#endif
+    size_t bytes = zllm_tlog_buffer_bytes(capacity);
     void *buf = (uint8_t *)link_io + HW_TRACE_OFFSET;
 
     BUILD_ASSERT(sizeof(struct hw_mailbox) <= HW_TRACE_OFFSET);
     if ((uintptr_t)walk_reference_end - (uintptr_t)walk_reference !=
-        HW_FRAMES * sizeof(*walk_reference) ||
+        total * sizeof(*walk_reference) ||
         bytes + HW_TRACE_OFFSET > DT_REG_SIZE(DT_NODELABEL(walk_io)) ||
         zllm_tlog_ring_bind(&trace, buf, bytes, false, false)) {
         hw_publish(&link_io->status, HW_ERROR);
         return -EINVAL;
     }
     link_io->abi = HW_ABI;
-    link_io->frames = HW_FRAMES;
+    link_io->frames = frames;
     link_io->hz = sys_clock_hw_cycles_per_sec();
     DEVICE_MMIO_TOPLEVEL_MAP(gateway, K_MEM_CACHE_NONE);
     IRQ_CONNECT(DT_IRQN(DT_NODELABEL(gateway)), DT_IRQ(DT_NODELABEL(gateway), priority),
@@ -109,8 +148,13 @@ int main(void)
            arch_num_cpus(), link_io->hz, WALK_POLICY_ID);
     hw_publish(&link_io->status, HW_IDLE);
     k_sem_take(&start_walk, K_FOREVER);
+#ifdef HW_MOTION_API
+    frames = hw_set_mode(&state, selected_motion);
+    plan += reference_offset(selected_motion);
+    link_io->frames = frames;
+#endif
     hw_publish(&link_io->status, HW_RUNNING);
-    for (uint32_t seq = 1; seq <= HW_FRAMES; ++seq) {
+    for (uint32_t seq = 1; seq <= frames; ++seq) {
         while (hw_read(&link_io->request) == seq - 1) {
             k_sem_take(&frame_ready, K_FOREVER);
         }
@@ -126,7 +170,7 @@ int main(void)
             hw_publish(&link_io->status, HW_ERROR);
             return -EIO;
         }
-        hw_control(&state, walk_reference, &input, &output);
+        hw_control(&state, plan, &input, &output);
         if (write_gateway(&output)) {
             hw_publish(&link_io->status, HW_ERROR);
             return -EIO;
@@ -142,6 +186,6 @@ int main(void)
         hw_publish(&link_io->response, seq);
     }
     hw_publish(&link_io->status, HW_DONE);
-    printk("zLLM gait complete  frames=%u\n", HW_FRAMES);
+    printk("zLLM gait complete  frames=%u\n", frames);
     return 0;
 }

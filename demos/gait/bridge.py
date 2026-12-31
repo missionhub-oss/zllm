@@ -11,6 +11,7 @@ from contextlib import ExitStack
 from pathlib import Path
 
 import numpy as np
+from build import MOTIONS
 
 ABI = 0x574C4B32
 PAGE_OFFSET = 0x10000000
@@ -23,14 +24,20 @@ START_NS = 500_000_000
 
 
 class Native:
-    def __init__(self, work, reference):
+    def __init__(self, work, reference, mode="walk", *, timing=None):
         self.transport = work / "transport.so"
         self.library = ct.CDLL(str(work / "control.so"))
         self.library.hw_control.argtypes = [ct.c_void_p] * 4
         self.library.hw_control.restype = None
         self.library.hw_state_size.restype = ct.c_size_t
         self.state = ct.create_string_buffer(self.library.hw_state_size())
+        if mode != "walk":
+            self.library.hw_set_mode.argtypes = [ct.c_void_p, ct.c_uint32]
+            self.library.hw_set_mode.restype = ct.c_uint32
+            if self.library.hw_set_mode(self.state, MOTIONS.index(mode)) != len(reference):
+                raise ValueError("Unexpected motion length")
         self.reference = reference
+        self.timing = timing
         self.clocks = {"source": "offline fixed step"}
         self.elapsed_ns = 0
 
@@ -46,6 +53,10 @@ class Native:
         before = time.monotonic_ns()
         self.apply(obs, out)
         self.frames.hw_commands(out.ctypes.data, tx.ctypes.data)
+        if self.timing is not None:
+            deadlines, latency = self.timing
+            self.elapsed_ns = int(deadlines[index])
+            return (time.monotonic_ns() - before) / 1000, 0, int(latency[index])
         self.elapsed_ns += PERIOD_NS
         return (time.monotonic_ns() - before) / 1000, 0, 0
 
@@ -56,7 +67,7 @@ class Native:
 
 
 class Board:
-    def __init__(self, stack: ExitStack, work, run, binary, frames, policy_id):
+    def __init__(self, stack: ExitStack, work, run, binary, frames, policy_id, mode="walk"):
         self.io = ct.CDLL(str(work / "transport.so"))
         common = [ct.c_void_p, ct.c_void_p, ct.c_uint32, ct.c_void_p]
         self.io.hw_submit.argtypes = common + [ct.c_uint32]
@@ -128,7 +139,9 @@ class Board:
                 break
             except (FileNotFoundError, ConnectionRefusedError):
                 if self.proc.poll() is not None or time.monotonic() > until:
-                    raise RuntimeError(f"QMP unavailable, see {self.run / 'uart.log'}") from None
+                    raise RuntimeError(
+                        f"QMP unavailable, see {self.run / 'uart.log'}"
+                    ) from None
                 time.sleep(0.005)
         self.reader = stack.enter_context(self.qmp.makefile("rb"))
         if "QMP" not in json.loads(self.reader.readline()):
@@ -138,7 +151,7 @@ class Board:
         self.clocks["shell_ready_ns"] = self.advance_to(SHELL_NS)
         self._expect(1)
         abi, _, _, _, n, hz, _, _, identifier = HEADER.unpack_from(self.mapping)
-        if abi != ABI or n != frames or identifier.rstrip(b"\0").decode() != policy_id:
+        if abi != ABI or not n or identifier.rstrip(b"\0").decode() != policy_id:
             raise RuntimeError("Firmware and host builds differ")
         self.hz = hz
         # QEMU ARM gt_get_countervalue() divides by an integer nanosecond period.
@@ -148,12 +161,15 @@ class Board:
         self.clocks["timer_hz"] = hz
         # Give the UART an event loop turn for each byte before the idle CPUs
         # can advance the virtual clock directly to the first sensor deadline.
-        for n, byte in enumerate(b"zllm gait start\r", 1):
+        command = "zllm gait start" + ("" if mode == "walk" else " " + mode)
+        for n, byte in enumerate((command + "\r").encode("ascii"), 1):
             self.proc.stdin.write(bytes([byte]))
             self.proc.stdin.flush()
             self.advance_to(SHELL_NS + n * PERIOD_NS)
         self.origin = self.advance_to(START_NS)
         self._expect(2)
+        if HEADER.unpack_from(self.mapping)[4] != frames:
+            raise RuntimeError("Firmware selected the wrong motion")
         self.clocks["start_icount"] = self.query("query-replay")["icount"]
         self.clocks["virtual_start_ns"] = self.origin
         self.elapsed_ns = 0
@@ -216,9 +232,13 @@ class Board:
         for _ in range(4):
             deadline = self.origin + (1 + self.elapsed_ns // PERIOD_NS) * PERIOD_NS
             self.elapsed_ns = self.advance_to(deadline) - self.origin
-            ret = self.io.hw_receive(self.pointer, self.port, seq, obs.ctypes.data, tx.ctypes.data)
+            ret = self.io.hw_receive(
+                self.pointer, self.port, seq, obs.ctypes.data, tx.ctypes.data
+            )
             if ret < 0:
-                raise RuntimeError(f"AX650 peripheral error at {seq}, see {self.run / 'uart.log'}")
+                raise RuntimeError(
+                    f"AX650 peripheral error at {seq}, see {self.run / 'uart.log'}"
+                )
             if ret == 1:
                 start, end = struct.unpack_from("<QQ", self.mapping, 24)
                 latency = end * self.tick_ns - sample
