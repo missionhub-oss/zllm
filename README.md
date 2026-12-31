@@ -110,6 +110,7 @@ python3 -m unittest discover -s zllm/tests -v
 - [RKNPU Pipeline Profiling](docs/rknpu-profiling.md)
 - [ROCK 5B+ Decode Experiments](docs/rk3588-decode.md)
 - [ATK-DLRK3588 Guide](docs/atk-dlrk3588.md)
+- [M5Stack AI Pyramid (AX8850) Guide](docs/m5stack-ai-pyramid.md)
 
 ## Acknowledgments
 

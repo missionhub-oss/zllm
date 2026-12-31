@@ -110,6 +110,7 @@ python3 -m unittest discover -s zllm/tests -v
 - [RKNPU 流水线性能分析工具](docs/rknpu-profiling.md)
 - [ROCK 5B+ 单流解码实验](docs/rk3588-decode.md)
 - [ATK-DLRK3588 开发板指南](docs/atk-dlrk3588.md)
+- [M5Stack AI Pyramid (AX8850) 开发板指南](docs/m5stack-ai-pyramid.md)
 
 ## 致谢
 
