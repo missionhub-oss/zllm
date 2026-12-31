@@ -13,15 +13,22 @@
 
 #include "ax8850.h"
 
-#define ARENA_END (CONFIG_LLM_ARENA_PHYS_ADDR + (uint64_t)CONFIG_LLM_ARENA_MAX_SIZE)
-#define MODEL_END (CONFIG_LLM_MODEL_PHYS_ADDR + (uint64_t)CONFIG_LLM_MODEL_MAX_SIZE)
+#define DRAM_BASE  ((uint64_t)DT_REG_ADDR(DT_CHOSEN(zephyr_sram)))
+#define DRAM_END   (DRAM_BASE + (uint64_t)DT_REG_SIZE(DT_CHOSEN(zephyr_sram)))
+#define ARENA_BASE ((uint64_t)CONFIG_LLM_ARENA_PHYS_ADDR)
+#define ARENA_END  (ARENA_BASE + (uint64_t)CONFIG_LLM_ARENA_MAX_SIZE)
+#define MODEL_BASE ((uint64_t)CONFIG_LLM_MODEL_PHYS_ADDR)
+#define MODEL_END  (MODEL_BASE + (uint64_t)CONFIG_LLM_MODEL_MAX_SIZE)
+
+#define RANGES_DISJOINT(a0, a1, b0, b1) (((a1) <= (b0)) || ((b1) <= (a0)))
 
 BUILD_ASSERT(IS_ALIGNED(CONFIG_LLM_ARENA_PHYS_ADDR | CONFIG_LLM_ARENA_MAX_SIZE |
 			 CONFIG_LLM_MODEL_PHYS_ADDR | CONFIG_LLM_MODEL_MAX_SIZE, BIT(21)),
 	     "AX8850 LLM regions must be 2 MiB aligned");
 BUILD_ASSERT(CONFIG_LLM_ARENA_MAX_SIZE && CONFIG_LLM_MODEL_MAX_SIZE &&
-	     ARENA_END <= CONFIG_LLM_MODEL_PHYS_ADDR &&
-	     MODEL_END <= DT_REG_ADDR(DT_CHOSEN(zephyr_sram)),
+	     RANGES_DISJOINT(ARENA_BASE, ARENA_END, MODEL_BASE, MODEL_END) &&
+	     RANGES_DISJOINT(ARENA_BASE, ARENA_END, DRAM_BASE, DRAM_END) &&
+	     RANGES_DISJOINT(MODEL_BASE, MODEL_END, DRAM_BASE, DRAM_END),
 	     "Expected non-overlapping AX8850 arena, model, and Zephyr DRAM regions");
 
 #define ID_AA64ISAR0_DP_MASK     GENMASK64(47, 44)
@@ -30,6 +37,7 @@ BUILD_ASSERT(CONFIG_LLM_ARENA_MAX_SIZE && CONFIG_LLM_MODEL_MAX_SIZE &&
 #define CORTEX_A55_PART          0xd05U
 
 static int slot_to_cpu[CONFIG_MP_MAX_NUM_CPUS];
+static unsigned int host_cpu_count;
 
 struct cpu_sample {
 	uint64_t mpidr;
@@ -87,6 +95,7 @@ static void inference_loop(void *unused1, void *unused2, void *unused3)
 int llm_ax8850_init(void)
 {
 	const unsigned int n_cpus = arch_num_cpus();
+	unsigned int slot = 0U;
 
 	for (unsigned int cpu = 0U; cpu < n_cpus; ++cpu) {
 		struct cpu_sample sample = {0};
@@ -122,8 +131,10 @@ int llm_ax8850_init(void)
 		    dotprod != 1U || lse < 2U) {
 			return -ENODEV;
 		}
-		slot_to_cpu[cpu] = (int)cpu;
+		slot_to_cpu[slot++] = (int)cpu;
 	}
+
+	host_cpu_count = slot;
 
 	k_tid_t thread = k_thread_create(&inference_thread, inference_stack,
 					 K_THREAD_STACK_SIZEOF(inference_stack), inference_loop,
@@ -139,9 +150,17 @@ int llm_ax8850_init(void)
 	return 0;
 }
 
+unsigned int llm_ax8850_cpu_count(void)
+{
+	if (!atomic_get(&inference_ready) || host_cpu_count == 0U) {
+		return arch_num_cpus();
+	}
+	return host_cpu_count;
+}
+
 int llm_ax8850_cpu(unsigned int slot)
 {
-	if (!atomic_get(&inference_ready)) {
+	if (!atomic_get(&inference_ready) || slot >= host_cpu_count) {
 		return (int)slot;
 	}
 	return slot_to_cpu[slot];

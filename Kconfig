@@ -17,6 +17,31 @@ config LLM_AX8850
 	bool
 	default y if SOC_AX8850
 
+config LLM_AXNPU
+	bool "AX8850 NPU via ivshmem-flat RPC to a companion Linux VM"
+	depends on LLM_AX8850
+
+config LLM_AXNPU_NONCOHERENT
+	bool "Maintain shared window caches explicitly"
+	depends on LLM_AXNPU
+	help
+	  Use only with a peer that also cleans and invalidates its mappings.
+	  AX8850 Cortex-A55 cores use coherent Normal WB memory.
+
+if LLM_AXNPU
+
+config LLM_AXNPU_PEER_ID
+	int "Remote ivshmem-flat peer ID hosting zllm-npu-daemon"
+	range 0 65534
+	default 1
+
+config LLM_AXNPU_MODEL_SIZE
+	hex "Preloaded axmodel bytes (can also be supplied to device axnpu load)"
+	range 0x0 0x30000000
+	default 0x0
+
+endif
+
 config LLM_DECODE_EXPERIMENTS
 	bool "Build RK3588 low-bit decode and prompt lookup verification"
 	depends on LLM_RK3588

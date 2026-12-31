@@ -120,8 +120,8 @@ int main(void)
 		printf("[err] AX8850 CPU setup failed: %d\n", rc);
 		return rc;
 	}
-	printf("[cpu] verified %u cores, inference entry on CPU %d (A55)\n",
-	       arch_num_cpus(), llm_ax8850_cpu(0));
+	printf("[cpu] verified %u host cores, inference entry on CPU %d (A55)\n",
+	       llm_ax8850_cpu_count(), llm_ax8850_cpu(0));
 	return llm_ax8850_run(run_app, NULL, 0, NULL);
 #else
 	return run_app(NULL, 0, NULL);

@@ -14,6 +14,9 @@
 
 #include "cpu_ops.h"
 #include "llm_engine.h"
+#ifdef CONFIG_LLM_AXNPU
+#include "axnpu_vm.h"
+#endif
 #ifdef CONFIG_LLM_RK3588
 #include "rk3588.h"
 #endif
@@ -94,6 +97,48 @@ static int cmd_device_decode(const struct shell *sh, size_t argc, char **argv)
 
 ZLLM_SHELL_DEFINE_WRAPPER(device_info)
 ZLLM_SHELL_DEFINE_WRAPPER(device_threads)
+#ifdef CONFIG_LLM_AXNPU
+static int cmd_device_axnpu(const struct shell *sh, size_t argc, char **argv)
+{
+	const char *op = argv[1];
+	int rc;
+
+	if (argc > 2 && strcmp(op, "load")) {
+		return -EINVAL;
+	}
+	if (!strcmp(op, "status")) {
+		struct axnpu_status state;
+
+		axnpu_vm_status(&state);
+		shell_print(sh, "vm=%u online=%u generation=%llu mode=%s backend=%s "
+			    "model_bytes=%u tokens=%u error=%d",
+			    state.vm_state, state.online, (unsigned long long)state.generation,
+			    state.verify ? "rpc-verify" : "ax-engine",
+			    state.online && zllm_engine_axnpu_active() ? "axnpu" : "cpu",
+			    state.model_bytes, state.history_count, state.last_error);
+		return 0;
+	}
+	if (!strcmp(op, "start") || !strcmp(op, "reset")) {
+		rc = axnpu_vm_start(!strcmp(op, "reset"));
+	} else if (!strcmp(op, "ping")) {
+		rc = axnpu_vm_ping();
+	} else if (!strcmp(op, "load")) {
+		rc = zllm_engine_load(ZLLM_BACKEND_AXNPU, llm_ax8850_cpu_count(),
+				      argc == 3 ? argv[2] : NULL);
+	} else if (!strcmp(op, "cpu_fallback")) {
+		rc = zllm_engine_cpu_fallback();
+	} else {
+		return -EINVAL;
+	}
+	if (rc) {
+		shell_error(sh, "axnpu %s failed (%d)", op, rc);
+	} else {
+		shell_print(sh, "axnpu %s OK", op);
+	}
+	return rc;
+}
+ZLLM_SHELL_DEFINE_WRAPPER(device_axnpu)
+#endif
 #ifdef CONFIG_LLM_DECODE_EXPERIMENTS
 ZLLM_SHELL_DEFINE_WRAPPER(device_decode)
 #endif
@@ -111,6 +156,10 @@ SHELL_STATIC_SUBCMD_SET_CREATE(
 		      ZLLM_SHELL_HANDLER(device_info), 1, 0),
 	SHELL_CMD_ARG(threads, NULL, "Set/show active worker thread count",
 		      ZLLM_SHELL_HANDLER(device_threads), 1, 1),
+#ifdef CONFIG_LLM_AXNPU
+	SHELL_CMD_ARG(axnpu, NULL, "status|ping|start|reset|load [axmodel_bytes]|cpu_fallback",
+		      ZLLM_SHELL_HANDLER(device_axnpu), 2, 1),
+#endif
 #ifdef CONFIG_LLM_DECODE_EXPERIMENTS
 	SHELL_CMD_ARG(decode, NULL, "Select CPU decode path: <q8|w4|exact|spec>",
 		      ZLLM_SHELL_HANDLER(device_decode), 2, 0),

@@ -343,7 +343,11 @@ static void tp_worker_entry(void *p1, void *p2, void *p3)
 
 int tp_init(uint32_t max_threads)
 {
+#if defined(CONFIG_LLM_AX8850) && defined(CONFIG_SMP)
+	uint32_t cpus = llm_ax8850_cpu_count();
+#else
 	uint32_t cpus = arch_num_cpus();
+#endif
 
 	if (max_threads == 0 || max_threads > cpus) {
 		max_threads = cpus;

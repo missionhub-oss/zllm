@@ -17,6 +17,10 @@
 #include "cpu_ops.h"
 #include "llm_engine.h"
 #include "llm_sessions.h"
+#ifdef CONFIG_LLM_AXNPU
+#include "axnpu_vm.h"
+#include "ax8850.h"
+#endif
 #ifdef CONFIG_LLM_DECODE_EXPERIMENTS
 #include "exact_head.h"
 #include "spec.h"
@@ -67,6 +71,96 @@ static struct zllm_engine_state g_eng = {
 	.max_gen = 0U,
 	.rng = 42ULL,
 };
+
+#ifdef CONFIG_LLM_AXNPU
+static struct {
+	uint32_t base, cap, count;
+	uint32_t tokens[CONFIG_LLM_DEFAULT_CTX];
+} ax_slots[LLM_NUM_SESSIONS];
+static struct axnpu_model_meta g_ax_meta;
+static uint32_t g_ax_kv_pos;
+static uint32_t g_ax_prompt_buf[MAX_PROMPT_TOKENS];
+static uint32_t g_ax_gen_buf[MAX_GEN_TOKENS];
+
+bool zllm_engine_axnpu_active(void)
+{
+	return g_eng.backend == ZLLM_BACKEND_AXNPU;
+}
+
+static void restore_cpu_kv(void)
+{
+	uint32_t base = g_llm.kv_base, cap = g_llm.kv_cap, pos = g_llm.kv_pos;
+
+	g_eng.backend = ZLLM_BACKEND_CPU;
+	for (size_t i = 0; i < ARRAY_SIZE(ax_slots); i++) {
+		if (ax_slots[i].count) {
+			llm_set_kv_window(ax_slots[i].base, ax_slots[i].cap, 0);
+			llm_prefill(ax_slots[i].tokens, ax_slots[i].count);
+		}
+	}
+	llm_set_kv_window(base, cap, pos);
+}
+
+int zllm_engine_cpu_fallback(void)
+{
+	axnpu_vm_detach();
+	if (g_eng.path == ZLLM_ENGINE_AXNPU) {
+		g_eng.path = ZLLM_ENGINE_NONE;
+		g_eng.backend = ZLLM_BACKEND_CPU;
+		g_ax_kv_pos = 0U;
+		memset(&g_ax_meta, 0, sizeof(g_ax_meta));
+	}
+	if (!zllm_engine_ready()) {
+		return zllm_engine_load(ZLLM_BACKEND_CPU, llm_ax8850_cpu_count(), NULL);
+	}
+	tp_set_threads(llm_ax8850_cpu_count());
+	if (zllm_engine_axnpu_active()) {
+		tp_enter_active();
+		restore_cpu_kv();
+		tp_leave_active();
+	}
+	return 0;
+}
+
+static bool axnpu_forward(const uint32_t *tokens, uint32_t n, uint32_t pos, bool decode)
+{
+	if (!zllm_engine_axnpu_active()) {
+		return false;
+	}
+	uint32_t slot = llm_sessions_active();
+	uint32_t *history = ax_slots[slot].tokens;
+	int rc = -ENOTSUP;
+
+	if (!pos) {
+		ax_slots[slot].count = 0;
+	}
+	if (!g_llm.need_logits && pos == ax_slots[slot].count &&
+	    pos <= CONFIG_LLM_DEFAULT_CTX && n <= CONFIG_LLM_DEFAULT_CTX - pos) {
+		memcpy(history + pos, tokens, n * sizeof(*tokens));
+		rc = axnpu_vm_infer(slot, history, pos, n, decode, g_llm.vocab_size,
+				    &g_llm.greedy_token);
+	}
+	if (rc) {
+		printf("[axnpu] CPU fallback (%d)\n", rc);
+		restore_cpu_kv();
+		axnpu_vm_detach();
+		return false;
+	}
+	ax_slots[slot].base = g_llm.kv_base;
+	ax_slots[slot].cap = g_llm.kv_cap;
+	ax_slots[slot].count = pos + n;
+	return true;
+}
+
+static void qwen3_forward(uint32_t token, uint32_t pos, bool logits)
+{
+	if (!axnpu_forward(&token, 1, pos, true)) {
+		llm_forward(token, pos, logits);
+	}
+}
+#else
+#define qwen3_forward llm_forward
+#endif
 
 double zllm_cycles_to_ms(uint64_t cyc)
 {
@@ -200,6 +294,11 @@ bool zllm_engine_ready(void)
 	if (g_eng.path == ZLLM_ENGINE_QWEN3_FAST) {
 		return g_llm.ready;
 	}
+#ifdef CONFIG_LLM_AXNPU
+	if (g_eng.path == ZLLM_ENGINE_AXNPU) {
+		return g_ax_meta.is_zaxb && g_ax_meta.tok_base != NULL;
+	}
+#endif
 #ifdef CONFIG_ZLLM_MULTI_MODEL
 	if (g_eng.path == ZLLM_ENGINE_GRAPH) {
 		return g_eng.mm_graph.initialized;
@@ -222,6 +321,15 @@ void zllm_engine_get_last_stats(struct zllm_turn_stats *out)
 
 void zllm_engine_unload(void)
 {
+#ifdef CONFIG_LLM_AXNPU
+	if (zllm_engine_axnpu_active() || g_eng.path == ZLLM_ENGINE_AXNPU) {
+		axnpu_vm_detach();
+		g_eng.backend = ZLLM_BACKEND_CPU;
+	}
+	memset(ax_slots, 0, sizeof(ax_slots));
+	memset(&g_ax_meta, 0, sizeof(g_ax_meta));
+	g_ax_kv_pos = 0U;
+#endif
 	(void)zllm_disable_npu_offload();
 	if (g_eng.path == ZLLM_ENGINE_QWEN3_FAST) {
 		if (g_llm.ready) {
@@ -242,6 +350,17 @@ void zllm_engine_unload(void)
 
 void zllm_engine_clear_kv(void)
 {
+#ifdef CONFIG_LLM_AXNPU
+	if (g_eng.path == ZLLM_ENGINE_AXNPU) {
+		g_ax_kv_pos = 0U;
+		axnpu_vm_clear(0U);
+		return;
+	}
+	if (zllm_engine_axnpu_active()) {
+		ax_slots[llm_sessions_active()].count = 0;
+		axnpu_vm_clear(llm_sessions_active());
+	}
+#endif
 	if (g_eng.path == ZLLM_ENGINE_QWEN3_FAST && g_llm.ready) {
 		llm_sessions_reset_active();
 	}
@@ -468,8 +587,141 @@ static int load_graph_path(const void *model_ptr, enum zllm_backend backend, uin
 }
 #endif
 
+#ifdef CONFIG_LLM_AXNPU
+static int load_axnpu_zaxb_path(const char *size_hint)
+{
+	uint64_t t0 = k_cycle_get_64();
+	struct axnpu_status status;
+	int rc;
+
+	axnpu_vm_status(&status);
+	if (!status.online) {
+		rc = axnpu_vm_start(false);
+		if (rc) {
+			return rc;
+		}
+		axnpu_vm_status(&status);
+	}
+	if (size_hint && size_hint[0] == '/') {
+		rc = axnpu_vm_load_path(size_hint);
+		if (rc) {
+			return rc;
+		}
+		axnpu_vm_meta(&g_ax_meta);
+		g_ax_kv_pos = 0U;
+		printf("[axnpu] loaded path %s (layers=%u, ctx=%u, cmm=%u MiB)\n",
+		       size_hint, g_ax_meta.n_layers, g_ax_meta.max_seq,
+		       g_ax_meta.cmm_used_kib / 1024U);
+		return 0;
+	}
+
+	uint64_t bytes = 0U;
+
+	if (size_hint) {
+		int err = 0;
+
+		bytes = shell_strtoull(size_hint, 0, &err);
+		if (err || !bytes || bytes > UINT32_MAX) {
+			return -EINVAL;
+		}
+	} else if (!axnpu_vm_has_zaxb()) {
+		bytes = CONFIG_LLM_AXNPU_MODEL_SIZE;
+	}
+
+	if (status.verify) {
+		if (!bytes) {
+			bytes = CONFIG_LLM_AXNPU_MODEL_SIZE;
+		}
+		return axnpu_vm_load((uint32_t)bytes);
+	}
+
+	if (!axnpu_vm_has_zaxb()) {
+		if (!bytes) {
+			return -EINVAL;
+		}
+		/* Legacy single-graph .axmodel uses CPU .asmbin for tokenizer & fallback. */
+		rc = zllm_engine_load(ZLLM_BACKEND_CPU, llm_ax8850_cpu_count(), NULL);
+		if (rc || g_eng.path != ZLLM_ENGINE_QWEN3_FAST) {
+			return rc ? rc : -ENOTSUP;
+		}
+		rc = axnpu_vm_load((uint32_t)bytes);
+		if (!rc) {
+			g_eng.backend = ZLLM_BACKEND_AXNPU;
+		}
+		return rc;
+	}
+
+	zllm_engine_unload();
+	rc = axnpu_vm_load((uint32_t)bytes);
+	if (rc) {
+		return rc;
+	}
+	axnpu_vm_meta(&g_ax_meta);
+	if (!g_ax_meta.is_zaxb || !g_ax_meta.tok_base ||
+	    g_ax_meta.tok_size < sizeof(tok_header_t)) {
+		axnpu_vm_detach();
+		return -EINVAL;
+	}
+
+	const tok_header_t *th = (const tok_header_t *)g_ax_meta.tok_base;
+
+	if (th->off_b2t + 256U * sizeof(uint32_t) > g_ax_meta.tok_size ||
+	    th->off_offsets + (size_t)(g_ax_meta.vocab_size + 1U) * sizeof(uint32_t) >
+		    g_ax_meta.tok_size ||
+	    th->off_bytes > g_ax_meta.tok_size ||
+	    th->off_ht + (size_t)(g_ax_meta.ht_mask + 1U) * sizeof(merge_entry_t) >
+		    g_ax_meta.tok_size) {
+		axnpu_vm_detach();
+		return -EINVAL;
+	}
+
+	memset(&g_llm, 0, sizeof(g_llm));
+	g_llm.b2t = (const uint32_t *)(g_ax_meta.tok_base + th->off_b2t);
+	g_llm.tok_offs = (const uint32_t *)(g_ax_meta.tok_base + th->off_offsets);
+	g_llm.tok_bytes = g_ax_meta.tok_base + th->off_bytes;
+	g_llm.ht = (const merge_entry_t *)(g_ax_meta.tok_base + th->off_ht);
+	g_llm.ht_mask = g_ax_meta.ht_mask;
+	g_llm.vocab_size = g_ax_meta.vocab_size;
+	g_llm.dim = g_ax_meta.hidden_size;
+	g_llm.n_layers = g_ax_meta.n_layers;
+	g_llm.max_seq = g_ax_meta.max_seq;
+	g_llm.eos_1 = g_ax_meta.eos_1;
+	g_llm.eos_2 = g_ax_meta.eos_2;
+	g_llm.kv_pos = 0U;
+	g_llm.kv_cap = g_ax_meta.max_seq;
+	g_llm.ready = false;
+
+	g_ax_kv_pos = 0U;
+	g_eng.path = ZLLM_ENGINE_AXNPU;
+	g_eng.backend = ZLLM_BACKEND_AXNPU;
+	ensure_effort_inited();
+#ifdef CONFIG_ZLLM_RUNTIME
+	enum zllm_chat_family fam = (enum zllm_chat_family)g_ax_meta.chat_family;
+
+	if (fam == ZLLM_CHAT_CHATML_QWEN3 && g_ax_meta.think_start_id == 0U) {
+		fam = ZLLM_CHAT_MINICPM;
+	}
+	g_eng.chat_family = fam;
+	g_eng.effort_ctrl.family = fam;
+#endif
+
+	uint64_t t1 = k_cycle_get_64();
+
+	printf("model   : %s (ZAXB AX8850 NPU, %.1f ms, layers=%u, vocab=%u, ctx=%u, prefill=%u, cmm=%u MiB)\n",
+	       g_ax_meta.model_name, zllm_cycles_to_ms(t1 - t0),
+	       g_ax_meta.n_layers, g_ax_meta.vocab_size, g_ax_meta.max_seq,
+	       g_ax_meta.prefill_chunk, g_ax_meta.cmm_used_kib / 1024U);
+	return 0;
+}
+#endif
+
 int zllm_engine_load(enum zllm_backend backend, uint32_t req_threads, const char *size_hint)
 {
+#ifdef CONFIG_LLM_AXNPU
+	if (backend == ZLLM_BACKEND_AXNPU) {
+		return load_axnpu_zaxb_path(size_hint);
+	}
+#endif
 	if (CONFIG_LLM_MODEL_PHYS_ADDR == 0UL || CONFIG_LLM_MODEL_MAX_SIZE == 0UL) {
 		printf("[model] no preloaded model memory region configured on this target\n");
 		return -ENOTSUP;
@@ -490,9 +742,13 @@ int zllm_engine_load(enum zllm_backend backend, uint32_t req_threads, const char
 		return load_graph_path(model_ptr, backend, req_threads);
 	}
 #endif
+#ifdef CONFIG_LLM_AXNPU
+	if (backend == ZLLM_BACKEND_AUTO && axnpu_vm_has_zaxb()) {
+		return load_axnpu_zaxb_path(size_hint);
+	}
+#endif
 
-	printf("[model] no valid .asmbin or GGUF image found at 0x%lx\n",
-	       (unsigned long)CONFIG_LLM_MODEL_PHYS_ADDR);
+	printf("[model] no valid .asmbin, GGUF, or ZAXB image found\n");
 	return -ENOENT;
 }
 
@@ -775,6 +1031,9 @@ static int run_qwen3_fast_generation(const char *prompt, uint32_t max_tokens, bo
 
 	if (full_ctx) {
 		llm_sessions_enter_full_ctx();
+#ifdef CONFIG_LLM_AXNPU
+		memset(ax_slots, 0, sizeof(ax_slots));
+#endif
 	}
 	uint32_t kv_cap = full_ctx ? g_llm.max_seq
 				   : (g_llm.kv_cap ? g_llm.kv_cap : g_llm.max_seq);
@@ -829,7 +1088,14 @@ static int run_qwen3_fast_generation(const char *prompt, uint32_t max_tokens, bo
 
 	uint64_t t_pre0 = k_cycle_get_64();
 
-	llm_prefill(g_llm.buf_prompt, n_prompt);
+#ifdef CONFIG_LLM_AXNPU
+	if (axnpu_forward(g_llm.buf_prompt, n_prompt, g_llm.kv_pos, false)) {
+		g_llm.kv_pos += n_prompt;
+	} else
+#endif
+	{
+		llm_prefill(g_llm.buf_prompt, n_prompt);
+	}
 	uint64_t t_pre1 = k_cycle_get_64();
 	int err = zllm_dense_error();
 
@@ -886,17 +1152,17 @@ static int run_qwen3_fast_generation(const char *prompt, uint32_t max_tokens, bo
 		    g_llm.kv_pos + 3U < kv_cap) {
 			static const uint32_t close_seq[2] = { TOK_THINK_END, TOK_NL2 };
 
-			llm_forward(next_tok, g_llm.kv_pos++, false);
+			qwen3_forward(next_tok, g_llm.kv_pos++, false);
 			err = zllm_dense_error();
 			if (!err) {
-				llm_forward(close_seq[0], g_llm.kv_pos++, false);
+				qwen3_forward(close_seq[0], g_llm.kv_pos++, false);
 				err = zllm_dense_error();
 			}
 			if (!err) {
 				if (stream_output) {
 					print_qwen3_token(close_seq[0], true);
 				}
-				llm_forward(close_seq[1], g_llm.kv_pos++, true);
+				qwen3_forward(close_seq[1], g_llm.kv_pos++, true);
 				err = zllm_dense_error();
 			}
 			if (err) {
@@ -940,7 +1206,7 @@ static int run_qwen3_fast_generation(const char *prompt, uint32_t max_tokens, bo
 			continue;
 		}
 #endif
-		llm_forward(next_tok, g_llm.kv_pos, true);
+		qwen3_forward(next_tok, g_llm.kv_pos, true);
 		err = zllm_dense_error();
 		if (err) {
 			if (full_ctx) {
@@ -959,7 +1225,7 @@ static int run_qwen3_fast_generation(const char *prompt, uint32_t max_tokens, bo
 
 	if (!raw_mode) {
 		if (last_unfed && g_llm.kv_pos < kv_cap) {
-			llm_forward(next_tok, g_llm.kv_pos, false);
+			qwen3_forward(next_tok, g_llm.kv_pos, false);
 			err = zllm_dense_error();
 			if (err) {
 				if (full_ctx) {
@@ -970,7 +1236,7 @@ static int run_qwen3_fast_generation(const char *prompt, uint32_t max_tokens, bo
 			g_llm.kv_pos++;
 		}
 		if (g_llm.kv_pos + 2U < kv_cap) {
-			llm_forward(TOK_IM_END, g_llm.kv_pos, false);
+			qwen3_forward(TOK_IM_END, g_llm.kv_pos, false);
 			err = zllm_dense_error();
 			if (err) {
 				if (full_ctx) {
@@ -979,7 +1245,7 @@ static int run_qwen3_fast_generation(const char *prompt, uint32_t max_tokens, bo
 				return zllm_abort_inference(err);
 			}
 			g_llm.kv_pos++;
-			llm_forward(TOK_NL, g_llm.kv_pos, false);
+			qwen3_forward(TOK_NL, g_llm.kv_pos, false);
 			err = zllm_dense_error();
 			if (err) {
 				if (full_ctx) {
@@ -1010,6 +1276,12 @@ static int run_qwen3_fast_generation(const char *prompt, uint32_t max_tokens, bo
 
 	if (full_ctx) {
 		llm_sessions_leave_full_ctx();
+#ifdef CONFIG_LLM_AXNPU
+		if (zllm_engine_axnpu_active()) {
+			ax_slots[llm_sessions_active()].count = 0;
+			axnpu_vm_clear(llm_sessions_active());
+		}
+#endif
 	} else {
 		llm_sessions_note_turn(n_gen);
 	}
@@ -1065,6 +1337,218 @@ static int run_qwen3_fast_generation(const char *prompt, uint32_t max_tokens, bo
 	return 0;
 }
 
+#ifdef CONFIG_LLM_AXNPU
+static uint32_t axnpu_bpe_encode(const uint8_t *text, uint32_t len,
+				 uint32_t *out_ids, uint32_t max_ids, void *user)
+{
+	ARG_UNUSED(user);
+	return tok_encode_bpe(text, len, out_ids, max_ids);
+}
+
+static int run_axnpu_generation(const char *prompt, uint32_t max_tokens, bool raw_mode,
+				bool reset_kv, bool print_tokens, bool stream_output,
+				bool stream_markers)
+{
+	if (!g_ax_meta.is_zaxb || !g_ax_meta.tok_base) {
+		printf("[model] AX8850 NPU model not loaded\n");
+		return -ENODEV;
+	}
+	ensure_effort_inited();
+	if (reset_kv) {
+		g_ax_kv_pos = 0U;
+		axnpu_vm_clear(0U);
+	}
+
+	uint32_t max_seq = g_ax_meta.max_seq ? g_ax_meta.max_seq : CONFIG_LLM_DEFAULT_CTX;
+	uint32_t n_prompt = 0U;
+
+	if (raw_mode) {
+		n_prompt = tok_encode_bpe((const uint8_t *)prompt, (uint32_t)strlen(prompt),
+					  g_ax_prompt_buf, MAX_PROMPT_TOKENS);
+	} else {
+#ifdef CONFIG_ZLLM_RUNTIME
+		struct zllm_chat_special_toks sp = {
+			.bos = g_ax_meta.bos_id,
+			.eos = g_ax_meta.eos_1,
+			.im_start = g_ax_meta.im_start_id,
+			.im_end = g_ax_meta.im_end_id,
+			.think_start = g_ax_meta.think_start_id,
+			.think_end = g_ax_meta.think_end_id,
+		};
+		n_prompt = zllm_chat_encode_turn(g_eng.chat_family, &sp, ZLLM_ROLE_USER,
+						 (const uint8_t *)prompt,
+						 (uint32_t)strlen(prompt),
+						 axnpu_bpe_encode, NULL,
+						 g_ax_prompt_buf, MAX_PROMPT_TOKENS - 32U);
+		n_prompt += zllm_chat_encode_asst_open(g_eng.chat_family, &sp, g_eng.effort,
+						       axnpu_bpe_encode, NULL,
+						       g_ax_prompt_buf + n_prompt,
+						       MAX_PROMPT_TOKENS - n_prompt);
+#else
+		n_prompt = tok_encode_bpe((const uint8_t *)prompt, (uint32_t)strlen(prompt),
+					  g_ax_prompt_buf, MAX_PROMPT_TOKENS);
+#endif
+	}
+
+	if (n_prompt == 0U || n_prompt + 2U >= max_seq) {
+		printf("[model] prompt (%u tok) does not fit in NPU context (%u)\n",
+		       n_prompt, max_seq);
+		return -EINVAL;
+	}
+	if (g_ax_kv_pos > 0U && g_ax_kv_pos + n_prompt + 16U > max_seq) {
+		printf("[model] NPU context full (%u/%u), clearing KV\n", g_ax_kv_pos, max_seq);
+		g_ax_kv_pos = 0U;
+		axnpu_vm_clear(0U);
+	}
+
+	uint32_t avail = max_seq - g_ax_kv_pos - n_prompt - 1U;
+	uint32_t eff_max = (max_tokens == 0U || max_tokens > avail) ? avail : max_tokens;
+
+	if (eff_max > MAX_GEN_TOKENS) {
+		eff_max = MAX_GEN_TOKENS;
+	}
+	if (print_tokens) {
+		printf("PROMPT_TOKENS:");
+		for (uint32_t i = 0U; i < n_prompt; ++i) {
+			printf(" %u", g_ax_prompt_buf[i]);
+		}
+		printf("\n");
+	}
+
+	(void)axnpu_vm_set_sampler(g_zllm_temp, g_zllm_temp > 1e-6f ? 40U : 0U,
+				   g_zllm_temp > 1e-6f ? 0.9f : 1.0f,
+				   1.0f, 0U, g_eng.rng);
+
+	uint32_t next_tok = 0U;
+	uint64_t t_pre0 = k_cycle_get_64();
+	int rc = axnpu_vm_prefill(0U, g_ax_prompt_buf, n_prompt, &next_tok);
+	uint64_t t_pre1 = k_cycle_get_64();
+
+	if (rc != 0) {
+		printf("[axnpu] prefill failed (%d)\n", rc);
+		return rc;
+	}
+	g_ax_kv_pos += n_prompt;
+
+	if (stream_markers) {
+		printf("[STREAM_START]\n");
+		fflush(stdout);
+	}
+
+	uint32_t n_gen = 0U;
+	uint32_t dec_steps = 0U;
+	const char *stop_reason = "max_tokens";
+	bool last_unfed = false;
+	uint64_t t_dec0 = k_cycle_get_64();
+
+	while (n_gen < eff_max && g_ax_kv_pos + 1U < max_seq) {
+		if (next_tok == g_ax_meta.eos_1 ||
+		    (g_ax_meta.eos_2 != 0U && next_tok == g_ax_meta.eos_2) ||
+		    (g_ax_meta.im_end_id != 0U && next_tok == g_ax_meta.im_end_id)) {
+			stop_reason = "eos";
+			break;
+		}
+		g_ax_gen_buf[n_gen++] = next_tok;
+		if (stream_output) {
+			print_qwen3_token(next_tok, true);
+		}
+		if (n_gen >= eff_max) {
+			last_unfed = true;
+			stop_reason = (max_tokens == 0U) ? "kv_limit" : "max_tokens";
+			break;
+		}
+		if (g_ax_kv_pos + 1U >= max_seq) {
+			stop_reason = "kv_limit";
+			break;
+		}
+		rc = axnpu_vm_decode(0U, next_tok, &next_tok);
+		if (rc != 0) {
+			printf("\n[axnpu] decode failed (%d)\n", rc);
+			return rc;
+		}
+		g_ax_kv_pos++;
+		dec_steps++;
+	}
+	uint64_t t_dec1 = k_cycle_get_64();
+
+	/* Close assistant turn in NPU KV cache so multi-turn follow-ups stay coherent. */
+	if (!raw_mode) {
+		uint32_t close_toks[8];
+		uint32_t n_close = 0U;
+
+		if (last_unfed && g_ax_kv_pos + 1U < max_seq) {
+			close_toks[n_close++] = next_tok;
+		}
+#ifdef CONFIG_ZLLM_RUNTIME
+		struct zllm_chat_special_toks sp = {
+			.bos = g_ax_meta.bos_id,
+			.eos = g_ax_meta.eos_1,
+			.im_start = g_ax_meta.im_start_id,
+			.im_end = g_ax_meta.im_end_id,
+			.think_start = g_ax_meta.think_start_id,
+			.think_end = g_ax_meta.think_end_id,
+		};
+		n_close += zllm_chat_encode_turn_close(g_eng.chat_family, &sp,
+						       axnpu_bpe_encode, NULL,
+						       close_toks + n_close,
+						       ARRAY_SIZE(close_toks) - n_close);
+#endif
+		if (n_close > 0U && g_ax_kv_pos + n_close < max_seq) {
+			uint32_t dummy = 0U;
+
+			if (axnpu_vm_prefill(0U, close_toks, n_close, &dummy) == 0) {
+				g_ax_kv_pos += n_close;
+			}
+		}
+	}
+
+	if (!stream_output) {
+		for (uint32_t i = 0U; i < n_gen; ++i) {
+			print_qwen3_token(g_ax_gen_buf[i], false);
+		}
+	}
+	if (stream_markers) {
+		printf("\n[STREAM_END]\n");
+		fflush(stdout);
+	} else {
+		printf("\n");
+	}
+	if (print_tokens) {
+		printf("GEN_TOKENS:");
+		for (uint32_t i = 0U; i < n_gen; ++i) {
+			printf(" %u", g_ax_gen_buf[i]);
+		}
+		printf("\n");
+	}
+
+	double pre_ms = zllm_cycles_to_ms(t_pre1 - t_pre0);
+	double dec_ms = zllm_cycles_to_ms(t_dec1 - t_dec0);
+	double pre_tps = pre_ms > 0.0 ? ((double)n_prompt * 1000.0 / pre_ms) : 0.0;
+	double dec_tps = (dec_ms > 0.0 && dec_steps > 0U)
+			 ? ((double)dec_steps * 1000.0 / dec_ms) : 0.0;
+
+	g_eng.last_stats.prompt_toks = n_prompt;
+	g_eng.last_stats.gen_toks = n_gen;
+	g_eng.last_stats.decode_steps = dec_steps;
+	g_eng.last_stats.prefill_ms = pre_ms;
+	g_eng.last_stats.decode_ms = dec_ms;
+	g_eng.last_stats.prefill_tps = pre_tps;
+	g_eng.last_stats.decode_tps = dec_tps;
+	strncpy(g_eng.last_stats.stop_reason, stop_reason, sizeof(g_eng.last_stats.stop_reason) - 1U);
+	g_eng.last_stats.stop_reason[sizeof(g_eng.last_stats.stop_reason) - 1U] = '\0';
+
+#ifdef CONFIG_ZLLM_RUNTIME
+	(void)zllm_tlog_record(ZLLM_TLOG_EVT_PREFILL, 0U, 2U, n_prompt,
+			       (uint32_t)(pre_tps * 10.0), g_ax_kv_pos, max_seq);
+	(void)zllm_tlog_record(ZLLM_TLOG_EVT_DECODE, 0U, 2U, n_gen,
+			       (uint32_t)(dec_tps * 10.0), g_ax_kv_pos, max_seq);
+#endif
+	printf("\n[ AX8850 NPU | Prompt: %.1f t/s (%.1f ms) | Generation: %.1f t/s (%.1f ms) | %u tok, kv=%u/%u, stop=%s ]\n",
+	       pre_tps, pre_ms, dec_tps, dec_ms, n_gen, g_ax_kv_pos, max_seq, stop_reason);
+	return 0;
+}
+#endif
+
 int zllm_engine_generate_ex(const char *prompt, uint32_t max_tokens, bool raw_mode,
 			    bool reset_kv, bool print_tokens, bool stream_output,
 			    bool stream_markers, bool full_ctx)
@@ -1073,6 +1557,12 @@ int zllm_engine_generate_ex(const char *prompt, uint32_t max_tokens, bool raw_mo
 		printf("[model] model not loaded (run 'model load')\n");
 		return -ENODEV;
 	}
+#ifdef CONFIG_LLM_AXNPU
+	if (g_eng.path == ZLLM_ENGINE_AXNPU) {
+		return run_axnpu_generation(prompt, max_tokens, raw_mode, reset_kv,
+					    print_tokens, stream_output, stream_markers);
+	}
+#endif
 	if (g_eng.path == ZLLM_ENGINE_QWEN3_FAST) {
 		return run_qwen3_fast_generation(prompt, max_tokens, raw_mode, reset_kv,
 						 print_tokens, stream_output,
@@ -1161,6 +1651,70 @@ int zllm_engine_bench_pp_tg(uint32_t n_prompt, uint32_t n_gen_steps, bool do_pro
 		printf("[bench] requires a loaded model (run 'model load')\n");
 		return -EINVAL;
 	}
+
+#ifdef CONFIG_LLM_AXNPU
+	if (g_eng.path == ZLLM_ENGINE_AXNPU) {
+		uint32_t max_seq = g_ax_meta.max_seq ? g_ax_meta.max_seq : CONFIG_LLM_DEFAULT_CTX;
+
+		if (max_seq < n_prompt + n_gen_steps + 1U) {
+			printf("[bench] NPU context %u too small for %u tokens\n",
+			       max_seq, n_prompt + n_gen_steps);
+			return -EINVAL;
+		}
+		g_ax_kv_pos = 0U;
+		axnpu_vm_clear(0U);
+		(void)axnpu_vm_set_sampler(0.0f, 0U, 1.0f, 1.0f, 0U, 42ULL);
+
+		uint32_t vocab = g_ax_meta.vocab_size ? g_ax_meta.vocab_size : 32000U;
+
+		for (uint32_t i = 0U; i < n_prompt; ++i) {
+			g_ax_prompt_buf[i] = (1000U + i) % vocab;
+		}
+		uint32_t tok = 0U;
+		uint64_t t_pre0 = k_cycle_get_64();
+		int rc = axnpu_vm_prefill(0U, g_ax_prompt_buf, n_prompt, &tok);
+		uint64_t t_pre1 = k_cycle_get_64();
+
+		if (rc != 0) {
+			printf("[bench] axnpu prefill failed (%d)\n", rc);
+			return rc;
+		}
+		uint64_t t_dec0 = t_pre1;
+		uint64_t t_dec1 = t_pre1;
+
+		if (n_gen_steps > 0U) {
+			t_dec0 = k_cycle_get_64();
+			for (uint32_t i = 0U; i < n_gen_steps; ++i) {
+				rc = axnpu_vm_decode(0U, tok, &tok);
+				if (rc != 0) {
+					printf("[bench] axnpu decode failed (%d)\n", rc);
+					return rc;
+				}
+			}
+			t_dec1 = k_cycle_get_64();
+		}
+		axnpu_vm_clear(0U);
+
+		double pre_ms = zllm_cycles_to_ms(t_pre1 - t_pre0);
+
+		if (n_gen_steps == 0U) {
+			printf("[bench pp%u] backend=ax8850-npu | pp%u: %7.2f tok/s (%.2f ms) | first_token=%u\n",
+			       n_prompt, n_prompt,
+			       pre_ms > 0.0 ? (double)n_prompt * 1000.0 / pre_ms : 0.0,
+			       pre_ms, tok);
+			return 0;
+		}
+		double dec_ms = zllm_cycles_to_ms(t_dec1 - t_dec0);
+
+		printf("[bench pp%u/tg%u] backend=ax8850-npu | pp%u: %7.2f tok/s (%.2f ms) | "
+		       "tg%u: %7.2f tok/s (%.2f ms)\n",
+		       n_prompt, n_gen_steps,
+		       n_prompt, pre_ms > 0.0 ? (double)n_prompt * 1000.0 / pre_ms : 0.0, pre_ms,
+		       n_gen_steps, dec_ms > 0.0 ? (double)n_gen_steps * 1000.0 / dec_ms : 0.0,
+		       dec_ms);
+		return 0;
+	}
+#endif
 
 #ifdef CONFIG_ZLLM_MULTI_MODEL
 	if (g_eng.path == ZLLM_ENGINE_GRAPH) {
@@ -1325,6 +1879,21 @@ void zllm_engine_print_info(const struct shell *sh)
 		return;
 	}
 
+#ifdef CONFIG_LLM_AXNPU
+	if (g_eng.path == ZLLM_ENGINE_AXNPU) {
+		shell_print(sh, "model  : %s (ZAXB, AX8850 NPU via ZVisor ivshmem-flat)",
+			    g_ax_meta.model_name);
+		shell_print(sh, "dims   : layers=%u, hidden=%u, vocab=%u, prefill_chunk=%u, cmm=%u MiB",
+			    g_ax_meta.n_layers, g_ax_meta.hidden_size, g_ax_meta.vocab_size,
+			    g_ax_meta.prefill_chunk, g_ax_meta.cmm_used_kib / 1024U);
+		shell_print(sh, "context: kv=%u/%u, effort=%s, maxgen=%u, vision=%s",
+			    g_ax_kv_pos, g_ax_meta.max_seq,
+			    zllm_engine_effort_name(g_eng.effort),
+			    g_eng.max_gen, g_ax_meta.has_vision ? "yes" : "no");
+		return;
+	}
+#endif
+
 	if (g_eng.path == ZLLM_ENGINE_QWEN3_FAST) {
 		shell_print(sh, "model  : Qwen3-0.6B (.asmbin v%u, fast path)",
 			    g_llm.fp16_scales ? 2U : 1U);
@@ -1367,6 +1936,13 @@ void zllm_engine_print_stats(const struct shell *sh)
 		kv_cap = g_llm.kv_cap ? g_llm.kv_cap : g_llm.max_seq;
 		path_name = "qwen3-fast";
 	}
+#ifdef CONFIG_LLM_AXNPU
+	else if (g_eng.path == ZLLM_ENGINE_AXNPU) {
+		kv_pos = g_ax_kv_pos;
+		kv_cap = g_ax_meta.max_seq;
+		path_name = "ax8850-npu";
+	}
+#endif
 #ifdef CONFIG_ZLLM_MULTI_MODEL
 	else if (g_eng.path == ZLLM_ENGINE_GRAPH) {
 		kv_pos = g_eng.mm_graph.pos;

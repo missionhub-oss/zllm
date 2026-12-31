@@ -11,6 +11,7 @@
 #include <zephyr/shell/shell.h>
 
 int llm_ax8850_init(void);
+unsigned int llm_ax8850_cpu_count(void);
 int llm_ax8850_cpu(unsigned int slot);
 int llm_ax8850_run(shell_cmd_handler handler, const struct shell *sh,
 		   size_t argc, char **argv);

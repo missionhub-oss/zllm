@@ -1,0 +1,104 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+#include <zephyr/dt-bindings/interrupt-controller/arm-gic.h>
+#include <zephyr/dt-bindings/memory-attr/memory-attr-arm64.h>
+
+/*
+ * Pure EL1 Guest VM0 overlay for zLLM running under ZVisor on AX8850:
+ * - 7 x Cortex-A55 vCPUs (reg 0..6) booted via PSCI HVC
+ * - 32 MiB Zephyr RAM at 0x284000000 (ZVisor EL2 owns 0x280000000..0x284000000)
+ * - 768 MiB LLM_ARENA at 0x244000000, 640 MiB LLM_MODEL at 0x104000000
+ * - 1664 MiB axmodel_stage at 0x290000000 (supports ZAXB bundles up to 1.625 GiB)
+ * - 64 MiB ivshmem-flat window at 0x240000000 + MMIO 0x0a000000 + SPI 16
+ */
+
+&dram {
+	reg = <2 0x84000000 0 0x02000000>;
+};
+
+&cpu0 {
+	reg = <0>;
+};
+
+&cpu1 {
+	reg = <1>;
+};
+
+&cpu2 {
+	reg = <2>;
+};
+
+&cpu3 {
+	reg = <3>;
+};
+
+&cpu4 {
+	reg = <4>;
+};
+
+&cpu5 {
+	reg = <5>;
+};
+
+&cpu6 {
+	reg = <6>;
+};
+
+&cpu7 {
+	status = "disabled";
+};
+
+&{/psci} {
+	compatible = "arm,psci-0.2", "arm,psci";
+	method = "hvc";
+};
+
+&gic {
+	reg = <0x0 0x04901000 0x0 0x1000>,
+	      <0x0 0x04902000 0x0 0x1000>;
+	/delete-property/ interrupts;
+};
+
+&uart1 {
+	reg = <0x0 0x02017000 0x0 0x1000>;
+	status = "okay";
+};
+
+/delete-node/ &llm_arena;
+/delete-node/ &llm_model;
+
+/ {
+	llm_arena: memory@244000000 {
+		compatible = "zephyr,memory-region";
+		reg = <2 0x44000000 0 0x30000000>;
+		zephyr,memory-region = "LLM_ARENA";
+		zephyr,memory-attr = <DT_MEM_ARM64_MMU_NORMAL>;
+	};
+
+	llm_model: memory@104000000 {
+		compatible = "zephyr,memory-region";
+		reg = <1 0x04000000 0 0x28000000>;
+		zephyr,memory-region = "LLM_MODEL";
+		zephyr,memory-attr = <DT_MEM_ARM64_MMU_NORMAL>;
+	};
+
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		axmodel_stage: memory@290000000 {
+			reg = <2 0x90000000 0 0x68000000>;
+			no-map;
+		};
+	};
+
+	ivshmem: ivshmem@a000000 {
+		compatible = "qemu,ivshmem-flat";
+		reg = <0x0 0x0a000000 0x0 0x1000>,
+		      <0x2 0x40000000 0x0 0x04000000>;
+		reg-names = "mmr", "shmem";
+		interrupt-parent = <&gic>;
+		interrupts = <GIC_SPI 16 IRQ_TYPE_EDGE IRQ_DEFAULT_PRIORITY>;
+		status = "okay";
+	};
+};

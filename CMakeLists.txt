@@ -45,6 +45,13 @@ target_sources(app PRIVATE
   src/main.c
 )
 target_sources_ifdef(CONFIG_LLM_RKNPU app PRIVATE src/shell/shell_npu.c)
+if(CONFIG_LLM_AXNPU)
+  target_include_directories(app PRIVATE src/drivers/npu/axnpu)
+  target_sources(app PRIVATE
+    src/drivers/npu/axnpu/axnpu_rpc.c
+    src/drivers/npu/axnpu/axnpu_vm.c
+  )
+endif()
 
 if(CONFIG_ARM64)
   target_sources(app PRIVATE
