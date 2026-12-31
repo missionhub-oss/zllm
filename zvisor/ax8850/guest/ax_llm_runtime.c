@@ -275,8 +275,12 @@ static void prof_close(struct profiler *p)
 #ifdef HAVE_AX_ENGINE
 #include <ax_engine_api.h>
 #include <ax_sys_api.h>
+#ifdef __aarch64__
+#include <arm_neon.h>
+#endif
 
 #define BF16_NEG_INF UINT16_C(0xc780) /* -65536.0f in IEEE-754 bfloat16 */
+#define CMM_LINE_BYTES 64U
 #define MAX_GROUPS   32U
 #define MAX_HISTORY  4096U
 
@@ -360,6 +364,62 @@ static int cmp_cand_desc(const void *a, const void *b)
 	return (va < vb) - (va > vb);
 }
 
+#ifdef __aarch64__
+static inline int16x8_t bf16_order8(const uint16_t *src)
+{
+	uint16x8_t u = vld1q_u16(src);
+	uint16x8_t mag = vandq_u16(u, vdupq_n_u16(0x7fffU));
+	int16x8_t sign = vdupq_n_s16(INT16_MIN);
+	/* Both zeros must compare equal so the first index wins. */
+	int16x8_t v = vreinterpretq_s16_u16(vbicq_u16(u, vceqzq_u16(mag)));
+	int16x8_t mask = vshrq_n_s16(v, 15);
+	int16x8_t ord = veorq_s16(v, vbicq_s16(mask, sign));
+
+	return vbslq_s16(vcgtq_u16(mag, vdupq_n_u16(0x7f80U)), sign, ord);
+}
+
+static uint32_t bf16_argmax(const uint16_t *src, uint32_t count)
+{
+	int16_t best_ord = INT16_MIN;
+	uint32_t best_idx = 0;
+	uint32_t i = 0;
+
+	for (; count - i >= 32U; i += 32U) {
+		int16x8_t o0 = bf16_order8(src + i);
+		int16x8_t o1 = bf16_order8(src + i + 8U);
+		int16x8_t o2 = bf16_order8(src + i + 16U);
+		int16x8_t o3 = bf16_order8(src + i + 24U);
+		int16_t block_max = vmaxvq_s16(vmaxq_s16(vmaxq_s16(o0, o1), vmaxq_s16(o2, o3)));
+
+		if (block_max > best_ord) {
+			int16_t ord[32];
+
+			vst1q_s16(ord, o0);
+			vst1q_s16(ord + 8, o1);
+			vst1q_s16(ord + 16, o2);
+			vst1q_s16(ord + 24, o3);
+			for (uint32_t j = 0; j < 32U; j++) {
+				if (ord[j] == block_max) {
+					best_ord = block_max;
+					best_idx = i + j;
+					break;
+				}
+			}
+		}
+	}
+	for (; i < count; i++) {
+		uint16_t mag = src[i] & 0x7fffU;
+		int16_t ord = (src[i] & 0x8000U) && mag ? (int16_t)~mag : (int16_t)mag;
+
+		if (mag <= 0x7f80U && ord > best_ord) {
+			best_ord = ord;
+			best_idx = i;
+		}
+	}
+	return best_idx;
+}
+#endif
+
 static uint32_t sample_logits_bf16_or_f32(const void *raw, bool is_bf16, uint32_t vocab,
 					  struct sampler_state *st)
 {
@@ -370,6 +430,11 @@ static uint32_t sample_logits_bf16_or_f32(const void *raw, bool is_bf16, uint32_
 	const float *f32 = (const float *)raw;
 
 	if (st->temperature <= 0.0f && st->rep_penalty <= 1.0f) {
+#ifdef __aarch64__
+		if (is_bf16) {
+			return bf16_argmax(b16, vocab);
+		}
+#endif
 		uint32_t best = 0;
 		float best_v = is_bf16 ? bf16_to_f32(b16[0]) : f32[0];
 
@@ -468,6 +533,36 @@ static uint32_t sample_logits_bf16_or_f32(const void *raw, bool is_bf16, uint32_
 	}
 	return top[0].id;
 }
+
+#if defined(__aarch64__) && defined(AX_LLM_TEST_BF16_ARGMAX)
+int main(void)
+{
+	static const uint16_t edges[] = {
+		0xff80, 0xc120, 0x8000, 0x0000, 0x4120, 0x7f80, 0x7fc0, 0xffc0,
+	};
+	uint16_t logits[65];
+	struct sampler_state st = {0};
+
+	for (size_t i = 0; i < sizeof(edges) / sizeof(edges[0]); i++) {
+		for (size_t j = 0; j < sizeof(edges) / sizeof(edges[0]); j++) {
+			float a = bf16_to_f32(edges[i]);
+			float b = bf16_to_f32(edges[j]);
+
+			for (uint32_t pos = 1; pos <= 64U; pos++) {
+				for (uint32_t k = 0; k < 65U; k++) {
+					logits[k] = k == pos ? edges[j] : edges[i];
+				}
+				uint32_t want = !isnan(b) && (isnan(a) || b > a) ? pos : 0;
+
+				if (sample_logits_bf16_or_f32(logits, true, 65U, &st) != want) {
+					return EXIT_FAILURE;
+				}
+			}
+		}
+	}
+	return EXIT_SUCCESS;
+}
+#endif
 
 #define SYS_FNS(X) \
 	X(AX_SYS_Init) X(AX_SYS_Deinit) \
@@ -587,6 +682,8 @@ struct ax_llm_runtime {
 	uint32_t          prefill_chunk;
 	uint32_t          max_kv_len;
 	uint32_t          kv_pos;
+	uint32_t          decode_mask_gid;
+	uint32_t          decode_mask_pos;
 
 	/* Streaming part staging buffer (one part at a time to save RAM). */
 	uint8_t          *part_buf;
@@ -599,6 +696,12 @@ struct ax_llm_runtime {
 
 	struct sampler_state sampler;
 };
+
+static void invalidate_decode_mask(struct ax_llm_runtime *rt)
+{
+	rt->decode_mask_gid = UINT32_MAX;
+	rt->decode_mask_pos = UINT32_MAX;
+}
 
 static inline uint64_t prof_start(const struct ax_llm_runtime *rt)
 {
@@ -748,7 +851,7 @@ static int introspect_layer(struct ax_llm_runtime *rt, struct layer_slot *slot)
 		}
 		if (gd->in_input < 0 || gd->in_indices < 0 || gd->in_mask < 0 ||
 		    gd->out_output < 0 || gd->out_k_cache < 0 || gd->out_v_cache < 0 ||
-		    gd->idx_elems == 0) {
+	    gd->idx_elems == 0 || gd->mask_elems == 0) {
 			return -ENOTSUP;
 		}
 		gd->is_decode = (gd->idx_elems == 1U);
@@ -987,9 +1090,11 @@ static int allocate_shared_scratch(struct ax_llm_runtime *rt)
 	size_t mask_bytes = (size_t)max_p * (max_kv + max_p) * sizeof(uint16_t);
 	size_t kvo_bytes = (size_t)max_p * max_kv_dim * sizeof(uint16_t);
 
+	/* Reserve the entire final cache line for incremental mask flushes. */
+	mask_bytes = (mask_bytes + CMM_LINE_BYTES - 1U) & ~(size_t)(CMM_LINE_BYTES - 1U);
 	if (cmm_alloc(rt, &rt->hidden_a, hid_bytes, true) != 0 ||
 	    cmm_alloc(rt, &rt->hidden_b, hid_bytes, true) != 0 ||
-	    cmm_alloc(rt, &rt->indices_buf, idx_bytes, true) != 0 ||
+	    cmm_alloc(rt, &rt->indices_buf, idx_bytes, false) != 0 ||
 	    cmm_alloc(rt, &rt->mask_buf, mask_bytes, true) != 0 ||
 	    cmm_alloc(rt, &rt->k_out_buf, kvo_bytes, true) != 0 ||
 	    cmm_alloc(rt, &rt->v_out_buf, kvo_bytes, true) != 0) {
@@ -1069,6 +1174,22 @@ static int run_layer_group(struct ax_llm_runtime *rt, struct layer_slot *slot,
 	if (gd->n_inputs > 8 || gd->n_outputs > 8) {
 		return -ENOTSUP;
 	}
+	size_t kv_slice_bytes = (size_t)valid_tokens * slot->kv_dim * sizeof(uint16_t);
+	size_t kv_byte_off = (size_t)history_len * slot->kv_dim * sizeof(uint16_t);
+
+	if (kv_byte_off + kv_slice_bytes > slot->k_cache.size ||
+	    kv_byte_off + kv_slice_bytes > slot->v_cache.size) {
+		return -ENOSPC;
+	}
+	/* The NPU owns complete decode rows until the next KV reset. */
+	bool decode_kv_direct = gd->is_decode && valid_tokens == 1U && kv_byte_off % 128U == 0U &&
+				kv_slice_bytes % CMM_LINE_BYTES == 0U &&
+				gd->out_sizes[gd->out_k_cache] == kv_slice_bytes &&
+				gd->out_sizes[gd->out_v_cache] == kv_slice_bytes;
+	const struct cmm_buf *k_out = decode_kv_direct ? &slot->k_cache : &rt->k_out_buf;
+	const struct cmm_buf *v_out = decode_kv_direct ? &slot->v_cache : &rt->v_out_buf;
+	size_t out_off = decode_kv_direct ? kv_byte_off : 0;
+
 	memset(in_b, 0, sizeof(in_b));
 	memset(out_b, 0, sizeof(out_b));
 
@@ -1102,11 +1223,11 @@ static int run_layer_group(struct ax_llm_runtime *rt, struct layer_slot *slot,
 		.nSize = gd->out_sizes[gd->out_output],
 	};
 	out_b[gd->out_k_cache] = (AX_ENGINE_IO_BUFFER_T){
-		.phyAddr = rt->k_out_buf.phy, .pVirAddr = rt->k_out_buf.vir,
+		.phyAddr = k_out->phy + out_off, .pVirAddr = (uint8_t *)k_out->vir + out_off,
 		.nSize = gd->out_sizes[gd->out_k_cache],
 	};
 	out_b[gd->out_v_cache] = (AX_ENGINE_IO_BUFFER_T){
-		.phyAddr = rt->v_out_buf.phy, .pVirAddr = rt->v_out_buf.vir,
+		.phyAddr = v_out->phy + out_off, .pVirAddr = (uint8_t *)v_out->vir + out_off,
 		.nSize = gd->out_sizes[gd->out_v_cache],
 	};
 
@@ -1123,13 +1244,14 @@ static int run_layer_group(struct ax_llm_runtime *rt, struct layer_slot *slot,
 		return -EIO;
 	}
 
-	/* Append valid KV outputs into this layer's persistent KV cache and flush that slice. */
-	size_t kv_slice_bytes = (size_t)valid_tokens * slot->kv_dim * sizeof(uint16_t);
-	size_t kv_byte_off = (size_t)history_len * slot->kv_dim * sizeof(uint16_t);
-
-	if (kv_byte_off + kv_slice_bytes > slot->k_cache.size) {
-		return -ENOSPC;
+	if (decode_kv_direct) {
+		if (rt->prof.mode) {
+			t = prof_tick();
+			prof_event(&rt->prof, t, t, AX_TRACK_VM1_CPU, AX_OP_KV_COPY, layer, 1, 0);
+		}
+		return 0;
 	}
+
 	t = prof_start(rt);
 	cmm_inv(rt, &rt->k_out_buf, 0, kv_slice_bytes);
 	cmm_inv(rt, &rt->v_out_buf, 0, kv_slice_bytes);
@@ -1148,19 +1270,27 @@ static int run_layer_group(struct ax_llm_runtime *rt, struct layer_slot *slot,
 static int run_post_and_sample(struct ax_llm_runtime *rt, const struct cmm_buf *last_hidden,
 			       uint32_t token_row, uint32_t *next_token)
 {
-	size_t row_bytes = (size_t)rt->hidden_size * sizeof(uint16_t);
-	size_t row_off = (size_t)token_row * row_bytes;
-	uint64_t t = prof_start(rt);
+	const struct cmm_buf *input = last_hidden;
+	uint64_t t;
 
-	cmm_inv(rt, last_hidden, row_off, row_bytes);
-	prof_finish(rt, t, AX_TRACK_CMM_DMA, AX_OP_CMM_INV, AXNPU_PROF_NO_LAYER, 0, row_bytes);
-	memcpy(rt->post_in.vir, (const uint8_t *)last_hidden->vir + row_off, row_bytes);
-	t = prof_start(rt);
-	cmm_flush(rt, &rt->post_in, 0, row_bytes);
-	prof_finish(rt, t, AX_TRACK_CMM_DMA, AX_OP_CMM_FLUSH, AXNPU_PROF_NO_LAYER, 0, row_bytes);
+	if (token_row != 0U || last_hidden->size < rt->post_in.size) {
+		size_t row_bytes = (size_t)rt->hidden_size * sizeof(uint16_t);
+		size_t row_off = (size_t)token_row * row_bytes;
+
+		t = prof_start(rt);
+		cmm_inv(rt, last_hidden, row_off, row_bytes);
+		prof_finish(rt, t, AX_TRACK_CMM_DMA, AX_OP_CMM_INV, AXNPU_PROF_NO_LAYER, 0,
+			    row_bytes);
+		memcpy(rt->post_in.vir, (const uint8_t *)last_hidden->vir + row_off, row_bytes);
+		t = prof_start(rt);
+		cmm_flush(rt, &rt->post_in, 0, row_bytes);
+		prof_finish(rt, t, AX_TRACK_CMM_DMA, AX_OP_CMM_FLUSH, AXNPU_PROF_NO_LAYER, 0,
+			    row_bytes);
+		input = &rt->post_in;
+	}
 	AX_ENGINE_IO_BUFFER_T in_b = {
-		.phyAddr = rt->post_in.phy,
-		.pVirAddr = rt->post_in.vir,
+		.phyAddr = input->phy,
+		.pVirAddr = input->vir,
 		.nSize = (AX_U32)rt->post_in.size,
 	};
 	AX_ENGINE_IO_BUFFER_T out_b = {
@@ -1287,6 +1417,7 @@ void ax_llm_unload(struct ax_llm_runtime *rt)
 	rt->loaded = false;
 	rt->multi_layer = false;
 	rt->kv_pos = 0;
+	invalidate_decode_mask(rt);
 	rt->single_count = 0;
 	rt->sampler.hist_len = 0;
 }
@@ -1668,7 +1799,12 @@ static int open_model_dir(struct ax_llm_runtime *rt, const char *dir_path)
 		if (nm[0] == '.') {
 			continue;
 		}
-		snprintf(full, sizeof(full), "%s/%s", dir_path, nm);
+		int len = snprintf(full, sizeof(full), "%s/%s", dir_path, nm);
+
+		if (len < 0 || (size_t)len >= sizeof(full)) {
+			rc = -ENAMETOOLONG;
+			break;
+		}
 
 		uint32_t lidx = 0;
 
@@ -1754,6 +1890,7 @@ void ax_llm_kv_reset(struct ax_llm_runtime *rt)
 		return;
 	}
 	rt->kv_pos = 0;
+	invalidate_decode_mask(rt);
 	rt->single_count = 0;
 	rt->sampler.hist_len = 0;
 	rt->vision_ready = false;
@@ -1854,17 +1991,40 @@ static int run_single_step(struct ax_llm_runtime *rt, const uint32_t *tokens, ui
 }
 
 static void finish_mask(struct ax_llm_runtime *rt, uint64_t start, const struct group_desc *gd,
-			uint32_t rows, size_t mask_bytes)
+			uint32_t rows, size_t mask_off, size_t mask_bytes)
 {
 	size_t idx_bytes = (size_t)rows * gd->idx_elem_sz;
+	size_t line_mask = CMM_LINE_BYTES - 1U;
+	size_t begin = mask_off & ~line_mask;
+	size_t end = (mask_off + mask_bytes + line_mask) & ~line_mask;
 
 	prof_finish(rt, start, AX_TRACK_VM1_CPU, AX_OP_MASK_IDX_PREP, AXNPU_PROF_NO_LAYER,
 		    gd->gid, idx_bytes + mask_bytes);
 	start = prof_start(rt);
-	cmm_flush(rt, &rt->indices_buf, 0, idx_bytes);
-	cmm_flush(rt, &rt->mask_buf, 0, mask_bytes);
+	cmm_flush(rt, &rt->mask_buf, begin, end - begin);
 	prof_finish(rt, start, AX_TRACK_CMM_DMA, AX_OP_CMM_FLUSH, AXNPU_PROF_NO_LAYER,
-		    gd->gid, idx_bytes + mask_bytes);
+		    gd->gid, end - begin);
+}
+
+static void prepare_decode_mask(struct ax_llm_runtime *rt, const struct group_desc *gd,
+				uint64_t start)
+{
+	uint16_t *mask = rt->mask_buf.vir;
+	uint32_t pos = rt->kv_pos;
+
+	if (rt->decode_mask_gid == gd->gid && rt->decode_mask_pos + 1U == pos &&
+	    pos > 0U && pos <= gd->kv_cap) {
+		mask[pos - 1U] = 0;
+		finish_mask(rt, start, gd, 1U, (size_t)(pos - 1U) * sizeof(*mask), sizeof(*mask));
+	} else {
+		for (uint32_t i = 0; i < gd->mask_elems; i++) {
+			mask[i] = i < pos ? 0 : BF16_NEG_INF;
+		}
+		mask[gd->mask_elems - 1U] = 0;
+		finish_mask(rt, start, gd, 1U, 0, (size_t)gd->mask_elems * sizeof(*mask));
+		rt->decode_mask_gid = gd->gid;
+	}
+	rt->decode_mask_pos = pos;
 }
 
 static int decode_one_multi(struct ax_llm_runtime *rt, uint32_t token,
@@ -1894,19 +2054,7 @@ static int decode_one_multi(struct ax_llm_runtime *rt, uint32_t token,
 		((uint32_t *)rt->indices_buf.vir)[0] = rt->kv_pos;
 	}
 
-	uint16_t *mask = (uint16_t *)rt->mask_buf.vir;
-	uint32_t elems = gd0->mask_elems;
-
-	for (uint32_t i = 0; i < elems; i++) {
-		mask[i] = BF16_NEG_INF;
-	}
-	uint32_t vis = rt->kv_pos < gd0->kv_cap ? rt->kv_pos : gd0->kv_cap;
-
-	for (uint32_t i = 0; i < vis; i++) {
-		mask[i] = 0;
-	}
-	mask[elems - 1U] = 0;
-	finish_mask(rt, t, gd0, 1U, elems * sizeof(uint16_t));
+	prepare_decode_mask(rt, gd0, t);
 
 	const struct cmm_buf *cur_in = &rt->hidden_a;
 	const struct cmm_buf *cur_out = &rt->hidden_b;
@@ -1940,6 +2088,7 @@ int ax_llm_prefill(struct ax_llm_runtime *rt, const uint32_t *tokens, uint32_t c
 	if (!rt || !rt->loaded || !tokens || !count) {
 		return -EINVAL;
 	}
+	invalidate_decode_mask(rt);
 	if (!rt->multi_layer) {
 		return run_single_step(rt, tokens, count, next_token);
 	}
@@ -2033,7 +2182,7 @@ int ax_llm_prefill(struct ax_llm_runtime *rt, const uint32_t *tokens, uint32_t c
 				row[kv_hist + j] = 0;
 			}
 		}
-		finish_mask(rt, t, gd0, p, (size_t)p * cols * sizeof(uint16_t));
+		finish_mask(rt, t, gd0, p, 0, (size_t)p * cols * sizeof(uint16_t));
 
 		const struct cmm_buf *cur_in = &rt->hidden_a;
 		const struct cmm_buf *cur_out = &rt->hidden_b;
