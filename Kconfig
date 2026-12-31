@@ -13,6 +13,10 @@ config LLM_RK3588
 	bool
 	default y if BOARD_ATK_DLRK3588_RK3588_SMP || BOARD_ROCK_5B_PLUS_RK3588_SMP
 
+config LLM_AX8850
+	bool
+	default y if SOC_AX8850
+
 config LLM_DECODE_EXPERIMENTS
 	bool "Build RK3588 low-bit decode and prompt lookup verification"
 	depends on LLM_RK3588
@@ -69,26 +73,26 @@ config LLM_PREFILL_BATCH
 	  verification buffers.
 
 config LLM_MODEL_PHYS_ADDR
-	hex "Physical address where .asmbin weights are preloaded" if !LLM_RK3588
-	default $(dt_nodelabel_reg_addr_hex,llm_model) if LLM_RK3588
+	hex "Physical address where .asmbin weights are preloaded" if !LLM_RK3588 && !LLM_AX8850
+	default $(dt_nodelabel_reg_addr_hex,llm_model) if LLM_RK3588 || LLM_AX8850
 	default 0x90000000 if BOARD_QEMU_CORTEX_A53
 	default 0x0
 
 config LLM_MODEL_MAX_SIZE
-	hex "Maximum reserved size of model region" if !LLM_RK3588
-	default $(dt_nodelabel_reg_size_hex,llm_model) if LLM_RK3588
+	hex "Maximum reserved size of model region" if !LLM_RK3588 && !LLM_AX8850
+	default $(dt_nodelabel_reg_size_hex,llm_model) if LLM_RK3588 || LLM_AX8850
 	default 0x30000000 if BOARD_QEMU_CORTEX_A53
 	default 0x0
 
 config LLM_ARENA_PHYS_ADDR
-	hex "Physical address of KV-cache and scratch arena" if !LLM_RK3588
-	default $(dt_nodelabel_reg_addr_hex,llm_arena) if LLM_RK3588
+	hex "Physical address of KV-cache and scratch arena" if !LLM_RK3588 && !LLM_AX8850
+	default $(dt_nodelabel_reg_addr_hex,llm_arena) if LLM_RK3588 || LLM_AX8850
 	default 0x48000000 if BOARD_QEMU_CORTEX_A53
 	default 0x0
 
 config LLM_ARENA_MAX_SIZE
-	hex "Maximum reserved size of arena region" if !LLM_RK3588
-	default $(dt_nodelabel_reg_size_hex,llm_arena) if LLM_RK3588
+	hex "Maximum reserved size of arena region" if !LLM_RK3588 && !LLM_AX8850
+	default $(dt_nodelabel_reg_size_hex,llm_arena) if LLM_RK3588 || LLM_AX8850
 	default 0x48000000 if BOARD_QEMU_CORTEX_A53
 	default 0x0
 
@@ -106,7 +110,7 @@ config LLM_AUTO_BENCH
 
 config LLM_SME_PREFILL
 	bool "Use SME2 for batched prefill when supported"
-	depends on !LLM_RK3588
+	depends on !LLM_RK3588 && !LLM_AX8850
 	default y if LLM_HVF
 
 config LLM_BENCH_TOKENS

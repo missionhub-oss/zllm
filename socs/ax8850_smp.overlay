@@ -1,0 +1,25 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+#include <zephyr/dt-bindings/memory-attr/memory-attr-arm64.h>
+
+/*
+ * M5Stack AI Pyramid (AX8850, 8 GiB LPDDR4X at 0x100000000..0x300000000):
+ *   [0x100000000, 0x140000000): Reserved for OP-TEE / RISC-V / VDSP firmware
+ *   [0x180000000, 0x1c8000000): LLM_ARENA (1152 MiB, packed weights + KV + scratch)
+ *   [0x200000000, 0x240000000): LLM_MODEL (1024 MiB, preloaded .asmbin / .gguf)
+ *   [0x280000000, 0x288000000): Zephyr DRAM (128 MiB, booti entry at 0x280000000)
+ */
+/ {
+	llm_arena: memory@180000000 {
+		compatible = "zephyr,memory-region";
+		reg = <0x1 0x80000000 0x0 0x48000000>;
+		zephyr,memory-region = "LLM_ARENA";
+		zephyr,memory-attr = <DT_MEM_ARM64_MMU_NORMAL>;
+	};
+
+	llm_model: memory@200000000 {
+		compatible = "zephyr,memory-region";
+		reg = <0x2 0x00000000 0x0 0x40000000>;
+		zephyr,memory-region = "LLM_MODEL";
+		zephyr,memory-attr = <DT_MEM_ARM64_MMU_NORMAL>;
+	};
+};

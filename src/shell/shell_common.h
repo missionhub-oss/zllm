@@ -23,6 +23,15 @@
 	}
 #define ZLLM_SHELL_HANDLER(name) zllm_sh_##name
 #define ZLLM_SHELL_RUN(fn, sh, argc, argv) llm_rk3588_run((fn), (sh), (argc), (argv))
+#elif defined(CONFIG_LLM_AX8850) && defined(CONFIG_SMP)
+#include "ax8850.h"
+#define ZLLM_SHELL_DEFINE_WRAPPER(name)                                             \
+	static int zllm_sh_##name(const struct shell *sh, size_t argc, char **argv) \
+	{                                                                           \
+		return llm_ax8850_run(cmd_##name, sh, argc, argv);                  \
+	}
+#define ZLLM_SHELL_HANDLER(name) zllm_sh_##name
+#define ZLLM_SHELL_RUN(fn, sh, argc, argv) llm_ax8850_run((fn), (sh), (argc), (argv))
 #else
 #define ZLLM_SHELL_DEFINE_WRAPPER(name)
 #define ZLLM_SHELL_HANDLER(name) cmd_##name
