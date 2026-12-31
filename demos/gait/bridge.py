@@ -133,7 +133,7 @@ class Board:
         if "QMP" not in json.loads(self.reader.readline()):
             raise RuntimeError("No QMP greeting")
         self.query("qmp_capabilities")
-        self.proc.stdin.write(b"zllm walk start\r")
+        self.proc.stdin.write(b"zllm gait start\r")
         self.proc.stdin.flush()
         self._wait(2)
         self.query("stop")

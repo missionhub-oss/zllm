@@ -64,7 +64,7 @@ def prepare():
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Build, execute and replay the AX650 walking demo")
+    parser = argparse.ArgumentParser(description="Build, execute and replay the AX650 gait demo")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--out", type=Path)
     parser.add_argument("--build-only", action="store_true")
@@ -78,7 +78,7 @@ if __name__ == "__main__":
         run(python, HERE / "run.py", "--seed", str(args.seed), "--out", out)
         run(python, HERE / "verify.py", out)
         if not args.no_video:
-            run(python, HERE / "render.py", out, "--output", out / "walk.mp4")
-            run(python, HERE / "render.py", out, "--output", out / "walk.html")
-            print(out / "walk.html")
+            run(python, HERE / "render.py", out, "--output", out / "gait.mp4")
+            run(python, HERE / "render.py", out, "--output", out / "gait.html")
+            print(out / "gait.html")
         print(out / "result.json")

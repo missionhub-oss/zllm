@@ -104,8 +104,8 @@ def trial(out, backend, seed, plant_name="electric", qemu=None):
         ),
         "runner": {file.name: digest(file) for file in sorted(HERE.glob("*.py"))},
         "protocol": digest(HERE / "experiment.toml"),
-        "gait_reference": digest(HERE / "gait/reference_gait.npz"),
-        "gait_limits": digest(HERE / "gait/reference_summary.json"),
+        "gait_reference": digest(HERE / "reference/reference_gait.npz"),
+        "gait_limits": digest(HERE / "reference/reference_summary.json"),
     }
     if backend == "qemu":
         info["qemu_binary"] = digest(binary)

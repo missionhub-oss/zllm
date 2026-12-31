@@ -4,7 +4,7 @@ from pathlib import Path
 
 import numpy as np
 from build import CONFIG
-from gait import evaluate_gait, evaluate_single_cycle, load_reference
+from reference import evaluate_gait, evaluate_single_cycle, load_reference
 
 
 def angles(qpos):

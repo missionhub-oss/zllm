@@ -97,7 +97,7 @@ def audit(directory, *, replay=True):
     np.testing.assert_array_equal(entries[:, 6], times // 1000)
     np.testing.assert_array_equal(entries[:, 3] & 0xFFFF, 9)
     uart = (directory / "uart.log").read_text()
-    if f"policy={result['policy_id']}" not in uart or "zllm walk start" not in uart:
+    if f"policy={result['policy_id']}" not in uart or "zllm gait start" not in uart:
         raise ValueError("Missing firmware identity or start event")
     if replay:
         build = json.loads((WORK / "build.json").read_text())

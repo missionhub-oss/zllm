@@ -101,8 +101,8 @@ def build(policy, zephyr, with_qemu, native_only):
     run(*shared, policy / "control.c", "-lm", "-o", WORK / "control.so")
     run(
         *shared,
-        HERE / "firmware/transport.c",
-        HERE / "firmware/frames.c",
+        HERE / "src/transport.c",
+        HERE / "src/frames.c",
         "-lm",
         "-o",
         WORK / "transport.so",
@@ -110,11 +110,11 @@ def build(policy, zephyr, with_qemu, native_only):
     run(
         *shared,
         "-I",
-        HERE / "firmware",
+        HERE / "src",
         policy / "servo.c",
         HERE / "drive/drive.c",
         HERE / "drive/network.c",
-        HERE / "firmware/frames.c",
+        HERE / "src/frames.c",
         "-lm",
         "-o",
         WORK / "plant.so",
@@ -134,7 +134,7 @@ def build(policy, zephyr, with_qemu, native_only):
         "qemu_patch": digest(HERE / CONFIG["qemu"]["patch"]),
         "drive": digest(HERE / "drive/drive.c"),
         "bus": digest(HERE / "drive/network.c"),
-        "codec": digest(HERE / "firmware/frames.c"),
+        "codec": digest(HERE / "src/frames.c"),
         "physics": digest(xml),
         "binaries": {lib: digest(WORK / lib) for lib in ("transport.so", "plant.so", "control.so")},
     }
@@ -149,7 +149,7 @@ def build(policy, zephyr, with_qemu, native_only):
             "-b",
             CONFIG["zephyr"]["board"],
             "-s",
-            HERE / "firmware",
+            HERE,
             "-d",
             firmware,
             "--",
@@ -171,7 +171,7 @@ def build(policy, zephyr, with_qemu, native_only):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Build the zLLM walking demo")
+    parser = argparse.ArgumentParser(description="Build the zLLM gait demo")
     parser.add_argument("--zephyr-base", type=Path, default=os.getenv("ZEPHYR_BASE"))
     parser.add_argument("--policy", type=Path, default=HERE / "policy")
     parser.add_argument("--with-qemu", action="store_true")

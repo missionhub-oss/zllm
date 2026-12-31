@@ -78,8 +78,8 @@ def batch(out, suite, jobs, qemu):
         "protocol": digest(HERE / "experiment.toml"),
         "git": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
         "runner": {file.name: digest(file) for file in sorted(HERE.glob("*.py"))},
-        "gait_reference": digest(HERE / "gait/reference_gait.npz"),
-        "gait_limits": digest(HERE / "gait/reference_summary.json"),
+        "gait_reference": digest(HERE / "reference/reference_gait.npz"),
+        "gait_limits": digest(HERE / "reference/reference_summary.json"),
     }
     write_json(out / "frozen.json", frozen)
     start = time.monotonic()

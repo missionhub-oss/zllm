@@ -1,5 +1,5 @@
 {
-  "name": "zllm-walk-viewer",
+  "name": "zllm-gait",
   "private": true,
   "type": "module",
   "dependencies": {

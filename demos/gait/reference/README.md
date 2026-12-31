@@ -106,9 +106,9 @@ flowchart LR
 
 ```bash
 export TMPDIR="$PWD/.walk-work/data"
-.walk-work/venv/bin/python demos/human_walk/gait/extract_horst.py \
+.walk-work/venv/bin/python demos/gait/reference/extract_horst.py \
   --data-dir .walk-work/data/horst \
-  --out-dir demos/human_walk/gait \
+  --out-dir demos/gait/reference \
   --download
 ```
 

@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-#ifndef HUMAN_WALK_H
-#define HUMAN_WALK_H
+#ifndef ZLLM_GAIT_POLICY_H
+#define ZLLM_GAIT_POLICY_H
 
 #include <stdint.h>
 

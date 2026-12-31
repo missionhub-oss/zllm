@@ -81,7 +81,7 @@ SHELL_STATIC_SUBCMD_SET_CREATE(walk_cmds,
     SHELL_CMD(start, NULL, "Start a single autonomous walk", walk_start),
     SHELL_CMD(status, NULL, "Read the active policy and step count", walk_status),
     SHELL_SUBCMD_SET_END);
-SHELL_SUBCMD_ADD((zllm), walk, &walk_cmds, "Human walking demo", NULL, 0, 0);
+SHELL_SUBCMD_ADD((zllm), gait, &walk_cmds, "Humanoid gait simulation", NULL, 0, 0);
 
 int main(void)
 {
@@ -105,7 +105,7 @@ int main(void)
                 sample_isr, NULL, DT_IRQ(DT_NODELABEL(gateway), flags));
     irq_enable(DT_IRQN(DT_NODELABEL(gateway)));
     memcpy(link_io->policy_id, WALK_POLICY_ID, sizeof(WALK_POLICY_ID));
-    printk("zLLM walk  AX650  cores=%u  timer=%u Hz  policy=%s\n",
+    printk("zLLM gait  AX650  cores=%u  timer=%u Hz  policy=%s\n",
            arch_num_cpus(), link_io->hz, WALK_POLICY_ID);
     hw_publish(&link_io->status, HW_IDLE);
     k_sem_take(&start_walk, K_FOREVER);
@@ -142,6 +142,6 @@ int main(void)
         hw_publish(&link_io->response, seq);
     }
     hw_publish(&link_io->status, HW_DONE);
-    printk("zLLM walk complete  frames=%u\n", HW_FRAMES);
+    printk("zLLM gait complete  frames=%u\n", HW_FRAMES);
     return 0;
 }
