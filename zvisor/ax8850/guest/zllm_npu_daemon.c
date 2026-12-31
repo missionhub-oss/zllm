@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "ax_llm_runtime.h"
+#include "ax_spec_draft.h"
 #include "zllm_npu_rpc.h"
 
 #include <errno.h>
@@ -83,21 +84,39 @@ static int decode_batch(struct zllm_npu_rpc_control *w, const struct zllm_npu_rp
 	memset(sh->reserved, 0, sizeof(sh->reserved));
 	__atomic_store_n(&sh->magic, ZLLM_NPU_RPC_LE32(ZLLM_NPU_RPC_MAGIC), __ATOMIC_RELEASE);
 	while (produced < steps) {
-		uint32_t next = cur;
+		uint32_t out_toks[AX_SPEC_MAX_DEPTH + 1U];
+		uint32_t out_n = 0, spec_stop = 0;
 
 		if (stopping) {
 			rc = -EINTR;
 			break;
 		}
-		if (state.count == MAX_TOKENS) {
+		if (state.count >= MAX_TOKENS) {
 			reason = ZLLM_NPU_RPC_STOP_KV_LIMIT;
 			break;
 		}
+		uint32_t rem = steps - produced;
+		uint32_t max_hist = MAX_TOKENS - state.count;
+
+		if (rem > AX_SPEC_MAX_DEPTH + 1U) {
+			rem = AX_SPEC_MAX_DEPTH + 1U;
+		}
+		if (rem > max_hist) {
+			rem = max_hist;
+		}
 		ax_llm_prof_step_begin(axrt, 1, produced ? 0 : ZLLM_NPU_RPC_LE64(q->request_id));
 		if (!verify) {
-			rc = ax_llm_decode(axrt, cur, &next);
+			rc = ax_llm_decode_spec(axrt, cur, rem, eos_1, eos_2, im_end,
+						out_toks, &out_n, &spec_stop);
+		} else {
+			out_toks[0] = cur;
+			out_n = 1;
+			if (zllm_npu_rpc_is_eos(out_toks[0], eos_1, eos_2, im_end)) {
+				out_n = 0;
+				spec_stop = 1;
+			}
 		}
-		ax_llm_prof_step_end(axrt, 1);
+		ax_llm_prof_step_end(axrt, out_n + (spec_stop ? 1U : 0U));
 		if (rc == -ENOSPC) {
 			reason = ZLLM_NPU_RPC_STOP_KV_LIMIT;
 			rc = 0;
@@ -107,13 +126,31 @@ static int decode_batch(struct zllm_npu_rpc_control *w, const struct zllm_npu_rp
 			break;
 		}
 		state.history[state.count++] = cur;
-		if (zllm_npu_rpc_is_eos(next, eos_1, eos_2, im_end)) {
+		if (spec_stop) {
+			for (uint32_t j = 0; j < out_n; j++) {
+				if (state.count < MAX_TOKENS) {
+					state.history[state.count++] = out_toks[j];
+				}
+				sh->tokens[produced++] = ZLLM_NPU_RPC_LE32(out_toks[j]);
+			}
+			if (out_n) {
+				__atomic_store_n(&sh->count, ZLLM_NPU_RPC_LE32(produced),
+						 __ATOMIC_RELEASE);
+			}
 			reason = ZLLM_NPU_RPC_STOP_EOS;
 			break;
 		}
-		sh->tokens[produced++] = ZLLM_NPU_RPC_LE32(next);
+		if (!out_n) {
+			break;
+		}
+		for (uint32_t j = 0; j + 1U < out_n && state.count < MAX_TOKENS; j++) {
+			state.history[state.count++] = out_toks[j];
+		}
+		for (uint32_t j = 0; j < out_n; j++) {
+			sh->tokens[produced++] = ZLLM_NPU_RPC_LE32(out_toks[j]);
+		}
 		__atomic_store_n(&sh->count, ZLLM_NPU_RPC_LE32(produced), __ATOMIC_RELEASE);
-		cur = next;
+		cur = out_toks[out_n - 1U];
 	}
 	sh->stop_reason = ZLLM_NPU_RPC_LE32(reason);
 	sh->status = (int32_t)ZLLM_NPU_RPC_LE32(rc);

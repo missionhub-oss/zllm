@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "ax_llm_runtime.h"
+#include "ax_spec_draft.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -617,6 +618,8 @@ struct layer_slot {
 	struct group_desc   groups[MAX_GROUPS];
 	struct cmm_buf      k_cache;
 	struct cmm_buf      v_cache;
+	struct cmm_buf      k_tree;
+	struct cmm_buf      v_tree;
 	uint32_t            kv_dim;
 	uint32_t            max_kv_len;
 	uint32_t            cmm_bytes;
@@ -695,6 +698,7 @@ struct ax_llm_runtime {
 	uint32_t          part_extra;
 
 	struct sampler_state sampler;
+	struct ax_spec_state spec;
 };
 
 static void invalidate_decode_mask(struct ax_llm_runtime *rt)
@@ -896,6 +900,8 @@ static int instantiate_layer(struct ax_llm_runtime *rt, uint32_t idx,
 	}
 	cmm_free(rt, &slot->k_cache);
 	cmm_free(rt, &slot->v_cache);
+	cmm_free(rt, &slot->k_tree);
+	cmm_free(rt, &slot->v_tree);
 
 	if (rt->AX_ENGINE_CreateHandle(&slot->handle, data, (AX_U32)size) != 0 ||
 	    rt->AX_ENGINE_CreateContextV2(slot->handle, &slot->ctx) != 0) {
@@ -919,11 +925,23 @@ static int instantiate_layer(struct ax_llm_runtime *rt, uint32_t idx,
 		return rc;
 	}
 	size_t kv_bytes = (size_t)slot->max_kv_len * slot->kv_dim * sizeof(uint16_t);
+	uint32_t tree_rows = AX_SPEC_MAX_NODES;
+
+	for (uint32_t g = 0; g < slot->group_count; g++) {
+		if (slot->groups[g].idx_elems > tree_rows) {
+			tree_rows = slot->groups[g].idx_elems;
+		}
+	}
+	size_t tree_bytes = (size_t)tree_rows * slot->kv_dim * sizeof(uint16_t);
 
 	if (cmm_alloc(rt, &slot->k_cache, kv_bytes, true) != 0 ||
-	    cmm_alloc(rt, &slot->v_cache, kv_bytes, true) != 0) {
+	    cmm_alloc(rt, &slot->v_cache, kv_bytes, true) != 0 ||
+	    cmm_alloc(rt, &slot->k_tree, tree_bytes, true) != 0 ||
+	    cmm_alloc(rt, &slot->v_tree, tree_bytes, true) != 0) {
 		cmm_free(rt, &slot->k_cache);
 		cmm_free(rt, &slot->v_cache);
+		cmm_free(rt, &slot->k_tree);
+		cmm_free(rt, &slot->v_tree);
 		(void)rt->AX_ENGINE_DestroyHandle(slot->handle);
 		slot->handle = NULL;
 		slot->ctx = NULL;
@@ -1166,7 +1184,7 @@ static const struct group_desc *pick_prefill_group(const struct layer_slot *slot
 static int run_layer_group(struct ax_llm_runtime *rt, struct layer_slot *slot,
 			   const struct group_desc *gd,
 			   const struct cmm_buf *in_buf, const struct cmm_buf *out_buf,
-			   uint32_t history_len, uint32_t valid_tokens)
+			   uint32_t history_len, uint32_t valid_tokens, bool stage_tree)
 {
 	AX_ENGINE_IO_BUFFER_T in_b[8];
 	AX_ENGINE_IO_BUFFER_T out_b[8];
@@ -1186,8 +1204,13 @@ static int run_layer_group(struct ax_llm_runtime *rt, struct layer_slot *slot,
 				kv_slice_bytes % CMM_LINE_BYTES == 0U &&
 				gd->out_sizes[gd->out_k_cache] == kv_slice_bytes &&
 				gd->out_sizes[gd->out_v_cache] == kv_slice_bytes;
-	const struct cmm_buf *k_out = decode_kv_direct ? &slot->k_cache : &rt->k_out_buf;
-	const struct cmm_buf *v_out = decode_kv_direct ? &slot->v_cache : &rt->v_out_buf;
+	bool tree_kv_direct = stage_tree &&
+			      slot->k_tree.size >= gd->out_sizes[gd->out_k_cache] &&
+			      slot->v_tree.size >= gd->out_sizes[gd->out_v_cache];
+	const struct cmm_buf *k_out = decode_kv_direct ? &slot->k_cache
+				    : (tree_kv_direct ? &slot->k_tree : &rt->k_out_buf);
+	const struct cmm_buf *v_out = decode_kv_direct ? &slot->v_cache
+				    : (tree_kv_direct ? &slot->v_tree : &rt->v_out_buf);
 	size_t out_off = decode_kv_direct ? kv_byte_off : 0;
 
 	memset(in_b, 0, sizeof(in_b));
@@ -1244,7 +1267,7 @@ static int run_layer_group(struct ax_llm_runtime *rt, struct layer_slot *slot,
 		return -EIO;
 	}
 
-	if (decode_kv_direct) {
+	if (decode_kv_direct || tree_kv_direct) {
 		if (rt->prof.mode) {
 			t = prof_tick();
 			prof_event(&rt->prof, t, t, AX_TRACK_VM1_CPU, AX_OP_KV_COPY, layer, 1, 0);
@@ -1257,9 +1280,15 @@ static int run_layer_group(struct ax_llm_runtime *rt, struct layer_slot *slot,
 	cmm_inv(rt, &rt->v_out_buf, 0, kv_slice_bytes);
 	prof_finish(rt, t, AX_TRACK_CMM_DMA, AX_OP_CMM_INV, layer, gd->gid, 2 * kv_slice_bytes);
 	t = prof_start(rt);
-	memcpy((uint8_t *)slot->k_cache.vir + kv_byte_off, rt->k_out_buf.vir, kv_slice_bytes);
-	memcpy((uint8_t *)slot->v_cache.vir + kv_byte_off, rt->v_out_buf.vir, kv_slice_bytes);
+	void *k_dst = stage_tree ? slot->k_tree.vir : (uint8_t *)slot->k_cache.vir + kv_byte_off;
+	void *v_dst = stage_tree ? slot->v_tree.vir : (uint8_t *)slot->v_cache.vir + kv_byte_off;
+
+	memcpy(k_dst, rt->k_out_buf.vir, kv_slice_bytes);
+	memcpy(v_dst, rt->v_out_buf.vir, kv_slice_bytes);
 	prof_finish(rt, t, AX_TRACK_VM1_CPU, AX_OP_KV_COPY, layer, gd->gid, 2 * kv_slice_bytes);
+	if (stage_tree) {
+		return 0;
+	}
 	t = prof_start(rt);
 	cmm_flush(rt, &slot->k_cache, kv_byte_off, kv_slice_bytes);
 	cmm_flush(rt, &slot->v_cache, kv_byte_off, kv_slice_bytes);
@@ -1270,27 +1299,31 @@ static int run_layer_group(struct ax_llm_runtime *rt, struct layer_slot *slot,
 static int run_post_and_sample(struct ax_llm_runtime *rt, const struct cmm_buf *last_hidden,
 			       uint32_t token_row, uint32_t *next_token)
 {
-	const struct cmm_buf *input = last_hidden;
 	uint64_t t;
 
-	if (token_row != 0U || last_hidden->size < rt->post_in.size) {
-		size_t row_bytes = (size_t)rt->hidden_size * sizeof(uint16_t);
-		size_t row_off = (size_t)token_row * row_bytes;
+	size_t row_bytes = (size_t)rt->hidden_size * sizeof(uint16_t);
+	size_t row_off = (size_t)token_row * row_bytes;
+	uint64_t in_phy = last_hidden->phy + row_off;
+	void *in_vir = (uint8_t *)last_hidden->vir + row_off;
 
-		t = prof_start(rt);
-		cmm_inv(rt, last_hidden, row_off, row_bytes);
-		prof_finish(rt, t, AX_TRACK_CMM_DMA, AX_OP_CMM_INV, AXNPU_PROF_NO_LAYER, 0,
-			    row_bytes);
+	if (row_off + rt->post_in.size > last_hidden->size || (row_off % 128U) != 0U) {
+		if (last_hidden->cached) {
+			t = prof_start(rt);
+			cmm_inv(rt, last_hidden, row_off, row_bytes);
+			prof_finish(rt, t, AX_TRACK_CMM_DMA, AX_OP_CMM_INV, AXNPU_PROF_NO_LAYER,
+				    0, row_bytes);
+		}
 		memcpy(rt->post_in.vir, (const uint8_t *)last_hidden->vir + row_off, row_bytes);
 		t = prof_start(rt);
 		cmm_flush(rt, &rt->post_in, 0, row_bytes);
 		prof_finish(rt, t, AX_TRACK_CMM_DMA, AX_OP_CMM_FLUSH, AXNPU_PROF_NO_LAYER, 0,
 			    row_bytes);
-		input = &rt->post_in;
+		in_phy = rt->post_in.phy;
+		in_vir = rt->post_in.vir;
 	}
 	AX_ENGINE_IO_BUFFER_T in_b = {
-		.phyAddr = input->phy,
-		.pVirAddr = input->vir,
+		.phyAddr = in_phy,
+		.pVirAddr = in_vir,
 		.nSize = (AX_U32)rt->post_in.size,
 	};
 	AX_ENGINE_IO_BUFFER_T out_b = {
@@ -1368,6 +1401,8 @@ void ax_llm_unload(struct ax_llm_runtime *rt)
 		rt->layers[m].ctx = NULL;
 		cmm_free(rt, &rt->layers[m].k_cache);
 		cmm_free(rt, &rt->layers[m].v_cache);
+		cmm_free(rt, &rt->layers[m].k_tree);
+		cmm_free(rt, &rt->layers[m].v_tree);
 		rt->layers[m].cmm_bytes = 0;
 	}
 	rt->n_layers = 0;
@@ -1415,6 +1450,7 @@ void ax_llm_unload(struct ax_llm_runtime *rt)
 	rt->part_cap = rt->part_size = rt->part_received = 0;
 
 	rt->loaded = false;
+	ax_spec_destroy(&rt->spec);
 	rt->multi_layer = false;
 	rt->kv_pos = 0;
 	invalidate_decode_mask(rt);
@@ -1560,6 +1596,10 @@ int ax_llm_load_single(struct ax_llm_runtime *rt, const void *data, size_t size)
 		.pOutputs = &rt->single_out, .nOutputSize = 1,
 	};
 	rt->vocab_size = rt->single_logits ? out->nSize / sizeof(float) : 0U;
+	if (ax_spec_init(&rt->spec, MAX_HISTORY + 1U)) {
+		ax_llm_unload(rt);
+		return -ENOMEM;
+	}
 	rt->loaded = true;
 	rt->multi_layer = false;
 	return 0;
@@ -1648,6 +1688,10 @@ int ax_llm_commit_multi(struct ax_llm_runtime *rt)
 
 	int rc = allocate_shared_scratch(rt);
 
+	if (!rc) {
+		ax_spec_destroy(&rt->spec);
+		rc = ax_spec_init(&rt->spec, rt->max_kv_len + 1U);
+	}
 	if (rc != 0) {
 		return rc;
 	}
@@ -1889,6 +1933,7 @@ void ax_llm_kv_reset(struct ax_llm_runtime *rt)
 	if (!rt) {
 		return;
 	}
+	ax_spec_reset(&rt->spec);
 	rt->kv_pos = 0;
 	invalidate_decode_mask(rt);
 	rt->single_count = 0;
@@ -1938,7 +1983,8 @@ int ax_llm_get_info(const struct ax_llm_runtime *rt, struct ax_llm_info *out)
 
 	for (uint32_t m = 0; m < rt->n_layers; m++) {
 		cmm += rt->layers[m].cmm_bytes + rt->layers[m].k_cache.size +
-		       rt->layers[m].v_cache.size;
+		       rt->layers[m].v_cache.size + rt->layers[m].k_tree.size +
+		       rt->layers[m].v_tree.size;
 	}
 	out->n_layers = rt->n_layers;
 	out->prefill_chunk = rt->prefill_chunk;
@@ -2065,7 +2111,8 @@ static int decode_one_multi(struct ax_llm_runtime *rt, uint32_t token,
 		if (!gd) {
 			return -ENOSPC;
 		}
-		int rc = run_layer_group(rt, &rt->layers[m], gd, cur_in, cur_out, rt->kv_pos, 1U);
+		int rc = run_layer_group(rt, &rt->layers[m], gd, cur_in, cur_out, rt->kv_pos,
+					 1U, false);
 
 		if (rc != 0) {
 			return rc;
@@ -2082,6 +2129,84 @@ static int decode_one_multi(struct ax_llm_runtime *rt, uint32_t token,
 	return run_post_and_sample(rt, cur_in, 0U, next_token);
 }
 
+static int prefill_rows(struct ax_llm_runtime *rt, const struct group_desc *gd0,
+			const uint32_t *tokens, uint32_t chunk, bool inject_vision,
+			const struct ax_spec_tree *tree, const struct cmm_buf **last_out)
+{
+	uint32_t p = gd0->idx_elems;
+	uint32_t kv_hist = gd0->kv_cap;
+	size_t hid_bytes = (size_t)p * rt->hidden_size * sizeof(uint16_t);
+	uint16_t *emb = rt->hidden_a.vir;
+	uint64_t t = prof_start(rt);
+
+	memset(emb, 0, hid_bytes);
+	for (uint32_t i = 0; i < chunk; i++) {
+		embed_lookup_bf16(rt, tokens[i], emb + (size_t)i * rt->hidden_size);
+	}
+	if (inject_vision && rt->vision_ready && rt->vision_tokens > 0 &&
+	    rt->vision_tokens <= chunk) {
+		memcpy(emb, rt->vision_out.vir,
+		       (size_t)rt->vision_tokens * rt->hidden_size * sizeof(uint16_t));
+		rt->vision_ready = false;
+	}
+	prof_finish(rt, t, AX_TRACK_VM1_CPU, AX_OP_EMBED_LOOKUP, AXNPU_PROF_NO_LAYER,
+		    chunk, hid_bytes);
+	t = prof_start(rt);
+	cmm_flush(rt, &rt->hidden_a, 0, hid_bytes);
+	prof_finish(rt, t, AX_TRACK_CMM_DMA, AX_OP_CMM_FLUSH, AXNPU_PROF_NO_LAYER, 0, hid_bytes);
+
+	t = prof_start(rt);
+	memset(rt->indices_buf.vir, 0, (size_t)p * gd0->idx_elem_sz);
+	for (uint32_t i = 0; i < chunk; i++) {
+		uint32_t pos = rt->kv_pos + (tree ? tree->depth[i] : i);
+
+		if (gd0->idx_elem_sz == 2U) {
+			((uint16_t *)rt->indices_buf.vir)[i] = (uint16_t)pos;
+		} else {
+			((uint32_t *)rt->indices_buf.vir)[i] = pos;
+		}
+	}
+	size_t cols = (size_t)kv_hist + p;
+	uint16_t *mask = rt->mask_buf.vir;
+
+	if (tree) {
+		ax_spec_mask(tree, rt->kv_pos, p, kv_hist, BF16_NEG_INF, mask);
+	} else {
+		for (size_t i = 0; i < p * cols; i++) {
+			mask[i] = BF16_NEG_INF;
+		}
+		for (uint32_t r = 0; r < chunk; r++) {
+			uint16_t *row = mask + r * cols;
+
+			memset(row, 0, rt->kv_pos * sizeof(*row));
+			memset(row + kv_hist, 0, (r + 1U) * sizeof(*row));
+		}
+	}
+	finish_mask(rt, t, gd0, p, 0, p * cols * sizeof(uint16_t));
+
+	const struct cmm_buf *cur_in = &rt->hidden_a;
+	const struct cmm_buf *cur_out = &rt->hidden_b;
+
+	for (uint32_t m = 0; m < rt->n_layers; m++) {
+		const struct group_desc *gd = pick_prefill_group(&rt->layers[m], rt->kv_pos, chunk);
+
+		if (!gd) {
+			return -ENOSPC;
+		}
+		int rc = run_layer_group(rt, &rt->layers[m], gd, cur_in, cur_out,
+					 rt->kv_pos, chunk, tree != NULL);
+		if (rc != 0) {
+			return rc;
+		}
+		const struct cmm_buf *tmp = cur_in;
+
+		cur_in = cur_out;
+		cur_out = tmp;
+	}
+	*last_out = cur_in;
+	return 0;
+}
+
 int ax_llm_prefill(struct ax_llm_runtime *rt, const uint32_t *tokens, uint32_t count,
 		   uint32_t *next_token)
 {
@@ -2090,9 +2215,17 @@ int ax_llm_prefill(struct ax_llm_runtime *rt, const uint32_t *tokens, uint32_t c
 	}
 	invalidate_decode_mask(rt);
 	if (!rt->multi_layer) {
-		return run_single_step(rt, tokens, count, next_token);
+		uint32_t pos = rt->single_count;
+		int rc = run_single_step(rt, tokens, count, next_token);
+
+		if (!rc) {
+			for (uint32_t i = 0; i < count; i++) {
+				ax_spec_set_root(&rt->spec, pos + i, tokens[i]);
+			}
+		}
+		return rc;
 	}
-	if (rt->kv_pos + count > rt->max_kv_len) {
+	if (count > rt->max_kv_len - rt->kv_pos) {
 		return -ENOSPC;
 	}
 	for (uint32_t i = 0; i < count && rt->sampler.hist_len < MAX_HISTORY; i++) {
@@ -2121,90 +2254,19 @@ int ax_llm_prefill(struct ax_llm_runtime *rt, const uint32_t *tokens, uint32_t c
 				if (rc != 0) {
 					return rc;
 				}
+				ax_spec_set_root(&rt->spec, rt->kv_pos - 1U, tokens[done + i]);
 			}
 			return 0;
 		}
 
-		uint32_t p = gd0->idx_elems;
-		uint32_t kv_hist = gd0->kv_cap;
-		size_t hid_bytes = (size_t)p * rt->hidden_size * sizeof(uint16_t);
-		uint16_t *emb = (uint16_t *)rt->hidden_a.vir;
-		uint64_t t = prof_start(rt);
+		int rc = prefill_rows(rt, gd0, tokens + done, chunk, done == 0, NULL, &last_out);
 
-		memset(emb, 0, hid_bytes);
+		if (rc) {
+			return rc;
+		}
 		for (uint32_t i = 0; i < chunk; i++) {
-			embed_lookup_bf16(rt, tokens[done + i], emb + (size_t)i * rt->hidden_size);
+			ax_spec_set_root(&rt->spec, rt->kv_pos + i, tokens[done + i]);
 		}
-		if (rt->vision_ready && rt->vision_tokens > 0 && done == 0 &&
-		    rt->vision_tokens <= chunk) {
-			/* Inject cached VLM visual embeddings over initial vision slots. */
-			memcpy(emb, rt->vision_out.vir,
-			       (size_t)rt->vision_tokens * rt->hidden_size * sizeof(uint16_t));
-			rt->vision_ready = false;
-		}
-		prof_finish(rt, t, AX_TRACK_VM1_CPU, AX_OP_EMBED_LOOKUP, AXNPU_PROF_NO_LAYER,
-			    chunk, hid_bytes);
-		t = prof_start(rt);
-		cmm_flush(rt, &rt->hidden_a, 0, hid_bytes);
-		prof_finish(rt, t, AX_TRACK_CMM_DMA, AX_OP_CMM_FLUSH, AXNPU_PROF_NO_LAYER,
-			    0, hid_bytes);
-
-		t = prof_start(rt);
-		if (gd0->idx_elem_sz == 2U) {
-			uint16_t *idxp = (uint16_t *)rt->indices_buf.vir;
-
-			memset(idxp, 0, p * sizeof(uint16_t));
-			for (uint32_t i = 0; i < chunk; i++) {
-				idxp[i] = (uint16_t)(rt->kv_pos + i);
-			}
-		} else {
-			uint32_t *idxp = (uint32_t *)rt->indices_buf.vir;
-
-			memset(idxp, 0, p * sizeof(uint32_t));
-			for (uint32_t i = 0; i < chunk; i++) {
-				idxp[i] = rt->kv_pos + i;
-			}
-		}
-
-		uint32_t cols = kv_hist + p;
-		uint16_t *mask = (uint16_t *)rt->mask_buf.vir;
-
-		for (uint32_t i = 0; i < p * cols; i++) {
-			mask[i] = BF16_NEG_INF;
-		}
-		for (uint32_t r = 0; r < chunk; r++) {
-			uint16_t *row = mask + (size_t)r * cols;
-
-			for (uint32_t j = 0; j < rt->kv_pos && j < kv_hist; j++) {
-				row[j] = 0;
-			}
-			for (uint32_t j = 0; j <= r; j++) {
-				row[kv_hist + j] = 0;
-			}
-		}
-		finish_mask(rt, t, gd0, p, 0, (size_t)p * cols * sizeof(uint16_t));
-
-		const struct cmm_buf *cur_in = &rt->hidden_a;
-		const struct cmm_buf *cur_out = &rt->hidden_b;
-
-		for (uint32_t m = 0; m < rt->n_layers; m++) {
-			const struct group_desc *gd =
-				pick_prefill_group(&rt->layers[m], rt->kv_pos, chunk);
-
-			if (!gd) {
-				return -ENOSPC;
-			}
-			int rc = run_layer_group(rt, &rt->layers[m], gd, cur_in, cur_out,
-						 rt->kv_pos, chunk);
-			if (rc != 0) {
-				return rc;
-			}
-			const struct cmm_buf *tmp = cur_in;
-
-			cur_in = cur_out;
-			cur_out = tmp;
-		}
-		last_out = cur_in;
 		last_row = chunk - 1U;
 		rt->kv_pos += chunk;
 		done += chunk;
@@ -2212,15 +2274,228 @@ int ax_llm_prefill(struct ax_llm_runtime *rt, const uint32_t *tokens, uint32_t c
 	return run_post_and_sample(rt, last_out, last_row, next_token);
 }
 
+static int decode_single(struct ax_llm_runtime *rt, uint32_t token, uint32_t *next_token)
+{
+	uint32_t pos = rt->multi_layer ? rt->kv_pos : rt->single_count;
+	uint64_t start = prof_tick();
+	int rc = rt->multi_layer ? decode_one_multi(rt, token, true, next_token)
+				 : run_single_step(rt, &token, 1U, next_token);
+
+	if (!rc) {
+		double us = (double)(prof_tick() - start) / AXNPU_PROF_TICKS_PER_US;
+
+		ax_spec_record_single(&rt->spec, us);
+		ax_spec_set_root(&rt->spec, pos, token);
+	}
+	return rc;
+}
+
 int ax_llm_decode(struct ax_llm_runtime *rt, uint32_t token, uint32_t *next_token)
 {
 	if (!rt || !rt->loaded) {
 		return -EINVAL;
 	}
-	if (!rt->multi_layer) {
-		return run_single_step(rt, &token, 1U, next_token);
+	uint32_t pred;
+	int rc = decode_single(rt, token, &pred);
+
+	if (!rc) {
+		ax_spec_feed(&rt->spec, pred);
+		if (next_token) {
+			*next_token = pred;
+		}
 	}
-	return decode_one_multi(rt, token, true, next_token);
+	return rc;
+}
+
+static bool is_stop_token(uint32_t token, uint32_t eos_1, uint32_t eos_2, uint32_t im_end)
+{
+	return token == eos_1 || token == eos_2 || token == im_end;
+}
+
+static bool tree_allowed(const struct ax_llm_runtime *rt)
+{
+	return rt->multi_layer && rt->sampler.temperature <= 0.0f &&
+	       rt->sampler.rep_penalty <= 1.0f;
+}
+
+static bool tree_group_supported(const struct ax_llm_runtime *rt, uint32_t count,
+				 const struct group_desc *gd0)
+{
+	if (!tree_allowed(rt) || !gd0 || !count || count > AX_SPEC_MAX_NODES ||
+	    count > rt->max_kv_len - rt->kv_pos ||
+	    rt->post_in.size != (size_t)rt->hidden_size * sizeof(uint16_t) ||
+	    (gd0->idx_elem_sz == 2U && rt->kv_pos + count - 1U > UINT16_MAX)) {
+		return false;
+	}
+	/* Indices and mask are shared across layers. Validate before any NPU work. */
+	for (uint32_t m = 0; m < rt->n_layers; m++) {
+		const struct layer_slot *slot = &rt->layers[m];
+		const struct group_desc *gd = pick_prefill_group(slot, rt->kv_pos, count);
+		size_t bytes = (size_t)gd0->idx_elems * slot->kv_dim * sizeof(uint16_t);
+		size_t history = (size_t)rt->kv_pos * slot->kv_dim * sizeof(uint16_t);
+
+		if (!gd || gd->idx_elems != gd0->idx_elems || gd->idx_elem_sz != gd0->idx_elem_sz ||
+		    gd->kv_cap != gd0->kv_cap || gd->kv_dim != slot->kv_dim ||
+		    gd->hidden_size != rt->hidden_size || gd->n_inputs > 8U || gd->n_outputs > 8U ||
+		    gd->mask_elems != (size_t)gd->idx_elems * (gd->kv_cap + gd->idx_elems) ||
+		    rt->kv_pos + count > slot->max_kv_len ||
+		    (rt->kv_pos && (gd->in_k_cache < 0 || gd->in_v_cache < 0)) ||
+		    (gd->in_k_cache >= 0 && (gd->in_sizes[gd->in_k_cache] < history ||
+					     gd->in_sizes[gd->in_k_cache] > slot->k_cache.size)) ||
+		    (gd->in_v_cache >= 0 && (gd->in_sizes[gd->in_v_cache] < history ||
+					     gd->in_sizes[gd->in_v_cache] > slot->v_cache.size)) ||
+		    gd->out_sizes[gd->out_k_cache] != bytes ||
+		    gd->out_sizes[gd->out_v_cache] != bytes ||
+		    gd->out_sizes[gd->out_output] != gd0->idx_elems * rt->post_in.size) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static void commit_tree(struct ax_llm_runtime *rt, const uint32_t *path, uint32_t length)
+{
+	uint32_t max_row = 0;
+
+	for (uint32_t j = 0; j < length; j++) {
+		if (path[j] > max_row) {
+			max_row = path[j];
+		}
+	}
+	for (uint32_t m = 0; m < rt->n_layers; m++) {
+		struct layer_slot *slot = &rt->layers[m];
+		size_t bytes = (size_t)slot->kv_dim * sizeof(uint16_t);
+		size_t inv_bytes = (size_t)(max_row + 1U) * bytes;
+
+		cmm_inv(rt, &slot->k_tree, 0, inv_bytes);
+		cmm_inv(rt, &slot->v_tree, 0, inv_bytes);
+		ax_spec_commit_rows(slot->k_cache.vir, slot->k_tree.vir, slot->kv_dim,
+				    rt->kv_pos, path, length);
+		ax_spec_commit_rows(slot->v_cache.vir, slot->v_tree.vir, slot->kv_dim,
+				    rt->kv_pos, path, length);
+		cmm_flush(rt, &slot->k_cache, rt->kv_pos * bytes, length * bytes);
+		cmm_flush(rt, &slot->v_cache, rt->kv_pos * bytes, length * bytes);
+	}
+	rt->kv_pos += length;
+	invalidate_decode_mask(rt);
+}
+
+static int verify_tree_multi(struct ax_llm_runtime *rt, const struct ax_spec_tree *tree,
+			     uint32_t max_out, uint32_t eos_1, uint32_t eos_2, uint32_t im_end,
+			     uint32_t *out_tokens, uint32_t *out_count, uint32_t *stop_reason)
+{
+	const struct group_desc *gd0 = pick_prefill_group(&rt->layers[0], rt->kv_pos, tree->count);
+
+	if (!tree_group_supported(rt, tree->count, gd0)) {
+		return -ENOTSUP;
+	}
+	uint64_t start = prof_tick();
+	const struct cmm_buf *last_out;
+
+	invalidate_decode_mask(rt);
+	int rc = prefill_rows(rt, gd0, tree->token, tree->count, false, tree, &last_out);
+
+	if (rc) {
+		return rc;
+	}
+	/* Post reads 128-byte aligned hidden rows directly from last_out in CMM. */
+	uint32_t path[AX_SPEC_MAX_DEPTH + 1U];
+	uint32_t length = 0, n = 0, hist_len = rt->sampler.hist_len;
+	int16_t cur = 0;
+	uint64_t post_start = prof_tick();
+
+	while (cur >= 0 && n < max_out) {
+		uint32_t pred;
+
+		path[length++] = (uint32_t)cur;
+		rc = run_post_and_sample(rt, last_out, (uint32_t)cur, &pred);
+		if (rc) {
+			rt->sampler.hist_len = hist_len;
+			return rc;
+		}
+		if (is_stop_token(pred, eos_1, eos_2, im_end)) {
+			*stop_reason = 1U;
+			break;
+		}
+		out_tokens[n++] = pred;
+		if (n == max_out) {
+			break;
+		}
+		cur = ax_spec_child(tree, cur, pred);
+	}
+	uint64_t post_ticks = prof_tick() - post_start;
+
+	commit_tree(rt, path, length);
+	for (uint32_t j = 0; j < n; j++) {
+		if (cur < 0 && j + 1U == n) {
+			ax_spec_record_miss(&rt->spec, out_tokens[j]);
+		}
+		ax_spec_feed(&rt->spec, out_tokens[j]);
+	}
+	*out_count = n;
+	ax_spec_record_tree(&rt->spec, tree, path, length,
+			    (double)(prof_tick() - start - post_ticks) / AXNPU_PROF_TICKS_PER_US,
+			    (double)post_ticks / AXNPU_PROF_TICKS_PER_US / length);
+	prof_finish(rt, start, AX_TRACK_VM1_CPU, AX_OP_SPEC_VERIFY, AXNPU_PROF_NO_LAYER,
+		    (tree->count << 16) | length, 0);
+	return 0;
+}
+
+int ax_llm_decode_spec(struct ax_llm_runtime *rt, uint32_t token, uint32_t max_out,
+		       uint32_t eos_1, uint32_t eos_2, uint32_t im_end,
+		       uint32_t *out_tokens, uint32_t *out_count, uint32_t *out_stop_reason)
+{
+	if (!rt || !rt->loaded || !max_out || !out_tokens || !out_count || !out_stop_reason) {
+		return -EINVAL;
+	}
+	*out_count = 0;
+	*out_stop_reason = 0;
+	if (tree_allowed(rt) && max_out > 1U && rt->max_kv_len - rt->kv_pos >= 4U) {
+		struct ax_spec_tree tree;
+
+		ax_spec_set_root(&rt->spec, rt->kv_pos, token);
+		ax_spec_build(&rt->spec, &tree, rt->max_kv_len - rt->kv_pos);
+		rt->spec.output_limit = max_out;
+		if (ax_spec_should_try(&rt->spec, &tree)) {
+			int rc = verify_tree_multi(rt, &tree, max_out, eos_1, eos_2, im_end,
+						   out_tokens, out_count, out_stop_reason);
+
+			if (rc != -ENOTSUP) {
+				return rc;
+			}
+			rt->spec.rounds_skipped++;
+		}
+	} else {
+		rt->spec.rounds_skipped++;
+	}
+	uint32_t pred;
+	int rc = decode_single(rt, token, &pred);
+
+	if (rc) {
+		return rc;
+	}
+	if (is_stop_token(pred, eos_1, eos_2, im_end)) {
+		*out_stop_reason = 1U;
+	} else {
+		out_tokens[0] = pred;
+		*out_count = 1U;
+		ax_spec_feed(&rt->spec, pred);
+	}
+	return 0;
+}
+
+void ax_llm_spec_stats(const struct ax_llm_runtime *rt, uint32_t *rounds,
+		       uint32_t *accepted, uint32_t *drafted)
+{
+	if (rounds) {
+		*rounds = rt ? rt->spec.rounds_tried : 0;
+	}
+	if (accepted) {
+		*accepted = rt ? rt->spec.total_accepted : 0;
+	}
+	if (drafted) {
+		*drafted = rt ? rt->spec.total_drafted : 0;
+	}
 }
 
 int ax_llm_vision_encode(struct ax_llm_runtime *rt, const void *data, size_t size,
@@ -2371,6 +2646,37 @@ int ax_llm_decode(struct ax_llm_runtime *rt, uint32_t t, uint32_t *n)
 	return -ENODEV;
 }
 
+int ax_llm_decode_spec(struct ax_llm_runtime *rt, uint32_t token, uint32_t max_out,
+		       uint32_t eos_1, uint32_t eos_2, uint32_t im_end,
+		       uint32_t *out_tokens, uint32_t *out_count, uint32_t *out_stop_reason)
+{
+	(void)rt;
+	(void)token;
+	(void)max_out;
+	(void)eos_1;
+	(void)eos_2;
+	(void)im_end;
+	(void)out_tokens;
+	(void)out_count;
+	(void)out_stop_reason;
+	return -ENODEV;
+}
+
+void ax_llm_spec_stats(const struct ax_llm_runtime *rt, uint32_t *rounds,
+		       uint32_t *accepted, uint32_t *drafted)
+{
+	(void)rt;
+	if (rounds) {
+		*rounds = 0;
+	}
+	if (accepted) {
+		*accepted = 0;
+	}
+	if (drafted) {
+		*drafted = 0;
+	}
+}
+
 int ax_llm_vision_encode(struct ax_llm_runtime *rt, const void *d, size_t s, uint32_t *ot,
 			 uint32_t *oh)
 {
@@ -2474,6 +2780,10 @@ void ax_llm_prof_step_end(struct ax_llm_runtime *rt, uint32_t tokens)
 		}
 		if (read_npu_util_x10(&snap.npu_util_pct_x10)) {
 			snap.flags |= AXNPU_PROF_HW_F_NPU_UTIL;
+		}
+		ax_llm_spec_stats(rt, &snap.spec_rounds, &snap.spec_accepted, &snap.spec_drafted);
+		if (snap.spec_rounds || snap.spec_drafted) {
+			snap.flags |= AXNPU_PROF_HW_F_SPEC;
 		}
 		p->ring->hw[idx % AXNPU_PROF_HW_COUNT] = snap;
 		__atomic_store_n(head, idx + 1U, __ATOMIC_RELEASE);

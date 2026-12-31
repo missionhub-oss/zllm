@@ -54,6 +54,11 @@ int ax_llm_get_info(const struct ax_llm_runtime *rt, struct ax_llm_info *out);
 int ax_llm_prefill(struct ax_llm_runtime *rt, const uint32_t *tokens, uint32_t count,
 		   uint32_t *next_token);
 int ax_llm_decode(struct ax_llm_runtime *rt, uint32_t token, uint32_t *next_token);
+int ax_llm_decode_spec(struct ax_llm_runtime *rt, uint32_t token, uint32_t max_out,
+		       uint32_t eos_1, uint32_t eos_2, uint32_t im_end,
+		       uint32_t *out_tokens, uint32_t *out_count, uint32_t *out_stop_reason);
+void ax_llm_spec_stats(const struct ax_llm_runtime *rt, uint32_t *rounds,
+		       uint32_t *accepted, uint32_t *drafted);
 int ax_llm_vision_encode(struct ax_llm_runtime *rt, const void *data, size_t size,
 			 uint32_t *out_tokens, uint32_t *out_hidden);
 
