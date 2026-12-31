@@ -197,6 +197,14 @@ config ZLLM_SANDBOX
 	  self-heal demos), 6 live themes, ANSI TrueColor canvas, and agent
 	  tool harness.
 
+config ZLLM_BUILTIN_DEMOS
+	bool "Embed built-in Tiny-C, Train, and Guard demo assets"
+	default y
+	help
+	  Embed the built-in Tiny-C apps (sysmon, cube3d, arkanoid, self-heal
+	  presets), TinyShakespeare training corpus, and interactive Guard
+	  demo scenarios from demos/. Disable to keep firmware minimal.
+
 config ZLLM_HYPERVISOR_SHELL
 	bool "Expose hypervisor VM control, fault injection, and mailbox shell commands"
 	default n

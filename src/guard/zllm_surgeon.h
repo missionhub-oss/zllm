@@ -136,6 +136,10 @@ int zllm_surgeon_evaluate(const struct zllm_fault_report *rep,
 			  const struct zllm_surgeon_plan *plan,
 			  struct zllm_surgeon_verdict *out);
 
+/* Human-readable enum names for diagnostics and demos. */
+const char *zllm_surgeon_fault_kind_name(enum zllm_fault_kind kind);
+const char *zllm_surgeon_action_name(enum zllm_surgeon_action act);
+
 /* Interactive demo & comprehensive self-test covering all 3 tiers and policy overrides. */
 int zllm_surgeon_demo(const struct shell *sh, const char *scenario);
 int zllm_surgeon_selftest(const struct shell *sh);

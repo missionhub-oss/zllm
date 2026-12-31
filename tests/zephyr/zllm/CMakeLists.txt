@@ -145,6 +145,8 @@ target_sources_ifdef(CONFIG_ZLLM_SANDBOX app PRIVATE
   "${ZLLM_ROOT}/src/sandbox/zllm_agent.c"
 )
 
+include("${ZLLM_ROOT}/demos/CMakeLists.txt")
+
 get_target_property(ztest_sources app SOURCES)
 set_property(SOURCE ${ztest_sources} APPEND PROPERTY COMPILE_OPTIONS
   "$<$<COMPILE_LANGUAGE:C>:-std=c11>")

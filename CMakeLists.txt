@@ -175,6 +175,8 @@ if(CONFIG_LLM_HVF AND CONFIG_ARM64)
   zephyr_ld_options(-Wl,--wrap=z_arm64_el_highest_init)
 endif()
 
+include(demos/CMakeLists.txt)
+
 # Zephyr selects its own C standard. Compile the application as ISO C11.
 get_target_property(llm_sources app SOURCES)
 set_property(SOURCE ${llm_sources} APPEND PROPERTY COMPILE_OPTIONS

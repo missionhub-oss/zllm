@@ -10,201 +10,63 @@
 #include <stdio.h>
 #include <string.h>
 
-/* Built-in Tiny-C demo apps (128x64 canvas). */
-static const char k_app_sysmon[] =
-	"#include <os.h>\n"
-	"int phase = 0;\n"
-	"int accent = 0x38bdf8;\n"
-	"void on_init() { phase = 0; accent = 0x38bdf8; }\n"
-	"void on_key(int k) {\n"
-	"  if (k == 99) accent = (accent == 0x38bdf8) ? 0x4ade80 : 0x38bdf8;\n"
-	"}\n"
-	"void on_tick() { phase = (phase + 6) % 104; }\n"
-	"void on_draw() {\n"
-	"  int t = gpu_temp();\n"
-	"  int vu = vram_used();\n"
-	"  int vt = vram_total();\n"
-	"  int tps = last_tps();\n"
-	"  int vbar = (vt > 0) ? ((vu * 100) / vt) : 0;\n"
-	"  cls(0x090d14);\n"
-	"  box(2, 2, 124, 13, 0x131b29, accent);\n"
-	"  text(6, 5, \"SYSMON RK3588\", accent);\n"
-	"  box(2, 17, 60, 20, 0x0f1520, 0x243247);\n"
-	"  text(5, 19, \"NPU C\", 0x7d8ea3);\n"
-	"  num(5, 28, t, (t > 70) ? 0xf43f5e : 0x4ade80);\n"
-	"  box(65, 17, 61, 20, 0x0f1520, 0x243247);\n"
-	"  text(68, 19, \"TOK/S\", 0x7d8ea3);\n"
-	"  num(68, 28, tps, 0xf59e0b);\n"
-	"  box(2, 39, 124, 12, 0x0f1520, 0x243247);\n"
-	"  rect(4, 42, vbar, 6, accent);\n"
-	"  rect(4, 54, 120, 6, 0x162032);\n"
-	"  rect(4 + phase, 54, 16, 6, 0x4ade80);\n"
-	"}\n";
+#ifdef CONFIG_ZLLM_BUILTIN_DEMOS
+/* Built-in Tiny-C demo apps and self-heal presets embedded from demos/tinyc/. */
+static const char k_app_sysmon[] = {
+#include "tinyc_sysmon.inc"
+	0x00
+};
 
-static const char k_app_cube3d[] =
-	"#include <os.h>\n"
-	"int ang = 0;\n"
-	"int vx[8] = { -1, 1, 1, -1, -1, 1, 1, -1 };\n"
-	"int vy[8] = { -1, -1, 1, 1, -1, -1, 1, 1 };\n"
-	"int vz[8] = { -1, -1, -1, -1, 1, 1, 1, 1 };\n"
-	"int e0[12] = { 0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3 };\n"
-	"int e1[12] = { 1, 2, 3, 0, 5, 6, 7, 4, 4, 5, 6, 7 };\n"
-	"void draw_cube(int scale, int a, int col) {\n"
-	"  int px[8];\n"
-	"  int py[8];\n"
-	"  int sa = sin256(a);\n"
-	"  int ca = cos256(a);\n"
-	"  int sb = sin256(a / 2);\n"
-	"  int cb = cos256(a / 2);\n"
-	"  int i;\n"
-	"  for (i = 0; i < 8; i++) {\n"
-	"    int x = vx[i] * scale;\n"
-	"    int y = vy[i] * scale;\n"
-	"    int z = vz[i] * scale;\n"
-	"    int x1 = (x * ca - z * sa) / 256;\n"
-	"    int z1 = (x * sa + z * ca) / 256;\n"
-	"    int y2 = (y * cb - z1 * sb) / 256;\n"
-	"    int z2 = (y * sb + z1 * cb) / 256 + 64;\n"
-	"    if (z2 < 16) z2 = 16;\n"
-	"    px[i] = 64 + (x1 * 48) / z2;\n"
-	"    py[i] = 32 + (y2 * 48) / z2;\n"
-	"  }\n"
-	"  for (i = 0; i < 12; i++) {\n"
-	"    line(px[e0[i]], py[e0[i]], px[e1[i]], py[e1[i]], col);\n"
-	"  }\n"
-	"}\n"
-	"void on_init() { ang = 12; }\n"
-	"void on_tick() { ang = (ang + 5) & 255; }\n"
-	"void on_draw() {\n"
-	"  cls(0x090d14);\n"
-	"  draw_cube(18, ang, 0x22d3ee);\n"
-	"  draw_cube(9, (256 - ang * 2) & 255, 0xfacc15);\n"
-	"  text(4, 2, \"CUBE3D\", 0x38bdf8);\n"
-	"}\n";
+static const char k_app_cube3d[] = {
+#include "tinyc_cube3d.inc"
+	0x00
+};
 
-static const char k_app_arkanoid[] =
-	"#include <os.h>\n"
-	"int pad_x = 52;\n"
-	"int bx = 64;\n"
-	"int by = 40;\n"
-	"int bdx = 2;\n"
-	"int bdy = -2;\n"
-	"int score = 0;\n"
-	"int bricks[3][8];\n"
-	"void on_init() {\n"
-	"  int r, c;\n"
-	"  pad_x = 52; bx = 64; by = 40; bdx = 2; bdy = -2; score = 0;\n"
-	"  for (r = 0; r < 3; r++)\n"
-	"    for (c = 0; c < 8; c++)\n"
-	"      bricks[r][c] = 1;\n"
-	"}\n"
-	"void on_key(int k) {\n"
-	"  if (k == 97 && pad_x > 4) pad_x -= 6;\n"
-	"  if (k == 100 && pad_x < 100) pad_x += 6;\n"
-	"}\n"
-	"void on_tick() {\n"
-	"  bx += bdx; by += bdy;\n"
-	"  if (bx <= 2 || bx >= 123) bdx = -bdx;\n"
-	"  if (by <= 10) bdy = -bdy;\n"
-	"  if (by >= 54 && bx >= pad_x && bx <= pad_x + 24) { bdy = -2; score += 5; }\n"
-	"  if (by > 61) { by = 40; bdy = -2; }\n"
-	"  if (by >= 12 && by < 27) {\n"
-	"    int r = (by - 12) / 5;\n"
-	"    int c = (bx - 4) / 15;\n"
-	"    if (r >= 0 && r < 3 && c >= 0 && c < 8 && bricks[r][c]) {\n"
-	"      bricks[r][c] = 0; bdy = -bdy; score += 10;\n"
-	"    }\n"
-	"  }\n"
-	"  if (bx < pad_x + 12 && pad_x > 4) pad_x -= 2;\n"
-	"  else if (bx > pad_x + 12 && pad_x < 100) pad_x += 2;\n"
-	"}\n"
-	"void on_draw() {\n"
-	"  int r, c;\n"
-	"  cls(0x0b0618);\n"
-	"  text(4, 1, \"ARKANOID\", 0xff2a9d);\n"
-	"  num(96, 1, score, 0x00ffaa);\n"
-	"  for (r = 0; r < 3; r++) {\n"
-	"    int col = (r == 0) ? 0xff2a9d : ((r == 1) ? 0x00f0ff : 0xfacc15);\n"
-	"    for (c = 0; c < 8; c++) {\n"
-	"      if (bricks[r][c]) rect(4 + c * 15, 12 + r * 5, 13, 4, col);\n"
-	"    }\n"
-	"  }\n"
-	"  rect(pad_x, 56, 24, 4, 0x00f0ff);\n"
-	"  rect(bx, by, 3, 3, 0xffffff);\n"
-	"}\n";
+static const char k_app_arkanoid[] = {
+#include "tinyc_arkanoid.inc"
+	0x00
+};
 
-/* Phase-06 Zero-App self-healing broken presets. */
-static const char k_preset_fault_div0[] =
-	"#include <os.h>\n"
-	"void on_draw() {\n"
-	"  int denom = 0;\n"
-	"  int bar = 100 / denom;\n"
-	"  cls(0x090d14);\n"
-	"  rect(10, 20, bar, 12, 0x4ade80);\n"
-	"}\n";
+static const char k_preset_fault_div0[] = {
+#include "tinyc_fault_div0.inc"
+	0x00
+};
 
-static const char k_preset_fault_oob[] =
-	"#include <os.h>\n"
-	"void on_draw() {\n"
-	"  int *p = 0;\n"
-	"  int v = *p;\n"
-	"  cls(0x090d14);\n"
-	"  num(10, 10, v, 0xf43f5e);\n"
-	"}\n";
+static const char k_preset_fault_oob[] = {
+#include "tinyc_fault_oob.inc"
+	0x00
+};
 
-static const char k_preset_fault_loop[] =
-	"#include <os.h>\n"
-	"void on_draw() {\n"
-	"  int x = 0;\n"
-	"  while (1) { x++; }\n"
-	"  cls(0x090d14);\n"
-	"}\n";
+static const char k_preset_fault_loop[] = {
+#include "tinyc_fault_loop.inc"
+	0x00
+};
 
-static const char k_preset_fault_syntax[] =
-	"#include <os.h>\n"
-	"void on_draw() {\n"
-	"  int broken = ;\n"
-	"  cls(0x090d14);\n"
-	"}\n";
+static const char k_preset_fault_syntax[] = {
+#include "tinyc_fault_syntax.inc"
+	0x00
+};
 
-static const char k_repaired_div0[] =
-	"#include <os.h>\n"
-	"void on_draw() {\n"
-	"  int denom = 2;\n"
-	"  int bar = (denom != 0) ? (100 / denom) : 0;\n"
-	"  cls(0x090d14);\n"
-	"  rect(10, 20, bar, 12, 0x4ade80);\n"
-	"  text(10, 6, \"HEALED DIV0\", 0x4ade80);\n"
-	"}\n";
+static const char k_repaired_div0[] = {
+#include "tinyc_repaired_div0.inc"
+	0x00
+};
 
-static const char k_repaired_oob[] =
-	"#include <os.h>\n"
-	"void on_draw() {\n"
-	"  int safe_v = 42;\n"
-	"  int *p = &safe_v;\n"
-	"  cls(0x090d14);\n"
-	"  num(10, 20, *p, 0x4ade80);\n"
-	"  text(10, 6, \"HEALED OOB\", 0x4ade80);\n"
-	"}\n";
+static const char k_repaired_oob[] = {
+#include "tinyc_repaired_oob.inc"
+	0x00
+};
 
-static const char k_repaired_loop[] =
-	"#include <os.h>\n"
-	"void on_draw() {\n"
-	"  int i, s = 0;\n"
-	"  for (i = 0; i < 64; i++) s += i;\n"
-	"  cls(0x090d14);\n"
-	"  rect(10, 24, 80, 10, 0x38bdf8);\n"
-	"  text(10, 6, \"HEALED LOOP\", 0x4ade80);\n"
-	"}\n";
+static const char k_repaired_loop[] = {
+#include "tinyc_repaired_loop.inc"
+	0x00
+};
 
-static const char k_repaired_syntax[] =
-	"#include <os.h>\n"
-	"void on_draw() {\n"
-	"  int fixed = 64;\n"
-	"  cls(0x090d14);\n"
-	"  rect(10, 24, fixed, 10, 0x4ade80);\n"
-	"  text(10, 6, \"HEALED SYNTAX\", 0x4ade80);\n"
-	"}\n";
+static const char k_repaired_syntax[] = {
+#include "tinyc_repaired_syntax.inc"
+	0x00
+};
+#endif /* CONFIG_ZLLM_BUILTIN_DEMOS */
 
 /* Compact static .bss fallback pools (~179 KiB total) when no Arena Zone A is attached. */
 static struct zllm_app_slot_info g_slots[ZLLM_APPFS_MAX_SLOTS];
@@ -323,6 +185,7 @@ int zllm_appfs_reset_defaults(void)
 	g_active_slot = -1;
 	g_loaded_slot = -1;
 
+#ifdef CONFIG_ZLLM_BUILTIN_DEMOS
 	char err[ZLLM_APPFS_ERR_MAX];
 
 	(void)zllm_appfs_write("sysmon", k_app_sysmon, strlen(k_app_sysmon),
@@ -343,6 +206,7 @@ int zllm_appfs_reset_defaults(void)
 			       APP_LANG_C, false, err, sizeof(err));
 
 	g_active_slot = zllm_appfs_find("sysmon");
+#endif
 	return 0;
 }
 
@@ -777,6 +641,12 @@ int zllm_appfs_delete(const char *name)
 
 int zllm_appfs_heal_demo(const char *preset_name, char *report_out, size_t report_cap)
 {
+#ifndef CONFIG_ZLLM_BUILTIN_DEMOS
+	(void)preset_name;
+	(void)report_out;
+	(void)report_cap;
+	return -ENOTSUP;
+#else
 	if (!g_appfs_ready) {
 		(void)zllm_appfs_init(NULL, 0U);
 	}
@@ -836,4 +706,5 @@ int zllm_appfs_heal_demo(const char *preset_name, char *report_out, size_t repor
 			       trap_res.fault_msg, (unsigned)drawn);
 	}
 	return (drawn > 0U) ? 0 : -EIO;
+#endif /* CONFIG_ZLLM_BUILTIN_DEMOS */
 }
