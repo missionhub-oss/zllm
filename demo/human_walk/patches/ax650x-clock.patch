@@ -1,0 +1,895 @@
+diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
+index 231ce75..e0712a8 100644
+--- a/hw/arm/Kconfig
++++ b/hw/arm/Kconfig
+@@ -46,6 +46,8 @@ config AX650X_PYRAMID
+     select AX650X_DWMAC_GLUE
+     select AX650X_HWSPINLOCK
+     select AX650X_SDHCI
++    select AX650X_WALK_GW
++    select CAN_BUS
+     select DEVICE_TREE
+     select DW_APB_GPIO
+     select DWMAC4
+diff --git a/hw/arm/ax650x.c b/hw/arm/ax650x.c
+index d68ccfd..ca279ff 100644
+--- a/hw/arm/ax650x.c
++++ b/hw/arm/ax650x.c
+@@ -8,8 +8,10 @@
+
+ #include "qemu/osdep.h"
+ #include "qemu/error-report.h"
++#include "qemu/timer.h"
+ #include "qemu/units.h"
+ #include "qapi/error.h"
++#include "qapi/visitor.h"
+ #include "hw/arm/ax650x-dwmac.h"
+ #include "hw/arm/boot.h"
+ #include "hw/arm/bsa.h"
+@@ -18,14 +20,17 @@
+ #include "hw/char/serial-mm.h"
+ #include "hw/core/boards.h"
+ #include "hw/core/cpu.h"
++#include "hw/core/irq.h"
+ #include "hw/core/qdev-properties.h"
+ #include "hw/core/sysbus.h"
+ #include "hw/intc/arm_gic.h"
++#include "hw/misc/ax650x-walk-gw.h"
+ #include "hw/sd/ax650x-sdhci.h"
+ #include "hw/sd/sd.h"
+ #include "system/address-spaces.h"
+ #include "system/blockdev.h"
+ #include "system/device_tree.h"
++#include "system/runstate.h"
+ #include "system/system.h"
+ #include "target/arm/cpu.h"
+ #include "target/arm/cpu-qom.h"
+@@ -68,6 +73,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(AX650XPyramidState, AX650X_PYRAMID_MACHINE)
+
+ #define AX650X_TIMER_CLOCK_HZ        24000000
+ #define AX650X_PMU_IRQ_BASE          80
++#define AX650X_SYNC_IRQ              200
+ #define AX650X_GIC_MAINT_PPI         9
+ #define AX650X_GIC_PPI_FLAGS         0xff04
+
+@@ -76,8 +82,10 @@ struct AX650XPyramidState {
+
+     ARMCPU *cpus[AX650X_NUM_CPUS];
+     DeviceState *gic;
++    AX650XWalkGwState *walk_gw;
+     MemoryRegion gic_cpu_alias;
+     MemoryRegion uart0_ext;
++    QEMUTimer *sync_timer;
+     struct arm_boot_info bootinfo;
+     void *fdt;
+     int fdt_size;
+@@ -478,6 +486,51 @@ static void *ax650x_get_dtb(const struct arm_boot_info *binfo, int *fdt_size)
+     return s->fdt;
+ }
+
++static void ax650x_sync_stop(void *opaque)
++{
++    AX650XPyramidState *s = opaque;
++
++    /* Bound idle time warp until the asynchronous stop takes effect. */
++    timer_mod_ns(s->sync_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 1000);
++    qemu_system_vmstop_request_prepare();
++    qemu_system_vmstop_request(RUN_STATE_PAUSED);
++}
++
++static void ax650x_create_walk_gw(AX650XPyramidState *s)
++{
++    MachineState *machine = MACHINE(s);
++    Object *objects = object_get_objects_root();
++    CanBusState *buses[AX650X_WALK_CAN_BUSES];
++    DeviceState *dev;
++    SysBusDevice *sbd;
++
++    for (unsigned int i = 0; i < AX650X_WALK_CAN_BUSES; i++) {
++        g_autofree char *id = g_strdup_printf("walkcan%u", i);
++        Object *obj = object_resolve_path_component(objects, id);
++
++        if (!obj || !object_dynamic_cast(obj, TYPE_CAN_BUS)) {
++            return;
++        }
++        buses[i] = CAN_BUS(obj);
++    }
++
++    dev = qdev_new(TYPE_AX650X_WALK_GW);
++    object_property_add_child(OBJECT(machine), "walk-gw", OBJECT(dev));
++    for (unsigned int i = 0; i < AX650X_WALK_CAN_BUSES; i++) {
++        g_autofree char *prop = g_strdup_printf("canbus%u", i);
++
++        object_property_set_link(OBJECT(dev), prop, OBJECT(buses[i]),
++                                 &error_fatal);
++    }
++    object_property_set_link(OBJECT(dev), "ram", OBJECT(machine->ram),
++                             &error_fatal);
++
++    sbd = SYS_BUS_DEVICE(dev);
++    sysbus_realize_and_unref(sbd, &error_fatal);
++    sysbus_mmio_map(sbd, 0, AX650X_WALK_GW_BASE);
++    s->walk_gw = AX650X_WALK_GW(dev);
++}
++
+ static void ax650x_pyramid_init(MachineState *machine)
+ {
+     AX650XPyramidState *s = AX650X_PYRAMID_MACHINE(machine);
+@@ -488,11 +541,13 @@ static void ax650x_pyramid_init(MachineState *machine)
+         exit(EXIT_FAILURE);
+     }
+
++    s->sync_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, ax650x_sync_stop, s);
+     memory_region_add_subregion(sysmem, AX650X_RAM_BASE, machine->ram);
+     ax650x_create_cpus(s);
+     ax650x_create_gic(s);
+     ax650x_create_emmc(s);
+     ax650x_dwmac_create(s->gic);
++    ax650x_create_walk_gw(s);
+
+     serial_mm_init(sysmem, AX650X_UART0_BASE, 2,
+                    qdev_get_gpio_in(s->gic, AX650X_UART0_IRQ),
+@@ -514,6 +569,37 @@ static void ax650x_pyramid_init(MachineState *machine)
+     arm_load_kernel(s->cpus[0], machine, &s->bootinfo);
+ }
+
++static void ax650x_read_virtual_clock(Object *obj, Visitor *v,
++                                     const char *name, void *opaque,
++                                     Error **errp)
++{
++    uint64_t ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++
++    visit_type_uint64(v, name, &ns, errp);
++}
++
++static void ax650x_set_sync_deadline(Object *obj, Visitor *v,
++                                     const char *name, void *opaque,
++                                     Error **errp)
++{
++    AX650XPyramidState *s = AX650X_PYRAMID_MACHINE(obj);
++    int64_t deadline;
++
++    if (!visit_type_int64(v, name, &deadline, errp)) {
++        return;
++    }
++    if (!s->sync_timer || runstate_is_running() ||
++        deadline <= qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)) {
++        error_setg(errp, "Set a future deadline while the machine is paused");
++        return;
++    }
++    if (s->walk_gw) {
++        ax650x_walk_gw_sync(s->walk_gw);
++    }
++    timer_mod_ns(s->sync_timer, deadline);
++    qemu_irq_pulse(qdev_get_gpio_in(s->gic, AX650X_SYNC_IRQ));
++}
++
+ static void ax650x_pyramid_class_init(ObjectClass *oc, const void *data)
+ {
+     MachineClass *mc = MACHINE_CLASS(oc);
+@@ -533,6 +619,10 @@ static void ax650x_pyramid_class_init(ObjectClass *oc, const void *data)
+     mc->default_ram_id = "ax650x.ram";
+     mc->no_cdrom = true;
+     mc->no_floppy = true;
++    object_class_property_add(oc, "virtual-clock-ns", "uint64",
++                              ax650x_read_virtual_clock, NULL, NULL, NULL);
++    object_class_property_add(oc, "sync-deadline-ns", "int64",
++                              NULL, ax650x_set_sync_deadline, NULL, NULL);
+ }
+
+ static const TypeInfo ax650x_pyramid_info = {
+diff --git a/hw/misc/Kconfig b/hw/misc/Kconfig
+index adec1a3..51abff3 100644
+--- a/hw/misc/Kconfig
++++ b/hw/misc/Kconfig
+@@ -412,6 +412,10 @@ config AX650X_DWMAC_GLUE
+ config AX650X_HWSPINLOCK
+     bool
+
++config AX650X_WALK_GW
++    bool
++    select CAN_BUS
++
+ config RK3566_CRU
+     bool
+     select REGISTER
+diff --git a/hw/misc/ax650x-walk-gw.c b/hw/misc/ax650x-walk-gw.c
+new file mode 100644
+index 0000000..34c1ad6
+--- /dev/null
++++ b/hw/misc/ax650x-walk-gw.c
+@@ -0,0 +1,590 @@
++/*
++ * AXERA AX650X external sensor and CAN gateway
++ *
++ * Bridges four QEMU CanBusState instances between an external simulation
++ * staging area in guest RAM and an AX650X MMIO peripheral window.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/misc/ax650x-walk-gw.h"
++#include "qapi/error.h"
++#include "qemu/atomic.h"
++#include "qemu/bitops.h"
++#include "qemu/bswap.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++
++/* MMIO register offsets */
++#define AX650X_WALK_REG_RX_COUNT    0x00
++#define AX650X_WALK_REG_RX_META     0x04
++#define AX650X_WALK_REG_RX_DATA0    0x08
++#define AX650X_WALK_REG_RX_DATA1    0x0c
++#define AX650X_WALK_REG_TX_META     0x10
++#define AX650X_WALK_REG_TX_DATA0    0x14
++#define AX650X_WALK_REG_TX_DATA1    0x18
++#define AX650X_WALK_REG_ERROR       0x1c
++#define AX650X_WALK_REG_IMU_BASE    0x20
++#define AX650X_WALK_REG_IMU_END     (AX650X_WALK_REG_IMU_BASE + \
++                                     AX650X_WALK_IMU_SIZE)
++
++/* External staging area offsets relative to RAM offset 0x10100000 */
++#define AX650X_WALK_SHM_RX_COUNT    0x00
++#define AX650X_WALK_SHM_TX_COUNT    0x04
++#define AX650X_WALK_SHM_SEQ         0x08
++#define AX650X_WALK_SHM_ERROR       0x0c
++#define AX650X_WALK_SHM_IMU         0x20
++#define AX650X_WALK_SHM_RX_FRAMES   0x100
++#define AX650X_WALK_SHM_TX_FRAMES   0x400
++
++/* Packed frame metadata layout */
++#define AX650X_WALK_META_ID_MASK    0x000007ffU
++#define AX650X_WALK_META_DLC_SHIFT  16
++#define AX650X_WALK_META_DLC_MASK   0x000f0000U
++#define AX650X_WALK_META_CH_SHIFT   24
++#define AX650X_WALK_META_CH_MASK    0x03000000U
++#define AX650X_WALK_META_VALID_MASK (AX650X_WALK_META_ID_MASK | \
++                                     AX650X_WALK_META_DLC_MASK | \
++                                     AX650X_WALK_META_CH_MASK)
++
++QEMU_BUILD_BUG_ON(AX650X_WALK_SHM_IMU + AX650X_WALK_IMU_SIZE >
++                  AX650X_WALK_SHM_RX_FRAMES);
++QEMU_BUILD_BUG_ON(AX650X_WALK_SHM_RX_FRAMES +
++                  AX650X_WALK_MAX_FRAMES * AX650X_WALK_FRAME_SIZE >
++                  AX650X_WALK_SHM_TX_FRAMES);
++QEMU_BUILD_BUG_ON(AX650X_WALK_SHM_TX_FRAMES +
++                  AX650X_WALK_MAX_FRAMES * AX650X_WALK_FRAME_SIZE >
++                  AX650X_WALK_SHM_SIZE);
++
++static uint8_t *ax650x_walk_gw_shm_ptr(AX650XWalkGwState *s)
++{
++    uint8_t *base;
++
++    if (!s->ram || !memory_region_is_ram(s->ram) ||
++        memory_region_size(s->ram) <
++            AX650X_WALK_SHM_OFFSET + AX650X_WALK_SHM_SIZE) {
++        return NULL;
++    }
++
++    base = memory_region_get_ram_ptr(s->ram);
++    if (!base) {
++        return NULL;
++    }
++
++    return base + AX650X_WALK_SHM_OFFSET;
++}
++
++static void ax650x_walk_gw_flush_tx(AX650XWalkGwState *s)
++{
++    uint8_t *shm;
++
++    if (!s->tx_dirty) {
++        return;
++    }
++
++    shm = ax650x_walk_gw_shm_ptr(s);
++    if (!shm) {
++        s->error_bits |= AX650X_WALK_ERR_SHM;
++        return;
++    }
++
++    for (uint32_t i = s->tx_flushed; i < s->tx_count; i++) {
++        uint8_t *dst = shm + AX650X_WALK_SHM_TX_FRAMES +
++                       i * AX650X_WALK_FRAME_SIZE;
++
++        stl_le_p(dst + 0, s->tx_frames[i].meta);
++        stl_le_p(dst + 4, s->tx_frames[i].data0);
++        stl_le_p(dst + 8, s->tx_frames[i].data1);
++    }
++
++    /* Publish payloads and error bits before updating the TX frame count. */
++    smp_wmb();
++    qatomic_store_release((uint32_t *)(shm + AX650X_WALK_SHM_ERROR),
++                          cpu_to_le32(s->error_bits));
++    qatomic_store_release((uint32_t *)(shm + AX650X_WALK_SHM_TX_COUNT),
++                          cpu_to_le32(s->tx_count));
++    s->tx_flushed = s->tx_count;
++    s->tx_dirty = false;
++}
++
++static void ax650x_walk_gw_record_error(AX650XWalkGwState *s, uint32_t bit)
++{
++    s->error_bits |= bit;
++    s->tx_dirty = true;
++    if (!runstate_is_running()) {
++        ax650x_walk_gw_flush_tx(s);
++    }
++}
++
++static bool ax650x_walk_frame_to_can(const AX650XWalkFrame *src,
++                                     unsigned int *channel,
++                                     struct qemu_can_frame *dst)
++{
++    uint32_t meta = src->meta;
++    uint32_t dlc = (meta & AX650X_WALK_META_DLC_MASK) >>
++                   AX650X_WALK_META_DLC_SHIFT;
++    uint32_t ch = (meta & AX650X_WALK_META_CH_MASK) >>
++                  AX650X_WALK_META_CH_SHIFT;
++    uint8_t payload[8];
++
++    if ((meta & ~AX650X_WALK_META_VALID_MASK) != 0 ||
++        dlc > 8 || ch >= AX650X_WALK_CAN_BUSES) {
++        return false;
++    }
++
++    memset(dst, 0, sizeof(*dst));
++    dst->can_id = meta & AX650X_WALK_META_ID_MASK;
++    dst->can_dlc = dlc;
++    stl_le_p(payload, src->data0);
++    stl_le_p(payload + 4, src->data1);
++    memcpy(dst->data, payload, dlc);
++    *channel = ch;
++    return true;
++}
++
++static bool ax650x_walk_frame_from_can(unsigned int channel,
++                                       const struct qemu_can_frame *src,
++                                       AX650XWalkFrame *dst)
++{
++    uint8_t payload[8] = { 0 };
++
++    if (channel >= AX650X_WALK_CAN_BUSES ||
++        (src->can_id & (QEMU_CAN_EFF_FLAG | QEMU_CAN_RTR_FLAG |
++                        QEMU_CAN_ERR_FLAG)) != 0 ||
++        (src->can_id & ~QEMU_CAN_SFF_MASK) != 0 ||
++        (src->flags & QEMU_CAN_FRMF_TYPE_FD) != 0 ||
++        src->can_dlc > 8) {
++        return false;
++    }
++
++    memcpy(payload, src->data, src->can_dlc);
++    dst->meta = (src->can_id & AX650X_WALK_META_ID_MASK) |
++                ((uint32_t)src->can_dlc << AX650X_WALK_META_DLC_SHIFT) |
++                ((uint32_t)channel << AX650X_WALK_META_CH_SHIFT);
++    dst->data0 = ldl_le_p(payload);
++    dst->data1 = ldl_le_p(payload + 4);
++    return true;
++}
++
++static bool ax650x_walk_gw_can_receive(CanBusClientState *client)
++{
++    return true;
++}
++
++static ssize_t ax650x_walk_gw_receive(CanBusClientState *client,
++                                      const struct qemu_can_frame *frames,
++                                      size_t frames_cnt)
++{
++    AX650XWalkCanEndpoint *ep = container_of(client, AX650XWalkCanEndpoint,
++                                             client);
++    AX650XWalkGwState *s = ep->parent;
++    ssize_t accepted = 0;
++
++    s->rx_client_hit = true;
++
++    for (size_t i = 0; i < frames_cnt; i++) {
++        AX650XWalkFrame frame;
++        uint32_t tail;
++
++        if (!ax650x_walk_frame_from_can(ep->channel, &frames[i], &frame)) {
++            s->error_bits |= AX650X_WALK_ERR_RX_META;
++            continue;
++        }
++        if (s->rx_count >= AX650X_WALK_MAX_FRAMES) {
++            s->error_bits |= AX650X_WALK_ERR_RX_OVERFLOW;
++            break;
++        }
++
++        tail = (s->rx_head + s->rx_count) % AX650X_WALK_MAX_FRAMES;
++        s->rx_fifo[tail] = frame;
++        s->rx_count++;
++        accepted++;
++    }
++
++    return accepted;
++}
++
++static CanBusClientInfo ax650x_walk_gw_can_info = {
++    .can_receive = ax650x_walk_gw_can_receive,
++    .receive = ax650x_walk_gw_receive,
++};
++
++static bool ax650x_walk_esc_can_receive(CanBusClientState *client)
++{
++    return true;
++}
++
++static ssize_t ax650x_walk_esc_receive(CanBusClientState *client,
++                                       const struct qemu_can_frame *frames,
++                                       size_t frames_cnt)
++{
++    AX650XWalkCanEndpoint *ep = container_of(client, AX650XWalkCanEndpoint,
++                                             client);
++    AX650XWalkGwState *s = ep->parent;
++    ssize_t accepted = 0;
++
++    s->tx_client_hit = true;
++
++    for (size_t i = 0; i < frames_cnt; i++) {
++        AX650XWalkFrame frame;
++
++        if (!ax650x_walk_frame_from_can(ep->channel, &frames[i], &frame)) {
++            s->error_bits |= AX650X_WALK_ERR_TX_META;
++            s->tx_dirty = true;
++            continue;
++        }
++        if (s->tx_count >= AX650X_WALK_MAX_FRAMES) {
++            s->error_bits |= AX650X_WALK_ERR_TX_OVERFLOW;
++            s->tx_dirty = true;
++            break;
++        }
++
++        s->tx_frames[s->tx_count] = frame;
++        s->tx_count++;
++        s->tx_dirty = true;
++        accepted++;
++    }
++
++    if (s->tx_dirty && !runstate_is_running()) {
++        ax650x_walk_gw_flush_tx(s);
++    }
++
++    return accepted;
++}
++
++static CanBusClientInfo ax650x_walk_esc_can_info = {
++    .can_receive = ax650x_walk_esc_can_receive,
++    .receive = ax650x_walk_esc_receive,
++};
++
++void ax650x_walk_gw_sync(AX650XWalkGwState *s)
++{
++    uint8_t *shm = ax650x_walk_gw_shm_ptr(s);
++    AX650XWalkFrame rx_snapshot[AX650X_WALK_MAX_FRAMES];
++    uint32_t seq;
++    uint32_t rx_count;
++
++    if (!shm) {
++        s->error_bits |= AX650X_WALK_ERR_SHM;
++        return;
++    }
++
++    seq = le32_to_cpu(qatomic_load_acquire(
++        (uint32_t *)(shm + AX650X_WALK_SHM_SEQ)));
++    if (seq == 0 || seq == s->last_seq) {
++        ax650x_walk_gw_flush_tx(s);
++        return;
++    }
++
++    s->last_seq = seq;
++
++    for (unsigned int i = 0; i < AX650X_WALK_IMU_WORDS; i++) {
++        s->imu_regs[i] = ldl_le_p(shm + AX650X_WALK_SHM_IMU +
++                                  i * sizeof(uint32_t));
++    }
++
++    rx_count = ldl_le_p(shm + AX650X_WALK_SHM_RX_COUNT);
++    if (rx_count <= AX650X_WALK_MAX_FRAMES) {
++        for (uint32_t i = 0; i < rx_count; i++) {
++            const uint8_t *src = shm + AX650X_WALK_SHM_RX_FRAMES +
++                                 i * AX650X_WALK_FRAME_SIZE;
++
++            rx_snapshot[i].meta = ldl_le_p(src + 0);
++            rx_snapshot[i].data0 = ldl_le_p(src + 4);
++            rx_snapshot[i].data1 = ldl_le_p(src + 8);
++        }
++    }
++
++    s->tx_count = 0;
++    s->tx_flushed = 0;
++    s->tx_dirty = false;
++    s->rx_client_hit = false;
++    s->tx_client_hit = false;
++    s->error_bits = 0;
++    qatomic_store_release((uint32_t *)(shm + AX650X_WALK_SHM_ERROR),
++                          cpu_to_le32(0));
++    qatomic_store_release((uint32_t *)(shm + AX650X_WALK_SHM_TX_COUNT),
++                          cpu_to_le32(0));
++
++    if (rx_count > AX650X_WALK_MAX_FRAMES) {
++        s->error_bits |= AX650X_WALK_ERR_RX_COUNT;
++    } else {
++        for (uint32_t i = 0; i < rx_count; i++) {
++            struct qemu_can_frame can_frame;
++            unsigned int channel = 0;
++            ssize_t ret;
++
++            if (!ax650x_walk_frame_to_can(&rx_snapshot[i], &channel,
++                                          &can_frame)) {
++                s->error_bits |= AX650X_WALK_ERR_RX_META;
++                continue;
++            }
++
++            s->rx_client_hit = false;
++            ret = can_bus_client_send(&s->esc[channel].client, &can_frame, 1);
++            if (ret <= 0 && !s->rx_client_hit) {
++                s->error_bits |= AX650X_WALK_ERR_BUS_SEND;
++            }
++        }
++    }
++
++    if (s->error_bits != 0) {
++        qatomic_store_release((uint32_t *)(shm + AX650X_WALK_SHM_ERROR),
++                              cpu_to_le32(s->error_bits));
++    }
++}
++
++static uint64_t ax650x_walk_gw_read(void *opaque, hwaddr offset,
++                                    unsigned int size)
++{
++    AX650XWalkGwState *s = AX650X_WALK_GW(opaque);
++
++    if (offset >= AX650X_WALK_REG_IMU_BASE &&
++        offset < AX650X_WALK_REG_IMU_END) {
++        return s->imu_regs[(offset - AX650X_WALK_REG_IMU_BASE) /
++                           sizeof(uint32_t)];
++    }
++
++    switch (offset) {
++    case AX650X_WALK_REG_RX_COUNT:
++        return s->rx_count;
++    case AX650X_WALK_REG_RX_META:
++        return s->rx_count ? s->rx_fifo[s->rx_head].meta : 0;
++    case AX650X_WALK_REG_RX_DATA0:
++        return s->rx_count ? s->rx_fifo[s->rx_head].data0 : 0;
++    case AX650X_WALK_REG_RX_DATA1: {
++        uint32_t val;
++
++        if (s->rx_count == 0) {
++            ax650x_walk_gw_record_error(s, AX650X_WALK_ERR_RX_UNDERFLOW);
++            return 0;
++        }
++        val = s->rx_fifo[s->rx_head].data1;
++        s->rx_head = (s->rx_head + 1) % AX650X_WALK_MAX_FRAMES;
++        s->rx_count--;
++        return val;
++    }
++    case AX650X_WALK_REG_TX_META:
++        return s->tx_stage_meta;
++    case AX650X_WALK_REG_TX_DATA0:
++        return s->tx_stage_data0;
++    case AX650X_WALK_REG_TX_DATA1:
++        return s->tx_stage_data1;
++    case AX650X_WALK_REG_ERROR:
++        return s->error_bits;
++    default:
++        qemu_log_mask(LOG_GUEST_ERROR,
++                      "%s: bad read offset 0x%" HWADDR_PRIx "\n",
++                      __func__, offset);
++        return 0;
++    }
++}
++
++static void ax650x_walk_gw_write(void *opaque, hwaddr offset,
++                                 uint64_t value, unsigned int size)
++{
++    AX650XWalkGwState *s = AX650X_WALK_GW(opaque);
++    uint32_t val = (uint32_t)value;
++
++    switch (offset) {
++    case AX650X_WALK_REG_TX_META:
++        s->tx_stage_meta = val;
++        break;
++    case AX650X_WALK_REG_TX_DATA0:
++        s->tx_stage_data0 = val;
++        break;
++    case AX650X_WALK_REG_TX_DATA1: {
++        AX650XWalkFrame staged;
++        struct qemu_can_frame can_frame;
++        unsigned int channel = 0;
++        ssize_t ret;
++
++        s->tx_stage_data1 = val;
++        staged.meta = s->tx_stage_meta;
++        staged.data0 = s->tx_stage_data0;
++        staged.data1 = s->tx_stage_data1;
++
++        if (!ax650x_walk_frame_to_can(&staged, &channel, &can_frame)) {
++            ax650x_walk_gw_record_error(s, AX650X_WALK_ERR_TX_META);
++            break;
++        }
++
++        s->tx_client_hit = false;
++        ret = can_bus_client_send(&s->gw[channel].client, &can_frame, 1);
++        if (ret <= 0 && !s->tx_client_hit) {
++            ax650x_walk_gw_record_error(s, AX650X_WALK_ERR_BUS_SEND);
++        }
++        break;
++    }
++    default:
++        qemu_log_mask(LOG_GUEST_ERROR,
++                      "%s: bad write offset 0x%" HWADDR_PRIx
++                      " value 0x%" PRIx32 "\n",
++                      __func__, offset, val);
++        break;
++    }
++}
++
++static const MemoryRegionOps ax650x_walk_gw_ops = {
++    .read = ax650x_walk_gw_read,
++    .write = ax650x_walk_gw_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = {
++        .min_access_size = 4,
++        .max_access_size = 8,
++        .unaligned = false,
++    },
++    .impl = {
++        .min_access_size = 4,
++        .max_access_size = 4,
++        .unaligned = false,
++    },
++};
++
++static void ax650x_walk_gw_vm_state_change(void *opaque, bool running,
++                                           RunState state)
++{
++    AX650XWalkGwState *s = AX650X_WALK_GW(opaque);
++
++    if (!running) {
++        ax650x_walk_gw_flush_tx(s);
++    }
++}
++
++static void ax650x_walk_gw_reset(DeviceState *dev)
++{
++    AX650XWalkGwState *s = AX650X_WALK_GW(dev);
++
++    memset(s->imu_regs, 0, sizeof(s->imu_regs));
++    memset(s->rx_fifo, 0, sizeof(s->rx_fifo));
++    memset(s->tx_frames, 0, sizeof(s->tx_frames));
++    s->rx_head = 0;
++    s->rx_count = 0;
++    s->tx_count = 0;
++    s->tx_flushed = 0;
++    s->tx_dirty = false;
++    s->rx_client_hit = false;
++    s->tx_client_hit = false;
++    s->tx_stage_meta = 0;
++    s->tx_stage_data0 = 0;
++    s->tx_stage_data1 = 0;
++    s->error_bits = 0;
++    s->last_seq = 0;
++}
++
++static void ax650x_walk_gw_realize(DeviceState *dev, Error **errp)
++{
++    AX650XWalkGwState *s = AX650X_WALK_GW(dev);
++
++    if (!ax650x_walk_gw_shm_ptr(s)) {
++        error_setg(errp, "ax650x-walk-gw requires guest RAM covering "
++                   "0x%" PRIx64 "..0x%" PRIx64,
++                   (uint64_t)AX650X_WALK_SHM_OFFSET,
++                   (uint64_t)(AX650X_WALK_SHM_OFFSET + AX650X_WALK_SHM_SIZE));
++        return;
++    }
++
++    for (unsigned int i = 0; i < AX650X_WALK_CAN_BUSES; i++) {
++        if (!s->canbus[i]) {
++            error_setg(errp, "ax650x-walk-gw requires canbus%u", i);
++            return;
++        }
++    }
++
++    for (unsigned int i = 0; i < AX650X_WALK_CAN_BUSES; i++) {
++        s->gw[i].parent = s;
++        s->gw[i].channel = i;
++        s->gw[i].client.info = &ax650x_walk_gw_can_info;
++        s->gw[i].client.name = g_strdup_printf("ax650x-walk-gw%u", i);
++        if (can_bus_insert_client(s->canbus[i], &s->gw[i].client) < 0) {
++            error_setg(errp, "ax650x-walk-gw failed to attach gw client %u", i);
++            goto fail;
++        }
++
++        s->esc[i].parent = s;
++        s->esc[i].channel = i;
++        s->esc[i].client.info = &ax650x_walk_esc_can_info;
++        s->esc[i].client.name = g_strdup_printf("ax650x-walk-esc%u", i);
++        if (can_bus_insert_client(s->canbus[i], &s->esc[i].client) < 0) {
++            error_setg(errp, "ax650x-walk-gw failed to attach esc client %u",
++                       i);
++            goto fail;
++        }
++    }
++
++    s->vmstate = qemu_add_vm_change_state_handler(
++        ax650x_walk_gw_vm_state_change, s);
++    return;
++
++fail:
++    for (unsigned int i = 0; i < AX650X_WALK_CAN_BUSES; i++) {
++        can_bus_remove_client(&s->esc[i].client);
++        g_clear_pointer(&s->esc[i].client.name, g_free);
++        can_bus_remove_client(&s->gw[i].client);
++        g_clear_pointer(&s->gw[i].client.name, g_free);
++    }
++}
++
++static void ax650x_walk_gw_unrealize(DeviceState *dev)
++{
++    AX650XWalkGwState *s = AX650X_WALK_GW(dev);
++
++    if (s->vmstate) {
++        qemu_del_vm_change_state_handler(s->vmstate);
++        s->vmstate = NULL;
++    }
++
++    for (unsigned int i = 0; i < AX650X_WALK_CAN_BUSES; i++) {
++        can_bus_remove_client(&s->esc[i].client);
++        g_clear_pointer(&s->esc[i].client.name, g_free);
++        can_bus_remove_client(&s->gw[i].client);
++        g_clear_pointer(&s->gw[i].client.name, g_free);
++    }
++}
++
++static void ax650x_walk_gw_init(Object *obj)
++{
++    AX650XWalkGwState *s = AX650X_WALK_GW(obj);
++    SysBusDevice *sbd = SYS_BUS_DEVICE(obj);
++
++    memory_region_init_io(&s->iomem, obj, &ax650x_walk_gw_ops, s,
++                          TYPE_AX650X_WALK_GW, AX650X_WALK_GW_MMIO_SIZE);
++    sysbus_init_mmio(sbd, &s->iomem);
++}
++
++static const Property ax650x_walk_gw_properties[] = {
++    DEFINE_PROP_LINK("canbus0", AX650XWalkGwState, canbus[0],
++                     TYPE_CAN_BUS, CanBusState *),
++    DEFINE_PROP_LINK("canbus1", AX650XWalkGwState, canbus[1],
++                     TYPE_CAN_BUS, CanBusState *),
++    DEFINE_PROP_LINK("canbus2", AX650XWalkGwState, canbus[2],
++                     TYPE_CAN_BUS, CanBusState *),
++    DEFINE_PROP_LINK("canbus3", AX650XWalkGwState, canbus[3],
++                     TYPE_CAN_BUS, CanBusState *),
++    DEFINE_PROP_LINK("ram", AX650XWalkGwState, ram,
++                     TYPE_MEMORY_REGION, MemoryRegion *),
++};
++
++static void ax650x_walk_gw_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    dc->desc = "AX650X external sensor and CAN gateway";
++    dc->realize = ax650x_walk_gw_realize;
++    dc->unrealize = ax650x_walk_gw_unrealize;
++    device_class_set_legacy_reset(dc, ax650x_walk_gw_reset);
++    device_class_set_props(dc, ax650x_walk_gw_properties);
++}
++
++static const TypeInfo ax650x_walk_gw_types[] = {
++    {
++        .name = TYPE_AX650X_WALK_GW,
++        .parent = TYPE_SYS_BUS_DEVICE,
++        .instance_size = sizeof(AX650XWalkGwState),
++        .instance_init = ax650x_walk_gw_init,
++        .class_init = ax650x_walk_gw_class_init,
++    },
++};
++DEFINE_TYPES(ax650x_walk_gw_types)
+diff --git a/hw/misc/meson.build b/hw/misc/meson.build
+index 656e8b8..876184f 100644
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -252,6 +252,8 @@ system_ss.add(when: 'CONFIG_AX650X_DWMAC_GLUE',
+               if_true: files('ax650x-dwmac-glue.c'))
+ system_ss.add(when: 'CONFIG_AX650X_HWSPINLOCK',
+               if_true: files('ax650x-hwspinlock.c'))
++system_ss.add(when: 'CONFIG_AX650X_WALK_GW',
++              if_true: files('ax650x-walk-gw.c'))
+
+ system_ss.add(when: 'CONFIG_PS2_CDVD', if_true: files('ps2_cdvd.c'))
+ system_ss.add(when: 'CONFIG_PS2_DEV9', if_true: files('ps2_dev9.c'))
+diff --git a/include/hw/misc/ax650x-walk-gw.h b/include/hw/misc/ax650x-walk-gw.h
+new file mode 100644
+index 0000000..d04e91c
+--- /dev/null
++++ b/include/hw/misc/ax650x-walk-gw.h
+@@ -0,0 +1,85 @@
++/*
++ * AXERA AX650X external sensor and CAN gateway
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_MISC_AX650X_WALK_GW_H
++#define HW_MISC_AX650X_WALK_GW_H
++
++#include "hw/core/sysbus.h"
++#include "net/can_emu.h"
++#include "system/memory.h"
++#include "system/runstate.h"
++
++#define TYPE_AX650X_WALK_GW "ax650x-walk-gw"
++OBJECT_DECLARE_SIMPLE_TYPE(AX650XWalkGwState, AX650X_WALK_GW)
++
++#define AX650X_WALK_GW_BASE         0x2f000000ULL
++#define AX650X_WALK_GW_MMIO_SIZE    0x1000
++
++#define AX650X_WALK_SHM_OFFSET      0x10100000ULL
++#define AX650X_WALK_SHM_SIZE        0x1000
++
++#define AX650X_WALK_CAN_BUSES       4
++#define AX650X_WALK_MAX_FRAMES      48
++#define AX650X_WALK_FRAME_SIZE      12
++#define AX650X_WALK_IMU_SIZE        64
++#define AX650X_WALK_IMU_WORDS       (AX650X_WALK_IMU_SIZE / sizeof(uint32_t))
++
++/* Peripheral error bits (0 indicates normal operation). */
++#define AX650X_WALK_ERR_RX_COUNT        BIT(0)
++#define AX650X_WALK_ERR_RX_META         BIT(1)
++#define AX650X_WALK_ERR_RX_OVERFLOW     BIT(2)
++#define AX650X_WALK_ERR_RX_UNDERFLOW    BIT(3)
++#define AX650X_WALK_ERR_TX_META         BIT(4)
++#define AX650X_WALK_ERR_TX_OVERFLOW     BIT(5)
++#define AX650X_WALK_ERR_BUS_SEND        BIT(6)
++#define AX650X_WALK_ERR_SHM             BIT(7)
++
++typedef struct AX650XWalkFrame {
++    uint32_t meta;
++    uint32_t data0;
++    uint32_t data1;
++} AX650XWalkFrame;
++
++typedef struct AX650XWalkCanEndpoint {
++    AX650XWalkGwState *parent;
++    unsigned int channel;
++    CanBusClientState client;
++} AX650XWalkCanEndpoint;
++
++struct AX650XWalkGwState {
++    SysBusDevice parent_obj;
++
++    MemoryRegion iomem;
++    MemoryRegion *ram;
++    CanBusState *canbus[AX650X_WALK_CAN_BUSES];
++    AX650XWalkCanEndpoint gw[AX650X_WALK_CAN_BUSES];
++    AX650XWalkCanEndpoint esc[AX650X_WALK_CAN_BUSES];
++    VMChangeStateEntry *vmstate;
++
++    uint32_t imu_regs[AX650X_WALK_IMU_WORDS];
++
++    AX650XWalkFrame rx_fifo[AX650X_WALK_MAX_FRAMES];
++    uint32_t rx_head;
++    uint32_t rx_count;
++
++    AX650XWalkFrame tx_frames[AX650X_WALK_MAX_FRAMES];
++    uint32_t tx_count;
++    uint32_t tx_flushed;
++    bool tx_dirty;
++    bool rx_client_hit;
++    bool tx_client_hit;
++
++    uint32_t tx_stage_meta;
++    uint32_t tx_stage_data0;
++    uint32_t tx_stage_data1;
++
++    uint32_t error_bits;
++    uint32_t last_seq;
++};
++
++void ax650x_walk_gw_sync(AX650XWalkGwState *s);
++
++#endif /* HW_MISC_AX650X_WALK_GW_H */

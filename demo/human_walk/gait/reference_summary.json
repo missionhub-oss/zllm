@@ -1,0 +1,636 @@
+{
+  "dataset": {
+    "title": "A public dataset of overground walking kinetics and full-body kinematics in healthy adult individuals",
+    "authors": "Horst, F., Lapuschkin, S., Samek, W., Mueller, K.-R., & Schoellhorn, W. I. (2019)",
+    "doi": "10.17632/svx74xcrjr.2",
+    "landing_url": "https://data.mendeley.com/datasets/svx74xcrjr/2",
+    "public_api_zip_url": "https://data.mendeley.com/public-api/zip/svx74xcrjr/download/2",
+    "license": "CC BY 4.0",
+    "verified_sha256": {
+      "Gait_rawdata_c3d.zip": "48abc1755ae3d7765b29222493ddeabe7e34adde56d11c782a93dd036f391eae",
+      "Gait_subject_info.csv": "87e619d975526bef9999a8fb99aa051453789ee28dd3306fbc3f05f0ceb225a7"
+    },
+    "marker_rate_hz": 250.0,
+    "force_plate_rate_hz": 1000.0,
+    "total_subjects": 57,
+    "total_gait_trials": 1142,
+    "valid_gait_trials": 1129,
+    "rejected_gait_trials": 13,
+    "rejection_reasons": {
+      "high_cluster_rmse": 8,
+      "clipped_force_plate_contact": 5
+    }
+  },
+  "processing": {
+    "lowpass_kinematics_hz": 6.0,
+    "lowpass_events_hz": 12.0,
+    "butterworth_order": 4,
+    "force_plate_threshold_n": 20.0,
+    "cycle_definition": "ipsilateral foot strike (0%) to next ipsilateral foot strike (100%)",
+    "second_strike_method": "within trial foot velocity algorithm anchored to Zeni heel peak and calibrated to force plate 1",
+    "segment_tracking": "CAST static standing rigid body Kabsch SVD alignment per segment",
+    "mean_cluster_rmse_mm": {
+      "foot_left": 3.445,
+      "foot_right": 3.258,
+      "humerus_left": 3.254,
+      "humerus_right": 2.927,
+      "pelvis": 2.461,
+      "shank_left": 0.558,
+      "shank_right": 0.582,
+      "thigh_left": 0.902,
+      "thigh_right": 0.747,
+      "trunk": 3.285
+    }
+  },
+  "sign_conventions": {
+    "zero_reference": "quiet upright standing posture in each subject static calibration trial",
+    "hip_left_and_right": "positive = flexion (thigh forward relative to pelvis), negative = extension",
+    "knee_left_and_right": "positive = flexion (shank backward relative to thigh), negative = hyperextension",
+    "ankle_left_and_right": "positive = dorsiflexion (foot upward / shin forward over foot), negative = plantarflexion",
+    "shoulder_left_and_right": "positive = flexion (upper arm forward relative to trunk), negative = extension",
+    "trunk_pitch": "positive = forward lean toward walking direction relative to global vertical, negative = backward lean"
+  },
+  "splits": {
+    "method": "deterministic stratification by sex and body height rank (45 reference / 12 held out)",
+    "reference": {
+      "n_subjects": 45,
+      "female": 23,
+      "male": 22,
+      "age_years": {
+        "mean": 23.1333,
+        "std": 2.537,
+        "min": 19.0,
+        "p5": 20.2,
+        "p50": 23.0,
+        "p95": 27.8,
+        "max": 30.0
+      },
+      "body_mass_kg": {
+        "mean": 67.8522,
+        "std": 11.4686,
+        "min": 47.3,
+        "p5": 52.74,
+        "p50": 67.6,
+        "p95": 82.62,
+        "max": 91.2
+      },
+      "body_height_m": {
+        "mean": 1.7447,
+        "std": 0.1031,
+        "min": 1.55,
+        "p5": 1.602,
+        "p50": 1.75,
+        "p95": 1.88,
+        "max": 1.99
+      },
+      "subject_ids": [
+        "S02",
+        "S03",
+        "S04",
+        "S05",
+        "S06",
+        "S08",
+        "S09",
+        "S10",
+        "S11",
+        "S12",
+        "S13",
+        "S14",
+        "S15",
+        "S16",
+        "S17",
+        "S19",
+        "S21",
+        "S22",
+        "S24",
+        "S25",
+        "S26",
+        "S27",
+        "S28",
+        "S29",
+        "S30",
+        "S31",
+        "S32",
+        "S33",
+        "S34",
+        "S35",
+        "S36",
+        "S37",
+        "S38",
+        "S43",
+        "S44",
+        "S45",
+        "S47",
+        "S48",
+        "S50",
+        "S52",
+        "S53",
+        "S54",
+        "S55",
+        "S56",
+        "S57"
+      ],
+      "valid_trials": 890
+    },
+    "heldout": {
+      "n_subjects": 12,
+      "female": 6,
+      "male": 6,
+      "age_years": {
+        "mean": 23.0833,
+        "std": 3.4761,
+        "min": 19.0,
+        "p5": 19.55,
+        "p50": 21.5,
+        "p95": 29.45,
+        "max": 30.0
+      },
+      "body_mass_kg": {
+        "mean": 68.2417,
+        "std": 10.9004,
+        "min": 53.15,
+        "p5": 54.965,
+        "p50": 67.25,
+        "p95": 86.3625,
+        "max": 94.2
+      },
+      "body_height_m": {
+        "mean": 1.7433,
+        "std": 0.1026,
+        "min": 1.58,
+        "p5": 1.602,
+        "p50": 1.75,
+        "p95": 1.8825,
+        "max": 1.91
+      },
+      "subject_ids": [
+        "S01",
+        "S07",
+        "S18",
+        "S20",
+        "S23",
+        "S39",
+        "S40",
+        "S41",
+        "S42",
+        "S46",
+        "S49",
+        "S51"
+      ],
+      "valid_trials": 239
+    }
+  },
+  "reference_statistics": {
+    "spatiotemporal_and_coordination": {
+      "cycle_duration_s": {
+        "mean": 1.0586,
+        "std": 0.0756,
+        "min": 0.8998,
+        "p5": 0.9673,
+        "p50": 1.0622,
+        "p95": 1.2011,
+        "max": 1.3027
+      },
+      "stance_ratio_right": {
+        "mean": 0.5937,
+        "std": 0.0096,
+        "min": 0.5718,
+        "p5": 0.5775,
+        "p50": 0.5939,
+        "p95": 0.6068,
+        "max": 0.6202
+      },
+      "stance_ratio_left": {
+        "mean": 0.5939,
+        "std": 0.0107,
+        "min": 0.5701,
+        "p5": 0.5758,
+        "p50": 0.5964,
+        "p95": 0.6079,
+        "max": 0.6194
+      },
+      "stance_ratio_mean": {
+        "mean": 0.5938,
+        "std": 0.0095,
+        "min": 0.5744,
+        "p5": 0.5756,
+        "p50": 0.5949,
+        "p95": 0.6072,
+        "max": 0.6198
+      },
+      "stance_asymmetry": {
+        "mean": 0.0097,
+        "std": 0.0029,
+        "min": 0.0057,
+        "p5": 0.0058,
+        "p50": 0.0095,
+        "p95": 0.0143,
+        "max": 0.0173
+      },
+      "walking_speed_mps": {
+        "mean": 1.4349,
+        "std": 0.1063,
+        "min": 1.2084,
+        "p5": 1.2652,
+        "p50": 1.4481,
+        "p95": 1.6089,
+        "max": 1.6739
+      },
+      "contralateral_arm_leg_corr": {
+        "mean": 0.9104,
+        "std": 0.0317,
+        "min": 0.8196,
+        "p5": 0.8497,
+        "p50": 0.9177,
+        "p95": 0.9437,
+        "max": 0.9673
+      },
+      "ipsilateral_arm_leg_corr": {
+        "mean": -0.9288,
+        "std": 0.03,
+        "min": -0.9672,
+        "p5": -0.9654,
+        "p50": -0.9343,
+        "p95": -0.8679,
+        "max": -0.8433
+      },
+      "arm_swing_rom_deg": {
+        "mean": 26.4232,
+        "std": 8.2267,
+        "min": 13.2136,
+        "p5": 15.6517,
+        "p50": 26.3564,
+        "p95": 41.8584,
+        "max": 43.9917
+      },
+      "left_right_symmetry_deg": {
+        "mean": 3.7462,
+        "std": 0.9428,
+        "min": 2.1558,
+        "p5": 2.5144,
+        "p50": 3.6972,
+        "p95": 4.8991,
+        "max": 6.8672
+      }
+    },
+    "canonical_waveforms_deg": {
+      "hip_ipsi": {
+        "at_0pct_deg": 26.5,
+        "at_50pct_deg": -11.91,
+        "min_deg": -12.35,
+        "min_phase_pct": 53,
+        "max_deg": 27.52,
+        "max_phase_pct": 87,
+        "rom_deg": 39.87,
+        "mean_std_deg": 3.57
+      },
+      "hip_contra": {
+        "at_0pct_deg": -12.1,
+        "at_50pct_deg": 26.28,
+        "min_deg": -12.53,
+        "min_phase_pct": 3,
+        "max_deg": 27.73,
+        "max_phase_pct": 38,
+        "rom_deg": 40.26,
+        "mean_std_deg": 3.6
+      },
+      "knee_ipsi": {
+        "at_0pct_deg": 2.21,
+        "at_50pct_deg": 12.46,
+        "min_deg": 0.4,
+        "min_phase_pct": 98,
+        "max_deg": 61.71,
+        "max_phase_pct": 72,
+        "rom_deg": 61.31,
+        "mean_std_deg": 4.18
+      },
+      "knee_contra": {
+        "at_0pct_deg": 12.8,
+        "at_50pct_deg": 2.77,
+        "min_deg": 1.7,
+        "min_phase_pct": 48,
+        "max_deg": 62.72,
+        "max_phase_pct": 23,
+        "rom_deg": 61.02,
+        "mean_std_deg": 4.48
+      },
+      "ankle_ipsi": {
+        "at_0pct_deg": -2.95,
+        "at_50pct_deg": 5.89,
+        "min_deg": -22.27,
+        "min_phase_pct": 65,
+        "max_deg": 7.31,
+        "max_phase_pct": 46,
+        "rom_deg": 29.58,
+        "mean_std_deg": 3.42
+      },
+      "ankle_contra": {
+        "at_0pct_deg": 7.3,
+        "at_50pct_deg": -1.42,
+        "min_deg": -20.62,
+        "min_phase_pct": 15,
+        "max_deg": 8.56,
+        "max_phase_pct": 96,
+        "rom_deg": 29.19,
+        "mean_std_deg": 3.4
+      },
+      "shoulder_ipsi": {
+        "at_0pct_deg": -9.15,
+        "at_50pct_deg": 12.94,
+        "min_deg": -10.03,
+        "min_phase_pct": 100,
+        "max_deg": 13.11,
+        "max_phase_pct": 48,
+        "rom_deg": 23.14,
+        "mean_std_deg": 6.44
+      },
+      "shoulder_contra": {
+        "at_0pct_deg": 15.72,
+        "at_50pct_deg": -9.85,
+        "min_deg": -10.89,
+        "min_phase_pct": 57,
+        "max_deg": 16.15,
+        "max_phase_pct": 98,
+        "rom_deg": 27.04,
+        "mean_std_deg": 6.16
+      },
+      "trunk_pitch": {
+        "at_0pct_deg": 5.29,
+        "at_50pct_deg": 4.63,
+        "min_deg": 2.4,
+        "min_phase_pct": 62,
+        "max_deg": 5.29,
+        "max_phase_pct": 0,
+        "rom_deg": 2.89,
+        "mean_std_deg": 2.74
+      }
+    },
+    "leave_one_subject_out_variation": {
+      "rmse_deg": {
+        "hip_ipsi": {
+          "mean": 3.1717,
+          "std": 1.7734,
+          "min": 1.0419,
+          "p5": 1.3157,
+          "p50": 2.5031,
+          "p95": 6.8759,
+          "max": 8.2211
+        },
+        "knee_ipsi": {
+          "mean": 3.9339,
+          "std": 1.7285,
+          "min": 1.6359,
+          "p5": 1.9207,
+          "p50": 3.7285,
+          "p95": 7.4578,
+          "max": 8.6163
+        },
+        "ankle_ipsi": {
+          "mean": 3.3292,
+          "std": 1.4754,
+          "min": 0.8412,
+          "p5": 1.6354,
+          "p50": 3.0119,
+          "p95": 5.7391,
+          "max": 7.5375
+        },
+        "shoulder_ipsi": {
+          "mean": 5.7404,
+          "std": 3.2942,
+          "min": 1.6483,
+          "p5": 2.1621,
+          "p50": 4.8139,
+          "p95": 12.7868,
+          "max": 15.7821
+        },
+        "trunk_pitch": {
+          "mean": 2.2686,
+          "std": 1.6076,
+          "min": 0.2956,
+          "p5": 0.3573,
+          "p50": 2.1334,
+          "p95": 5.5671,
+          "max": 6.3078
+        }
+      },
+      "corr": {
+        "hip_ipsi": {
+          "mean": 0.9955,
+          "std": 0.0029,
+          "min": 0.9882,
+          "p5": 0.9903,
+          "p50": 0.9958,
+          "p95": 0.9991,
+          "max": 0.9992
+        },
+        "knee_ipsi": {
+          "mean": 0.9916,
+          "std": 0.0068,
+          "min": 0.963,
+          "p5": 0.9805,
+          "p50": 0.9933,
+          "p95": 0.9981,
+          "max": 0.9983
+        },
+        "ankle_ipsi": {
+          "mean": 0.9466,
+          "std": 0.0439,
+          "min": 0.7886,
+          "p5": 0.86,
+          "p50": 0.9599,
+          "p95": 0.9902,
+          "max": 0.9952
+        },
+        "shoulder_ipsi": {
+          "mean": 0.9784,
+          "std": 0.0219,
+          "min": 0.8855,
+          "p5": 0.9458,
+          "p50": 0.9845,
+          "p95": 0.9975,
+          "max": 0.9989
+        }
+      },
+      "rom_deg": {
+        "hip_ipsi": {
+          "mean": 40.9637,
+          "std": 3.5436,
+          "min": 33.2438,
+          "p5": 35.6929,
+          "p50": 41.3281,
+          "p95": 46.8401,
+          "max": 48.1914
+        },
+        "knee_ipsi": {
+          "mean": 61.7921,
+          "std": 3.8651,
+          "min": 52.8582,
+          "p5": 55.8764,
+          "p50": 61.5889,
+          "p95": 68.3633,
+          "max": 70.3146
+        },
+        "ankle_ipsi": {
+          "mean": 30.4112,
+          "std": 5.1373,
+          "min": 21.7523,
+          "p5": 23.6621,
+          "p50": 29.3401,
+          "p95": 39.2191,
+          "max": 43.0544
+        },
+        "shoulder_ipsi": {
+          "mean": 23.8307,
+          "std": 8.8358,
+          "min": 8.13,
+          "p5": 11.4894,
+          "p50": 23.3737,
+          "p95": 37.3111,
+          "max": 53.1104
+        },
+        "trunk_pitch": {
+          "mean": 3.2294,
+          "std": 0.9395,
+          "min": 1.738,
+          "p5": 1.9443,
+          "p50": 3.2053,
+          "p95": 5.006,
+          "max": 6.2783
+        }
+      },
+      "trunk_mean_deg": {
+        "mean": 3.8152,
+        "std": 2.6868,
+        "min": -1.7736,
+        "p5": -1.2736,
+        "p50": 4.0329,
+        "p95": 7.588,
+        "max": 9.9761
+      }
+    }
+  },
+  "heldout_statistics": {
+    "spatiotemporal_and_coordination": {
+      "cycle_duration_s": {
+        "mean": 1.0263,
+        "std": 0.0627,
+        "min": 0.9388,
+        "p5": 0.9499,
+        "p50": 1.0162,
+        "p95": 1.1136,
+        "max": 1.1264
+      },
+      "stance_ratio_right": {
+        "mean": 0.5896,
+        "std": 0.0118,
+        "min": 0.5714,
+        "p5": 0.5746,
+        "p50": 0.5907,
+        "p95": 0.6043,
+        "max": 0.6098
+      },
+      "stance_ratio_left": {
+        "mean": 0.5865,
+        "std": 0.0093,
+        "min": 0.5708,
+        "p5": 0.5722,
+        "p50": 0.5884,
+        "p95": 0.5991,
+        "max": 0.6029
+      },
+      "stance_ratio_mean": {
+        "mean": 0.5881,
+        "std": 0.0094,
+        "min": 0.5754,
+        "p5": 0.5762,
+        "p50": 0.588,
+        "p95": 0.6007,
+        "max": 0.6013
+      },
+      "stance_asymmetry": {
+        "mean": 0.0109,
+        "std": 0.0042,
+        "min": 0.0061,
+        "p5": 0.0063,
+        "p50": 0.0098,
+        "p95": 0.0173,
+        "max": 0.0197
+      },
+      "walking_speed_mps": {
+        "mean": 1.4729,
+        "std": 0.0959,
+        "min": 1.3465,
+        "p5": 1.3654,
+        "p50": 1.459,
+        "p95": 1.6158,
+        "max": 1.6373
+      },
+      "contralateral_arm_leg_corr": {
+        "mean": 0.8787,
+        "std": 0.066,
+        "min": 0.7411,
+        "p5": 0.7639,
+        "p50": 0.8993,
+        "p95": 0.947,
+        "max": 0.9473
+      },
+      "ipsilateral_arm_leg_corr": {
+        "mean": -0.9096,
+        "std": 0.0462,
+        "min": -0.9503,
+        "p5": -0.9499,
+        "p50": -0.9289,
+        "p95": -0.8339,
+        "max": -0.8264
+      },
+      "arm_swing_rom_deg": {
+        "mean": 28.8102,
+        "std": 12.9892,
+        "min": 8.4751,
+        "p5": 10.9419,
+        "p50": 29.8754,
+        "p95": 45.4967,
+        "max": 47.1816
+      },
+      "left_right_symmetry_deg": {
+        "mean": 3.621,
+        "std": 0.4947,
+        "min": 2.7233,
+        "p5": 3.0364,
+        "p50": 3.5314,
+        "p95": 4.3753,
+        "max": 4.6682
+      }
+    }
+  },
+  "evaluation_thresholds": {
+    "cycle_duration_s_min": 0.88,
+    "cycle_duration_s_max": 1.357,
+    "stance_ratio_min": 0.545,
+    "stance_ratio_max": 0.65,
+    "stance_asymmetry_max": 0.05,
+    "hip_rmse_deg_max": 9.88,
+    "knee_rmse_deg_max": 10.96,
+    "ankle_rmse_deg_max": 8.74,
+    "shoulder_rmse_deg_max": 16.79,
+    "trunk_pitch_rmse_deg_max": 8.07,
+    "hip_corr_min": 0.9,
+    "knee_corr_min": 0.9,
+    "ankle_corr_min": 0.75,
+    "shoulder_corr_min": 0.75,
+    "hip_rom_deg_min": 30.99,
+    "hip_rom_deg_max": 53.68,
+    "knee_rom_deg_min": 48.47,
+    "knee_rom_deg_max": 77.71,
+    "ankle_rom_deg_min": 18.64,
+    "ankle_rom_deg_max": 47.71,
+    "shoulder_rom_deg_min": 7.7,
+    "shoulder_rom_deg_max": 52.04,
+    "trunk_pitch_mean_deg_min": -3.54,
+    "trunk_pitch_mean_deg_max": 11.84,
+    "trunk_pitch_rom_deg_max": 8.03,
+    "contralateral_arm_leg_corr_min": 0.7,
+    "ipsilateral_arm_leg_corr_max": -0.7,
+    "left_right_symmetry_deg_max": 9.16
+  }
+}

@@ -1,0 +1,170 @@
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+
+const clip = JSON.parse(document.querySelector('#clip').textContent);
+const unpack = (encoded, Type = Float32Array) =>
+  new Type(Uint8Array.from(atob(encoded), c => c.charCodeAt(0)).buffer);
+const stage = document.querySelector('#stage');
+const container = document.querySelector('main');
+const play = document.querySelector('#play');
+const slider = document.querySelector('#timeline');
+const reset = document.querySelector('#reset');
+function fit() {
+  if (window.self === window.top) container.style.height = Math.max(innerHeight, 394) + 'px';
+}
+fit();
+window.addEventListener('resize', fit);
+function playIcon(playing) {
+  play.setAttribute('aria-label', playing ? '暂停' : '播放');
+  play.querySelector('path').setAttribute('d', playing ?
+    'M5 3h5v18H5zm9 0h5v18h-5z' : 'M6 3v18l15-9z');
+}
+
+function film() {
+  document.querySelector('nav').hidden = true;
+  const video = document.createElement('video');
+  video.playsInline = video.muted = video.autoplay = true;
+  video.src = 'data:video/webm;base64,' + document.querySelector('#backup').textContent;
+  stage.append(video);
+  video.onplay = () => playIcon(true);
+  video.onpause = () => playIcon(false);
+  play.onclick = () => video.paused ? video.play() : video.pause();
+  reset.onclick = () => { video.currentTime = 0; video.play(); };
+  slider.max = 1000;
+  slider.oninput = () => { video.pause(); video.currentTime = video.duration * slider.value / 1000; };
+  video.ontimeupdate = () => { slider.value = 1000 * video.currentTime / video.duration; };
+}
+
+function interactive(canvas) {
+const motion = unpack(clip.motion);
+const follow = unpack(clip.follow);
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0xeef2f4);
+scene.fog = new THREE.FogExp2(0xeef2f4, 0.155);
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.12;
+stage.append(renderer.domElement);
+const env = new THREE.PMREMGenerator(renderer);
+scene.environment = env.fromScene(new RoomEnvironment(), 0.04).texture;
+scene.environmentIntensity = 0.58;
+env.dispose();
+const main = new THREE.DirectionalLight(0xfffbf5, 2.15);
+main.castShadow = true;
+main.shadow.mapSize.set(2048, 2048);
+Object.assign(main.shadow.camera, { left: -1, right: 1, top: 1, bottom: -1, near: 0.1, far: 8 });
+main.shadow.normalBias = 0.0007;
+main.shadow.bias = -0.00008;
+main.shadow.radius = 3;
+scene.add(main, main.target, new THREE.HemisphereLight(0xe8f5ff, 0xfff8ed, 0.83));
+const floor = new THREE.Mesh(new THREE.PlaneGeometry(70, 70),
+  new THREE.MeshStandardMaterial({ color: 0xdce4e7, roughness: 0.91 }));
+floor.receiveShadow = true;
+scene.add(floor);
+const grid = new THREE.GridHelper(34, 68, 0xa8bac6, 0xa8bac6);
+grid.rotation.x = Math.PI / 2;
+grid.position.z = 0.0001;
+grid.material.transparent = true;
+grid.material.opacity = 0.29;
+scene.add(grid);
+
+const parts = clip.meshes.map(({ vertices, indices, name }) => {
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(unpack(vertices), 3));
+  geo.setIndex(new THREE.BufferAttribute(unpack(indices, Uint32Array), 1));
+  geo.computeVertexNormals();
+  const dark = /hip_yaw|shoulder_yaw|elbow|ankle_pitch|imu/.test(name);
+  const accent = /shoulder_roll|hip_roll/.test(name);
+  const part = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({
+    color: dark ? 0x243543 : accent ? 0x197d89 : 0xb0bfca, metalness: 0.42, roughness: 0.4,
+  }));
+  part.castShadow = part.receiveShadow = true;
+  scene.add(part);
+  return part;
+});
+
+const camera = new THREE.PerspectiveCamera(30, 1, 0.01, 60);
+camera.up.set(0, 0, 1);
+const orbit = new OrbitControls(camera, renderer.domElement);
+orbit.minDistance = 0.55;
+orbit.maxDistance = 6;
+orbit.enablePan = false;
+orbit.maxPolarAngle = Math.PI * 0.5;
+orbit.target.set(0, 0, 0.35);
+const buttons = [...document.querySelectorAll('[data-angle]')];
+let angle = 0;
+function view(deg) {
+  angle = deg;
+  const a = THREE.MathUtils.degToRad(deg);
+  const r = Math.max(2.25, 1.20 / camera.aspect);
+  camera.position.copy(orbit.target).add(new THREE.Vector3(r * Math.sin(a), -r * Math.cos(a), 0.18));
+  buttons.forEach(b => b.setAttribute('aria-pressed', String(Number(b.dataset.angle) === deg)));
+  orbit.update();
+}
+function resize() {
+  camera.aspect = stage.clientWidth / stage.clientHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(stage.clientWidth, stage.clientHeight);
+  if (angle !== null) view(angle);
+}
+window.addEventListener('resize', resize);
+resize();
+buttons.forEach(button => button.onclick = () => view(Number(button.dataset.angle)));
+orbit.addEventListener('start', () => {
+  angle = null;
+  buttons.forEach(b => b.setAttribute('aria-pressed', 'false'));
+});
+
+slider.max = String(clip.frames - 1);
+let playing = true, frame = 0, then = performance.now();
+function setPlaying(value) {
+  playing = value;
+  then = performance.now();
+  playIcon(playing);
+}
+play.onclick = () => {
+  if (frame >= clip.frames - 1) frame = 0;
+  setPlaying(!playing);
+};
+slider.oninput = () => { frame = Number(slider.value); setPlaying(false); };
+reset.onclick = () => { frame = 0; setPlaying(true); };
+window.addEventListener('keydown', e => {
+  if (e.code === 'Space' && e.target === document.body) {
+    e.preventDefault();
+    play.click();
+  }
+});
+document.addEventListener('visibilitychange', () => { then = performance.now(); });
+const delta = new THREE.Vector3();
+function draw(now) {
+  if (playing && !document.hidden) {
+    frame += Math.max(0, now - then) * clip.fps / 1000;
+    if (frame >= clip.frames - 1) { frame = clip.frames - 1; setPlaying(false); }
+  }
+  then = now;
+  const i = Math.floor(frame);
+  slider.value = String(i);
+  parts.forEach((p, j) => {
+    const offset = (i * parts.length + j) * 7;
+    p.position.fromArray(motion, offset);
+    p.quaternion.fromArray(motion, offset + 3);
+  });
+  delta.set(follow[i * 2], follow[i * 2 + 1], 0.35).sub(orbit.target);
+  orbit.target.add(delta);
+  camera.position.add(delta);
+  main.target.position.copy(orbit.target);
+  main.position.copy(orbit.target).add(delta.set(1.8, -2.8, 4.2));
+  orbit.update();
+  renderer.render(scene, camera);
+  requestAnimationFrame(draw);
+}
+requestAnimationFrame(draw);
+}
+
+const canvas = document.createElement('canvas');
+if (canvas.getContext('webgl2', { antialias: true })) interactive(canvas);
+else film();

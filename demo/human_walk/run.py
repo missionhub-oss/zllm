@@ -1,0 +1,161 @@
+import argparse
+import json
+import os
+import subprocess
+import time
+from contextlib import ExitStack
+from datetime import UTC, datetime
+from pathlib import Path
+
+import mujoco as mj
+import numpy as np
+from bridge import PERIOD_NS, Board, Native
+from build import CONFIG, HERE, ROOT, WORK, digest
+from evaluate import evaluate
+from observe import record
+from robot import JOINTS, SIDES, fetch, make_scene
+from scipy.spatial.transform import Rotation
+from sensors import Instruments
+
+
+def write_json(path, value):
+    path.write_text(json.dumps(value, indent=2, allow_nan=False) + "\n")
+
+
+def conditions(seed):
+    params = {
+        "initial_roll_deg": 0,
+        "initial_pitch_deg": 0,
+        "initial_yaw_deg": 0,
+        "encoder_bias_deg": [0] * 22,
+        "friction": 0.85,
+        "voltage": 22.2,
+        "resistance_scale": 1.0,
+        "bus_delay_us": 800,
+        "payload_kg": 0,
+    }
+    if seed:
+        rng = np.random.default_rng(seed)
+        for key, bounds in CONFIG["random"].items():
+            params[key] = (
+                rng.uniform(*bounds, size=22).tolist()
+                if key == "encoder_bias_deg"
+                else rng.uniform(*bounds)
+            )
+    return params
+
+
+def initialize(assets, params, ref):
+    xml = make_scene(assets, visual=False, friction=params["friction"])
+    model = mj.MjModel.from_xml_string(xml)
+    model.body("base").mass[0] += params["payload_kg"]
+    data = mj.MjData(model)
+    mj.mj_setConst(model, data)
+    mj.mj_resetData(model, data)
+    idx = np.array([model.actuator(name).id for name in JOINTS])
+    data.qpos[7 + idx] = ref[0, :22]
+    initial = np.radians(
+        [params["initial_roll_deg"], params["initial_pitch_deg"], params["initial_yaw_deg"]]
+    )
+    initial[1] += ref[0, 67]
+    data.qpos[3:7] = Rotation.from_euler("xyz", initial).as_quat(scalar_first=True)
+    mj.mj_forward(model, data)
+    bottom = []
+    for side in SIDES:
+        geom = data.geom(side + "_foot")
+        extent = abs(geom.xmat.reshape(3, 3)[2]) @ model.geom_size[geom.id]
+        bottom.append(geom.xpos[2] - extent)
+    data.qpos[2] -= min(bottom)
+    mj.mj_forward(model, data)
+    return model, data, idx
+
+
+def trial(out, backend, seed, plant_name="electric", qemu=None):
+    started = time.monotonic()
+    out.mkdir(parents=True, exist_ok=False)
+    assets = fetch(WORK / "src/berkeley")
+    params = conditions(seed)
+    build = json.loads((WORK / "build.json").read_text())
+    binary = (qemu or WORK / "build-qemu/qemu-system-aarch64").resolve()
+    reference = np.fromfile(WORK / "reference.bin", "<f4").reshape(-1, 70)
+    if digest(WORK / "reference.bin") != build["sources"]["reference.bin"]:
+        raise RuntimeError("Reference was modified after the build")
+    for name, checksum in build["binaries"].items():
+        if digest(WORK / name) != checksum:
+            raise RuntimeError(f"Rebuild the modified library {name}")
+    if backend == "qemu" and build.get("elf") != digest(WORK / "firmware/zephyr/zephyr.elf"):
+        raise RuntimeError("Rebuild the walking firmware first")
+    model, data, idx = initialize(assets, params, reference)
+    (out / "scene.xml").write_text(make_scene(assets, friction=params["friction"]))
+    plant = Instruments(params, model, data, idx, plant_name == "electric", seed, reference)
+    info = {
+        "backend": backend,
+        "seed": seed,
+        "policy_id": build["policy_id"],
+        "plant": plant_name,
+        "build": build,
+        "settings": params,
+        "started_utc": datetime.now(UTC).isoformat(),
+        "git": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
+        "demo_dirty": bool(
+            subprocess.check_output(
+                ["git", "status", "--porcelain", "--", "demo/human_walk"], cwd=ROOT
+            )
+        ),
+        "runner": {file.name: digest(file) for file in sorted(HERE.glob("*.py"))},
+        "protocol": digest(HERE / "experiment.toml"),
+        "gait_reference": digest(HERE / "gait/reference_gait.npz"),
+        "gait_limits": digest(HERE / "gait/reference_summary.json"),
+    }
+    if backend == "qemu":
+        info["qemu_binary"] = digest(binary)
+        info["qemu_source"] = CONFIG["qemu"]["revision"] if not qemu else None
+    write_json(out / "config.json", info)
+    with ExitStack() as stack:
+        if backend == "qemu":
+            ctl = Board(stack, WORK, out, binary, len(reference), build["policy_id"])
+        else:
+            ctl = Native(WORK, reference)
+        trace = record(ctl, plant, len(reference))
+        info["clocks"] = ctl.clocks
+    info["wall_s"] = time.monotonic() - started
+    info["control_frames"] = len(trace["time"])
+    info["missed_deadlines"] = int(trace["clock_ns"][-1] // PERIOD_NS - len(trace["time"]))
+    info["mechanical_steps"] = plant.steps
+    info["control_us_p99"] = float(np.percentile(trace["control_us"], 99))
+    info["sensor_age_ms_p99"] = float(
+        np.percentile((trace["sample_ns"][:, None, None] - trace["motor_sample_ns"]) / 1e6, 99)
+    )
+    info["max_clock_error_us"] = float(np.max(abs(trace["clock_ns"] / 1000 - trace["time"] * 1e6)))
+    np.savez_compressed(out / "trace.npz", **trace)
+    plant.save(out)
+    metrics, gait = evaluate(trace, CONFIG["task"])
+    info.update(metrics)
+    write_json(out / "gait.json", gait)
+    info["evidence"] = {
+        name: digest(out / name)
+        for name in (
+            "config.json",
+            "trace.npz",
+            "samples.npz",
+            "scene.xml",
+            "gait.json",
+            "zephyr.tlg",
+            "uart.log",
+        )
+        if (out / name).exists()
+    }
+    write_json(out / "result.json", info)
+    print(out, json.dumps(metrics), flush=True)
+    return info
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Run a single closed loop MuJoCo experiment")
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--backend", choices=("qemu", "native"), default="qemu")
+    parser.add_argument("--plant", choices=("electric", "ideal"), default="electric")
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--qemu", type=Path, default=os.getenv("WALK_QEMU"))
+    args = parser.parse_args()
+    trial(args.out.resolve(), args.backend, args.seed, args.plant, args.qemu)

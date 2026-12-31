@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>zLLM 行走仿真</title>
+<style>
+  * { box-sizing: border-box }
+  body { margin: 0; background: #eef2f4; color: #192e3a; font: 20px system-ui, sans-serif }
+  main { position: relative; overflow: hidden; aspect-ratio: 16 / 10; min-height: 394px; width: 100% }
+  #stage { position: absolute; inset: 0; touch-action: none }
+  canvas { display: block }
+  video { width: 100%; height: 100%; object-fit: cover }
+  header { position: absolute; top: 24px; left: 3%; right: 3%; display: flex; align-items: center;
+           gap: 14px; pointer-events: none }
+  strong { font-size: 26px; letter-spacing: -1px }
+  nav, footer { display: flex; align-items: center; pointer-events: auto; padding: 5px; gap: 2px;
+                border-radius: 32px; background: #ffffffed; box-shadow: 0 3px 22px #142f400c }
+  nav { margin-left: auto }
+  button { background: transparent; border: 0; border-radius: 26px; color: inherit; cursor: pointer;
+           min-height: 44px; padding: 0 18px; font: 550 18px system-ui, sans-serif }
+  button:hover { background: #edf1f3 }
+  button[aria-pressed=true], #play { color: white; background: #153948 }
+  footer { position: absolute; bottom: max(20px, env(safe-area-inset-bottom)); left: 50%;
+           width: min(560px, 92%); transform: translateX(-50%); gap: 12px; padding: 7px }
+  #play, #reset { display: grid; place-items: center; min-width: 44px; padding: 0 }
+  input { min-width: 0; width: 100%; height: 30px; accent-color: #20748c; cursor: pointer }
+  svg { fill: currentColor; width: 22px; height: 22px }
+  [hidden] { display: none }
+  @media (max-width: 540px) {
+    header { top: 12px; gap: 8px; font-size: 18px }
+    strong { font-size: 21px }
+    nav button { padding: 0 10px }
+    footer { bottom: 12px }
+  }
+</style>
+<main>
+<div id="stage" aria-label="MuJoCo 仿真回放，拖动旋转视角，滚轮缩放"></div>
+<header>
+  <strong>zLLM</strong>行走仿真
+  <nav aria-label="观察方向">
+    <button data-angle="0" aria-pressed="true">侧面</button>
+    <button data-angle="90" aria-pressed="false">正面</button>
+    <button data-angle="35" aria-pressed="false">斜侧</button>
+  </nav>
+</header>
+<footer>
+  <button id="play" aria-label="暂停">
+    <svg viewBox="0 0 24 24"><path d="M5 3h5v18H5zm9 0h5v18h-5z"/></svg>
+  </button>
+  <input id="timeline" type="range" min="0" value="0" aria-label="回放进度">
+  <button id="reset" aria-label="重新播放">
+    <svg viewBox="0 0 24 24"><path d="M4 4v5h5M5 9a8 8 0 1 1 0 7" stroke="currentColor" fill="none" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/></svg>
+  </button>
+</footer>
+</main>
+<!-- Berkeley Humanoid Lite Assets. CC BY SA 4.0. Mesh reduction and recoloring.
+     https://github.com/HybridRobotics/berkeley-humanoid-lite-assets -->
+<script type="application/json" id="clip">/*MOTION*/</script>
+<script type="application/octet-stream" id="backup">/*FALLBACK*/</script>
+<script>/*VIEWER*/</script>
+</html>

@@ -1,0 +1,41 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+#include <zephyr/dt-bindings/memory-attr/memory-attr-arm64.h>
+
+/delete-node/ &dram;
+
+/ {
+	chosen {
+		zephyr,console = &uart0;
+		zephyr,shell-uart = &uart0;
+		zephyr,sram = &dram;
+	};
+
+	dram: memory@170000000 {
+		compatible = "mmio-sram";
+		reg = <0x1 0x70000000 0x0 DT_SIZE_M(128)>;
+		device_type = "memory";
+	};
+
+	walk_io: memory@110000000 {
+		compatible = "zephyr,memory-region";
+		reg = <0x1 0x10000000 0x0 DT_SIZE_M(1)>;
+		zephyr,memory-region = "WALK_IO";
+		zephyr,memory-attr = <DT_MEM_ARM64_MMU_NORMAL>;
+	};
+
+	gateway: gateway@2f000000 {
+		compatible = "zllm,walk-gateway";
+		reg = <0x0 0x2f000000 0x0 0x1000>;
+		interrupts = <GIC_SPI 200 IRQ_TYPE_EDGE IRQ_DEFAULT_PRIORITY>;
+		status = "okay";
+	};
+};
+
+&uart0 {
+	current-speed = <115200>;
+	status = "okay";
+};
+
+&uart1 {
+	status = "disabled";
+};

@@ -1,0 +1,147 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+#include <errno.h>
+#include <stdint.h>
+#include <string.h>
+#include <zephyr/irq.h>
+#include <zephyr/kernel.h>
+#include <zephyr/shell/shell.h>
+#include <zephyr/sys/device_mmio.h>
+#include <zephyr/sys/sys_io.h>
+#include "frames.h"
+#include "link.h"
+#include "zllm_tlog.h"
+
+extern const struct hw_reference walk_reference[];
+extern const unsigned char walk_reference_end[];
+static struct hw_mailbox *const link_io = (void *)DT_REG_ADDR(DT_NODELABEL(walk_io));
+static struct zllm_tlog_ring trace;
+static K_SEM_DEFINE(start_walk, 0, 1);
+static K_SEM_DEFINE(frame_ready, 0, 1);
+DEVICE_MMIO_TOPLEVEL_STATIC(gateway, DT_NODELABEL(gateway));
+
+static int read_gateway(struct hw_input *input)
+{
+    mm_reg_t mmio = DEVICE_MMIO_TOPLEVEL_GET(gateway);
+    struct hw_report report;
+    if (sys_read32(mmio) != HW_PACKETS || sys_read32(mmio + 0x1c)) {
+        return -EIO;
+    }
+    for (int i = 0; i < 16; ++i) {
+        report.imu[i] = sys_read32(mmio + 0x20 + 4 * i);
+    }
+    for (int i = 0; i < HW_PACKETS; ++i) {
+        report.frames[i].tag = sys_read32(mmio + 0x04);
+        report.frames[i].words[0] = sys_read32(mmio + 0x08);
+        report.frames[i].words[1] = sys_read32(mmio + 0x0c);
+    }
+    return hw_sensors(&report, input);
+}
+
+static int write_gateway(const struct hw_output *command)
+{
+    mm_reg_t mmio = DEVICE_MMIO_TOPLEVEL_GET(gateway);
+    struct hw_frame frames[HW_PACKETS];
+    hw_commands(command, frames);
+    for (int i = 0; i < HW_PACKETS; ++i) {
+        sys_write32(frames[i].tag, mmio + 0x10);
+        sys_write32(frames[i].words[0], mmio + 0x14);
+        sys_write32(frames[i].words[1], mmio + 0x18);
+    }
+    return sys_read32(mmio + 0x1c) ? -EIO : 0;
+}
+
+static void sample_isr(const void *arg)
+{
+    ARG_UNUSED(arg);
+    k_sem_give(&frame_ready);
+}
+
+static int walk_start(const struct shell *sh, size_t argc, char **argv)
+{
+    ARG_UNUSED(argc);
+    ARG_UNUSED(argv);
+    if (hw_read(&link_io->status) != HW_IDLE) {
+        return -EBUSY;
+    }
+    shell_print(sh, "Starting 250 Hz joint control");
+    k_sem_give(&start_walk);
+    return 0;
+}
+
+static int walk_status(const struct shell *sh, size_t argc, char **argv)
+{
+    ARG_UNUSED(argc);
+    ARG_UNUSED(argv);
+    shell_print(sh, "policy %s  state %u  frames %u/%u", WALK_POLICY_ID,
+                hw_read(&link_io->status), hw_read(&link_io->response), HW_FRAMES);
+    return 0;
+}
+
+SHELL_STATIC_SUBCMD_SET_CREATE(walk_cmds,
+    SHELL_CMD(start, NULL, "Start a single autonomous walk", walk_start),
+    SHELL_CMD(status, NULL, "Read the active policy and step count", walk_status),
+    SHELL_SUBCMD_SET_END);
+SHELL_SUBCMD_ADD((zllm), walk, &walk_cmds, "Human walking demo", NULL, 0, 0);
+
+int main(void)
+{
+    struct hw_state state = {0};
+    size_t bytes = zllm_tlog_buffer_bytes(HW_FRAMES);
+    void *buf = (uint8_t *)link_io + HW_TRACE_OFFSET;
+
+    BUILD_ASSERT(sizeof(struct hw_mailbox) <= HW_TRACE_OFFSET);
+    if ((uintptr_t)walk_reference_end - (uintptr_t)walk_reference !=
+        HW_FRAMES * sizeof(*walk_reference) ||
+        bytes + HW_TRACE_OFFSET > DT_REG_SIZE(DT_NODELABEL(walk_io)) ||
+        zllm_tlog_ring_bind(&trace, buf, bytes, false, false)) {
+        hw_publish(&link_io->status, HW_ERROR);
+        return -EINVAL;
+    }
+    link_io->abi = HW_ABI;
+    link_io->frames = HW_FRAMES;
+    link_io->hz = sys_clock_hw_cycles_per_sec();
+    DEVICE_MMIO_TOPLEVEL_MAP(gateway, K_MEM_CACHE_NONE);
+    IRQ_CONNECT(DT_IRQN(DT_NODELABEL(gateway)), DT_IRQ(DT_NODELABEL(gateway), priority),
+                sample_isr, NULL, DT_IRQ(DT_NODELABEL(gateway), flags));
+    irq_enable(DT_IRQN(DT_NODELABEL(gateway)));
+    memcpy(link_io->policy_id, WALK_POLICY_ID, sizeof(WALK_POLICY_ID));
+    printk("zLLM walk  AX650  cores=%u  timer=%u Hz  policy=%s\n",
+           arch_num_cpus(), link_io->hz, WALK_POLICY_ID);
+    hw_publish(&link_io->status, HW_IDLE);
+    k_sem_take(&start_walk, K_FOREVER);
+    hw_publish(&link_io->status, HW_RUNNING);
+    for (uint32_t seq = 1; seq <= HW_FRAMES; ++seq) {
+        while (hw_read(&link_io->request) == seq - 1) {
+            k_sem_take(&frame_ready, K_FOREVER);
+        }
+        if (hw_read(&link_io->request) != seq) {
+            hw_publish(&link_io->status, HW_ERROR);
+            return -EBADMSG;
+        }
+        struct hw_input input;
+        struct hw_output output;
+        uint64_t start = k_cycle_get_64();
+        if (read_gateway(&input)) {
+            printk("Sensor packet rejected at %u\n", seq);
+            hw_publish(&link_io->status, HW_ERROR);
+            return -EIO;
+        }
+        hw_control(&state, walk_reference, &input, &output);
+        if (write_gateway(&output)) {
+            hw_publish(&link_io->status, HW_ERROR);
+            return -EIO;
+        }
+        uint64_t end = k_cycle_get_64();
+        link_io->observed = input;
+        link_io->start_cycles = start;
+        link_io->end_cycles = end;
+        uint32_t us = k_cyc_to_us_ceil32(end - start);
+        zllm_tlog_ring_push(&trace, ZLLM_TLOG_EVT_APP_RUN, 0, 0, seq, us,
+                            input.elapsed_us, us > 1000000 / HW_HZ,
+                            k_cyc_to_us_floor64(start));
+        hw_publish(&link_io->response, seq);
+    }
+    hw_publish(&link_io->status, HW_DONE);
+    printk("zLLM walk complete  frames=%u\n", HW_FRAMES);
+    return 0;
+}
