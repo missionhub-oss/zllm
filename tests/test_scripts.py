@@ -27,6 +27,7 @@ check_decode = load_module("profile/check_decode")
 check_npu_profile = load_module("profile/check_npu_profile")
 analyze_pipeline_trace = load_module("profile/analyze_pipeline_trace")
 run_qemu_ci = load_module("qemu/run_qemu_ci")
+pack_zaxb = load_module("ax8850/pack_zaxb")
 
 
 class TestCheckDecode(unittest.TestCase):
@@ -191,6 +192,58 @@ class TestRunQemuCi(unittest.TestCase):
             self.assertIn("8", cmd)
             self.assertIn("2G", cmd)
             self.assertIn(str(elf), cmd)
+
+
+class TestPackZaxb(unittest.TestCase):
+    def test_build_tokenizer_section_bpe_roundtrip(self):
+        import struct
+
+        tok_json = {
+            "decoder": {"type": "ByteLevel"},
+            "model": {
+                "vocab": {"H": 0, "i": 1, "Ġ": 2, "Hi": 3, "ĠHi": 4},
+                "merges": ["H i", "Ġ Hi"],
+            },
+            "added_tokens": [
+                {"id": 5, "content": "<|im_start|>"},
+                {"id": 6, "content": "<|im_end|>"},
+            ],
+        }
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "tokenizer.json"
+            p.write_text(json.dumps(tok_json), encoding="utf-8")
+            blob, vocab, specials = pack_zaxb.build_tokenizer_section(str(p), 7)
+
+        self.assertEqual(vocab, 7)
+        self.assertEqual(specials["<|im_start|>"], 5)
+        self.assertEqual(specials["<|im_end|>"], 6)
+        off_b2t, off_offs, off_bytes, off_ht = struct.unpack_from("<QQQQ", blob, 0)
+        b2t = struct.unpack_from("<256I", blob, off_b2t)
+        self.assertEqual(b2t[ord("H")], 0)
+        self.assertEqual(b2t[ord("i")], 1)
+        self.assertEqual(b2t[ord(" ")], 2)
+        key = (0 << 32) | 1
+        slot = ((key * pack_zaxb.FIB_MULT_64) & 0xFFFFFFFFFFFFFFFF) >> pack_zaxb.HT_SHIFT
+        k, merged, rank = struct.unpack_from("<QII", blob, off_ht + slot * 16)
+        self.assertEqual((k, merged, rank), (key, 3, 0))
+
+    def test_detect_embed_dtype_distinguishes_bfloat16_from_float16(self):
+        self.assertEqual(
+            pack_zaxb.detect_embed_dtype("model.embed_tokens.weight.bfloat16.bin"),
+            pack_zaxb.DTYPE_BF16,
+        )
+        self.assertEqual(
+            pack_zaxb.detect_embed_dtype("embed.bf16.bin"),
+            pack_zaxb.DTYPE_BF16,
+        )
+        self.assertEqual(
+            pack_zaxb.detect_embed_dtype("embed.float16.bin"),
+            pack_zaxb.DTYPE_FP16,
+        )
+        self.assertEqual(
+            pack_zaxb.detect_embed_dtype("embed.fp32.bin"),
+            pack_zaxb.DTYPE_FP32,
+        )
 
 
 if __name__ == "__main__":

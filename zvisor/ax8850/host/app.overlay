@@ -1,0 +1,367 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+#include <zephyr/dt-bindings/interrupt-controller/arm-gic.h>
+
+/*
+ * Dual-VM 7+1 ZVisor EL2 partition for M5Stack AI Pyramid (AX8850, 8 GiB):
+ * - EL2 ZVisor Host : 0x280000000..0x284000000 (64 MiB), hands off all 8 CPUs at boot
+ * - VM0 (Zephyr zLLM): CPU 0..6, UART1 passthrough, RAM/Arena/Model/axmodel + ivshmem (peer 0)
+ * - VM1 (Linux NPU)  : CPU 7, UART0 + NPU + bus monitor passthrough, 1 GiB RAM + 3 GiB CMM + ivshmem (peer 1)
+ */
+
+&dram {
+	reg = <2 0x80000000 0 0x04000000>;
+};
+
+&uart0 {
+	reg = <0 0x02016000 0 0x1000>;
+	status = "disabled";
+};
+
+&uart1 {
+	reg = <0 0x02017000 0 0x1000>;
+	status = "disabled";
+};
+
+/ {
+	chosen {
+		/delete-property/ zephyr,console;
+		/delete-property/ zephyr,shell-uart;
+	};
+
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		vm0_model_host: memory@104000000 {
+			reg = <1 0x04000000 0 0x28000000>;
+			no-map;
+		};
+
+		vm1_ram_host: memory@140000000 {
+			reg = <1 0x40000000 0 0x40000000>;
+			no-map;
+		};
+
+		vm1_cmm_host: memory@180000000 {
+			reg = <1 0x80000000 0 0xc0000000>;
+			no-map;
+		};
+
+		shared_shm_host: memory@240000000 {
+			reg = <2 0x40000000 0 0x04000000>;
+			no-map;
+		};
+
+		vm0_arena_host: memory@244000000 {
+			reg = <2 0x44000000 0 0x30000000>;
+			no-map;
+		};
+
+		vm0_ram_host: memory@284000000 {
+			reg = <2 0x84000000 0 0x02000000>;
+			no-map;
+		};
+
+		/* Linux staging: Image (+0, 64 MiB), DTB (+64 MiB, 2 MiB), initramfs (+66 MiB, 60 MiB) */
+		linux_stage: memory@286000000 {
+			reg = <2 0x86000000 0 0x08000000>;
+			no-map;
+		};
+
+		/* VM0 zLLM EL1 zephyr.bin staging */
+		zllm_stage: memory@28e000000 {
+			reg = <2 0x8e000000 0 0x02000000>;
+			no-map;
+		};
+
+		/* Up to 1664 MiB (1.625 GiB) ZAXB / axmodel staging for Qwen2.5/Qwen3/DeepSeek */
+		vm0_axmodel_host: memory@290000000 {
+			reg = <2 0x90000000 0 0x68000000>;
+			no-map;
+		};
+	};
+
+	npu_host: npu@16000000 {
+		compatible = "axera,npu";
+		reg = <0 0x16000000 0 0x560000>,
+		      <0 0x14000000 0 0xa00000>,
+		      <0 0x04c00000 0 0x1000>,
+		      <0 0x04e10000 0 0x10000>,
+		      <0 0x04e09000 0 0x1000>,
+		      <0 0x04200000 0 0x1000>,
+		      <0 0x04210000 0 0x1000>,
+		      <0 0x04510000 0 0x1000>;
+		interrupt-parent = <&gic>;
+		interrupts = <GIC_SPI 63 IRQ_TYPE_EDGE IRQ_DEFAULT_PRIORITY>,
+			     <GIC_SPI 89 IRQ_TYPE_EDGE IRQ_DEFAULT_PRIORITY>,
+			     <GIC_SPI 91 IRQ_TYPE_EDGE IRQ_DEFAULT_PRIORITY>,
+			     <GIC_SPI 114 IRQ_TYPE_EDGE IRQ_DEFAULT_PRIORITY>,
+			     <GIC_SPI 115 IRQ_TYPE_EDGE IRQ_DEFAULT_PRIORITY>,
+			     <GIC_SPI 22 IRQ_TYPE_EDGE IRQ_DEFAULT_PRIORITY>,
+			     <GIC_SPI 20 IRQ_TYPE_EDGE IRQ_DEFAULT_PRIORITY>;
+		status = "disabled";
+	};
+
+	/*
+	 * ZVisor validate.py requires matching nonempty reg lists with equal
+	 * window sizes and 4 KiB alignment. The CPU7 PMU uses system registers
+	 * only, so its SPI 87 cannot be assigned through this interface.
+	 */
+	perf_bm_host: ax_perf_bm@8011000 {
+		compatible = "axera,perf_bm";
+		reg = <0 0x08011000 0 0x4000>;
+		interrupt-parent = <&gic>;
+		interrupts = <GIC_SPI 35 IRQ_TYPE_LEVEL IRQ_DEFAULT_PRIORITY>;
+		status = "disabled";
+	};
+
+	zvisor {
+		compatible = "zephyr,zvisor";
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		vm@0 {
+			compatible = "zephyr,zvisor-vm";
+			reg = <0>;
+			#address-cells = <2>;
+			#size-cells = <2>;
+			zephyr,zvisor-vcpus = <&vm0_cpu0 &cpu0>, <&vm0_cpu1 &cpu1>,
+					      <&vm0_cpu2 &cpu2>, <&vm0_cpu3 &cpu3>,
+					      <&vm0_cpu4 &cpu4>, <&vm0_cpu5 &cpu5>,
+					      <&vm0_cpu6 &cpu6>;
+			zephyr,zvisor-boot-cpu = <0>;
+			zephyr,zvisor-memory = <&vm0_ram &vm0_ram_host>,
+					       <&vm0_arena &vm0_arena_host>,
+					       <&vm0_model &vm0_model_host>,
+					       <&vm0_axmodel &vm0_axmodel_host>,
+					       <&vm0_ivshmem &shared_shm_host>;
+			zephyr,zvisor-boot-ram = <&vm0_ram>;
+			zephyr,zvisor-no-zero-memory = <&vm0_arena &vm0_model &vm0_axmodel>;
+			zephyr,zvisor-passthrough = <&vm0_uart1 &uart1>;
+			zephyr,zvisor-virtual = <&vm0_vgic &vm0_vtimer &vm0_vpsci &vm0_ivshmem>;
+
+			cpus {
+				#address-cells = <1>;
+				#size-cells = <0>;
+				timebase-frequency = <24000000>;
+				vm0_cpu0: cpu@0 {
+					compatible = "arm,cortex-a55";
+					device_type = "cpu";
+					reg = <0>;
+					timebase-frequency = <24000000>;
+					enable-method = "psci";
+				};
+				vm0_cpu1: cpu@1 {
+					compatible = "arm,cortex-a55";
+					device_type = "cpu";
+					reg = <1>;
+					timebase-frequency = <24000000>;
+					enable-method = "psci";
+				};
+				vm0_cpu2: cpu@2 {
+					compatible = "arm,cortex-a55";
+					device_type = "cpu";
+					reg = <2>;
+					timebase-frequency = <24000000>;
+					enable-method = "psci";
+				};
+				vm0_cpu3: cpu@3 {
+					compatible = "arm,cortex-a55";
+					device_type = "cpu";
+					reg = <3>;
+					timebase-frequency = <24000000>;
+					enable-method = "psci";
+				};
+				vm0_cpu4: cpu@4 {
+					compatible = "arm,cortex-a55";
+					device_type = "cpu";
+					reg = <4>;
+					timebase-frequency = <24000000>;
+					enable-method = "psci";
+				};
+				vm0_cpu5: cpu@5 {
+					compatible = "arm,cortex-a55";
+					device_type = "cpu";
+					reg = <5>;
+					timebase-frequency = <24000000>;
+					enable-method = "psci";
+				};
+				vm0_cpu6: cpu@6 {
+					compatible = "arm,cortex-a55";
+					device_type = "cpu";
+					reg = <6>;
+					timebase-frequency = <24000000>;
+					enable-method = "psci";
+				};
+			};
+
+			vm0_ram: memory@284000000 {
+				compatible = "mmio-sram";
+				device_type = "memory";
+				reg = <2 0x84000000 0 0x02000000>;
+			};
+
+			vm0_arena: memory@244000000 {
+				device_type = "memory";
+				reg = <2 0x44000000 0 0x30000000>;
+			};
+
+			vm0_model: memory@104000000 {
+				device_type = "memory";
+				reg = <1 0x04000000 0 0x28000000>;
+			};
+
+			vm0_axmodel: memory@290000000 {
+				device_type = "memory";
+				reg = <2 0x90000000 0 0x68000000>;
+			};
+
+			vm0_vpsci: psci {
+				compatible = "arm,psci-0.2";
+				method = "hvc";
+			};
+
+			vm0_vgic: interrupt-controller@4901000 {
+				compatible = "arm,gic-v2";
+				reg = <0 0x04901000 0 0x1000>, <0 0x04902000 0 0x1000>;
+				interrupt-controller;
+				#interrupt-cells = <4>;
+				#address-cells = <0>;
+			};
+
+			vm0_vtimer: timer {
+				compatible = "arm,armv8-timer";
+				interrupt-parent = <&vm0_vgic>;
+				interrupts = <GIC_PPI 13 IRQ_TYPE_LEVEL IRQ_DEFAULT_PRIORITY>,
+					     <GIC_PPI 14 IRQ_TYPE_LEVEL IRQ_DEFAULT_PRIORITY>,
+					     <GIC_PPI 11 IRQ_TYPE_LEVEL IRQ_DEFAULT_PRIORITY>,
+					     <GIC_PPI 10 IRQ_TYPE_LEVEL IRQ_DEFAULT_PRIORITY>;
+			};
+
+			vm0_uart1: serial@2017000 {
+				compatible = "ns16550";
+				reg = <0 0x02017000 0 0x1000>;
+				reg-shift = <2>;
+				clock-frequency = <200000000>;
+				interrupt-parent = <&vm0_vgic>;
+				interrupts = <GIC_SPI 136 IRQ_TYPE_LEVEL IRQ_DEFAULT_PRIORITY>;
+			};
+
+			vm0_ivshmem: ivshmem@a000000 {
+				compatible = "qemu,ivshmem-flat";
+				reg = <0 0x0a000000 0 0x1000>, <2 0x40000000 0 0x04000000>;
+				reg-names = "mmr", "shmem";
+				interrupt-parent = <&vm0_vgic>;
+				interrupts = <GIC_SPI 16 IRQ_TYPE_EDGE IRQ_DEFAULT_PRIORITY>;
+			};
+		};
+
+		vm@1 {
+			compatible = "zephyr,zvisor-vm";
+			reg = <1>;
+			#address-cells = <2>;
+			#size-cells = <2>;
+			zephyr,zvisor-vcpus = <&vm1_cpu0 &cpu7>;
+			zephyr,zvisor-boot-cpu = <0>;
+			zephyr,zvisor-memory = <&vm1_ram &vm1_ram_host>,
+					       <&vm1_cmm &vm1_cmm_host>,
+					       <&vm1_ivshmem &shared_shm_host>;
+			zephyr,zvisor-boot-ram = <&vm1_ram>;
+			zephyr,zvisor-cmm-memory = <&vm1_cmm>;
+			zephyr,zvisor-no-zero-memory = <&vm1_cmm>;
+			zephyr,zvisor-passthrough = <&vm1_uart0 &uart0>, <&vm1_npu &npu_host>,
+						    <&vm1_perf_bm &perf_bm_host>;
+			zephyr,zvisor-dma-passthrough = <&vm1_npu>;
+			zephyr,zvisor-virtual = <&vm1_vgic &vm1_vtimer &vm1_vpsci &vm1_ivshmem>;
+
+			cpus {
+				#address-cells = <1>;
+				#size-cells = <0>;
+				timebase-frequency = <24000000>;
+				vm1_cpu0: cpu@0 {
+					compatible = "arm,cortex-a55";
+					device_type = "cpu";
+					reg = <0>;
+					timebase-frequency = <24000000>;
+					enable-method = "psci";
+				};
+			};
+
+			vm1_ram: memory@140000000 {
+				device_type = "memory";
+				reg = <1 0x40000000 0 0x40000000>;
+			};
+
+			reserved-memory {
+				#address-cells = <2>;
+				#size-cells = <2>;
+				ranges;
+				vm1_cmm: memory@180000000 {
+					reg = <1 0x80000000 0 0xc0000000>;
+					no-map;
+				};
+			};
+
+			vm1_vpsci: psci {
+				compatible = "arm,psci-0.2";
+				method = "hvc";
+			};
+
+			vm1_vgic: interrupt-controller@4901000 {
+				compatible = "arm,gic-v2";
+				reg = <0 0x04901000 0 0x1000>, <0 0x04902000 0 0x1000>;
+				interrupt-controller;
+				#interrupt-cells = <3>;
+				#address-cells = <0>;
+			};
+
+			vm1_vtimer: timer {
+				compatible = "arm,armv8-timer";
+				interrupt-parent = <&vm1_vgic>;
+				interrupts = <1 13 4>, <1 14 4>, <1 11 4>, <1 10 4>;
+			};
+
+			vm1_uart0: serial@2016000 {
+				compatible = "ns16550a";
+				reg = <0 0x02016000 0 0x1000>;
+				reg-shift = <2>;
+				reg-io-width = <4>;
+				clock-frequency = <200000000>;
+				interrupt-parent = <&vm1_vgic>;
+				interrupts = <0 135 4>;
+			};
+
+			vm1_perf_bm: ax_perf_bm@8011000 {
+				compatible = "axera,perf_bm";
+				reg = <0 0x08011000 0 0x4000>;
+				reg-shift = <2>;
+				interrupt-parent = <&vm1_vgic>;
+				interrupts = <0 35 4>;
+			};
+
+			vm1_npu: npu@16000000 {
+				compatible = "axera,npu";
+				reg = <0 0x16000000 0 0x560000>,
+				      <0 0x14000000 0 0xa00000>,
+				      <0 0x04c00000 0 0x1000>,
+				      <0 0x04e10000 0 0x10000>,
+				      <0 0x04e09000 0 0x1000>,
+				      <0 0x04200000 0 0x1000>,
+				      <0 0x04210000 0 0x1000>,
+				      <0 0x04510000 0 0x1000>;
+				interrupt-parent = <&vm1_vgic>;
+				interrupts = <0 63 1>, <0 89 1>, <0 91 1>, <0 114 1>,
+					     <0 115 1>, <0 22 1>, <0 20 1>;
+			};
+
+			vm1_ivshmem: ivshmem@a000000 {
+				compatible = "qemu,ivshmem-flat";
+				reg = <0 0x0a000000 0 0x1000>, <2 0x40000000 0 0x04000000>;
+				reg-names = "mmr", "shmem";
+				interrupt-parent = <&vm1_vgic>;
+				interrupts = <0 16 1>;
+			};
+		};
+	};
+};

@@ -3,7 +3,20 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-OUT_BIN="${1:-${SCRIPT_DIR}/atf_boot_stub.bin}"
+MODE="el1"
+if [[ "${1:-}" == "--el2" ]]; then
+  MODE="el2"
+  shift
+fi
+if [[ "${MODE}" == "el2" ]]; then
+  SRC="${SCRIPT_DIR}/atf_boot_stub_el2.S"
+  LD_SCRIPT="${SCRIPT_DIR}/atf_boot_stub_el2.ld"
+  OUT_BIN="${1:-${SCRIPT_DIR}/atf_boot_stub_el2.bin}"
+else
+  SRC="${SCRIPT_DIR}/atf_boot_stub.S"
+  LD_SCRIPT="${SCRIPT_DIR}/atf_boot_stub.ld"
+  OUT_BIN="${1:-${SCRIPT_DIR}/atf_boot_stub.bin}"
+fi
 OUT_DIR="$(dirname "${OUT_BIN}")"
 mkdir -p "${OUT_DIR}"
 
@@ -26,7 +39,7 @@ OBJ="${OUT_BIN%.bin}.o"
 ELF="${OUT_BIN%.bin}.elf"
 trap 'rm -f "${OBJ}" "${ELF}"' EXIT
 
-"${AS}" -o "${OBJ}" "${SCRIPT_DIR}/atf_boot_stub.S"
-"${LD}" -T "${SCRIPT_DIR}/atf_boot_stub.ld" -o "${ELF}" "${OBJ}"
+"${AS}" -o "${OBJ}" "${SRC}"
+"${LD}" -T "${LD_SCRIPT}" -o "${ELF}" "${OBJ}"
 "${OBJCOPY}" -O binary "${ELF}" "${OUT_BIN}"
 echo "Built ${OUT_BIN} ($(wc -c < "${OUT_BIN}") bytes)"
