@@ -182,6 +182,16 @@ class TestRunQemuCi(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "PROJECT EXECUTION FAILED"):
             run_qemu_ci.verify_output(output, expect_passed=6, require_npu=False, require_subsystems=False)
 
+    def test_build_qemu_cmd_ax650x_pyramid(self):
+        with tempfile.TemporaryDirectory() as td:
+            elf = Path(td) / "zephyr.elf"
+            cmd = run_qemu_ci.build_qemu_cmd("qemu-system-aarch64", "ax650x-pyramid", elf, Path(td))
+            self.assertIn("ax650x-pyramid", cmd)
+            self.assertIn("cortex-a55", cmd)
+            self.assertIn("8", cmd)
+            self.assertIn("2G", cmd)
+            self.assertIn(str(elf), cmd)
+
 
 if __name__ == "__main__":
     unittest.main()
