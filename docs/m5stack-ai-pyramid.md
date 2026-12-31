@@ -81,7 +81,35 @@ AX8850 物理内存位于 `[0x100000000, 0x300000000)`（8 GiB），需开启 `C
 - **零浮点 JEV1 与 Kernel Surgeon（`zllm guard`）**：JEV1 零浮点自检通过，10,000 次评估平均 **18.1 us/eval**；Surgeon `udf`/`div0`/`spinlock` 策略门控均符合预期
 - **Tiny-C 沙盒与自愈（`zllm app`）**：`sysmon`/`cube3d`/`arkanoid` 渲染、主题切换、`fault_div0`/`fault_oob`/`fault_loop` 故障捕获与热修复、`app tool` JSON 调度全部通过
 
-## 5. QEMU 仿真与 CI 验证
+## 5. 无宿主机核心双 VM（7+1）ZVisor + AX8850 NPU 实测
+
+采用无宿主机核心双 VM 形态（EL2 ZVisor 启动后将全部 8 颗 Cortex-A55 移交两个虚拟机，不再保留宿主机核心）：
+
+- **VM0（`zllm`，纯 EL1 Zephyr，7 × Cortex-A55 `cpu0..6`）**：独占 `UART1` 与原生 `ZLLM_ENGINE_AXNPU` 后端，经 `ivshmem-flat` 共享内存（流式批量解码 `DECODE_BATCH`）与门铃中断驱动远端 NPU，同时保留 7 核 CPU 算力。
+- **VM1（原厂未修改 Linux `5.15.73`，1 × Cortex-A55 `cpu7`）**：直通 AX8850 NPU 全部 8 段 MMIO、7 路边沿上升沿 SPI 中断、`ax_perf_bm` 总线监视器（`0x08011000`，SPI 35）与 3 GiB 1:1 映射 CMM（`0x180000000..0x240000000`），运行 `ivshmem_flat_linux.ko` 与 C11 多层推理守护进程 `zllm-npu-daemon`。
+
+实测表明 VM1 仅分配 1 颗 Cortex-A55 核心即可完整释放 AX8850 NPU 算力。运行时启用零拷贝 KV 直写、`post.axmodel` 隐状态直连、ARM64 NEON BF16 贪心采样、单 RPC 流式批量解码以及纯代码启发式树形推测解码（无任何额外草稿权重，利用 Pulsar2 既有 `p=128` 预填充图实现严格等价贪心验证），将单步解码软件气泡由 `5.56%`（`2797 us`）压缩至 `0.89%`（`426 us`）。
+
+### 同变量真机对比：7+1 双 VM `zllm` 与原厂 8 核裸机 `axllm`
+
+双方使用完全相同的原厂 Pulsar2 `.axmodel` 权重、无额外草稿权重、相同 6 组提示词与严格贪心解码参数（`temperature=0`、`top_k=1`、`repetition_penalty=1.0`）：
+
+| 模型 | 对比指标 | 原厂 8 核裸机 `axllm` | 7+1 双 VM `zllm` | 倍率 |
+| --- | --- | ---: | ---: | ---: |
+| `Qwen3-0.6B-W8A16` | 模型加载耗时 / CMM | 3700 ms / 1116 MiB | **1544 ms / 1094 MiB** | **2.40×** |
+| `Qwen3-0.6B-W8A16` | 冷启动英文问答（Zephyr / Cache）TTFT | 91.92–92.03 ms | **86.5–86.6 ms** | **1.06×** |
+| `Qwen3-0.6B-W8A16` | 冷启动英文问答解码速率 | 20.85–21.01 tok/s | **21.0–21.3 tok/s** | **1.01×** |
+| `Qwen3-0.6B-W8A16` | 数学问答 / C 代码纠错解码速率 | 21.16–21.26 tok/s | **24.6–25.8 tok/s** | **1.16–1.21×** |
+| `Qwen3-0.6B-W8A16` | 文本复制 / 重复段落解码速率 | 21.18–21.21 tok/s | **48.4–54.4 tok/s** | **2.29–2.56×** |
+| `Qwen3-0.6B-W8A16` | `zllm bench measure 128 64`（`tg64`） | 21.26 tok/s（基线） | **62.72 tok/s**（`pp128` 91.52 ms） | **2.95×** |
+| `Qwen3-0.6B-W4A16` | 模型加载 / TTFT / 重复段落 / `tg64` | 4280 ms / 80.09 ms / 26.73 tok/s | **1279 ms / 74.8 ms / 58.0 / 57.40 tok/s** | **2.15–2.17×** |
+| `Qwen2.5-0.5B-W4A16` | 模型加载 / TTFT / 冷启动 / `tg64` | 3350 ms / 85.85 ms / 38.56 tok/s | **922 ms / 81.2 ms / 38.7–41.7 / 61.55 tok/s** | **1.60×** |
+
+- `Qwen3-0.6B-W8A16` `zllm bench decode 64` 生成的 46 个 token 序列与无优化贪心基线逐项完全一致；冷启动问答与纯 8 核 CPU 相比，`pp128` 提升至 **18.4×**，`tg64` 最高达到 **3.65×**。
+- 性能剖析工具链：VM0 与 VM1 通过双 24 MHz 环形缓冲区与 PMU 快照采集跨虚拟机事件，在串口执行 `zllm device axnpu profile pmu` 与 `zllm bench measure 34 64 profile` 后，使用 `python3 scripts/profile/analyze_ax650_profile.py <serial.log>` 生成气泡分解、DDR Roofline、NPU 频率与利用率、推测接受率及 Chrome Trace 报告。
+- 双 VM 构建、`.zaxb` 打包与 U-Boot 引导步骤见 [scripts/ax8850/README.md](../scripts/ax8850/README.md)。
+
+## 6. QEMU 仿真与 CI 验证
 
 [`processmission/qemu`](https://github.com/processmission/qemu)（`devel` 分支）提供 `ax650x-pyramid` 机型（8 × Cortex-A55、GIC-400、PSCI SMC、24 MHz 定时器、UART0 `0x02016000`、固定 2 GiB RAM `[0x100000000, 0x180000000)`）。通过 [boards/overlays/m5stack_ai_pyramid/qemu-2g.overlay](../boards/overlays/m5stack_ai_pyramid/qemu-2g.overlay) 将控制台切换至 `uart0` 并把内存布局收紧至 2 GiB 范围内即可直接运行 Ztest 与交互固件：
 
