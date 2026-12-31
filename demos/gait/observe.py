@@ -4,9 +4,10 @@ import numpy as np
 from bridge import PERIOD_NS, Board
 from build import CONFIG
 from sensors import PORT_FRAMES, REPORT_WORDS
+from terrain import FLAT
 
 
-def record(controller, plant, n):
+def record(controller, plant, n, terrain=FLAT):
     m, d = plant.model, plant.data
     trace = {
         key: np.empty((n, width))
@@ -34,6 +35,8 @@ def record(controller, plant, n):
         input=np.zeros((n, 78), np.float32),
         command=np.empty((n, 66), np.float32),
         contacts=np.empty((n, 2), bool),
+        ground_z=np.empty(n),
+        ground_contacts=np.zeros((n, 2, len(terrain.points) - 1), bool),
         nonfoot_contact=np.zeros(n, bool),
         report=np.empty((n, REPORT_WORDS), np.uint32),
         can_tx=np.empty((n, PORT_FRAMES, 3), np.uint32),
@@ -52,7 +55,8 @@ def record(controller, plant, n):
             saturation_s=np.empty(n),
         )
     feet = [m.geom(side + "_foot").id for side in ("left", "right")]
-    floor = m.geom("floor").id
+    ground = {m.geom(name).id: i for i, name in enumerate(terrain.names)}
+    xs, zs = np.array(terrain.points).T
     soles = [d.site(side + "_sole").xpos for side in ("left", "right")]
     start = time.monotonic_ns()
     for i in range(n):
@@ -84,12 +88,14 @@ def record(controller, plant, n):
         trace["measured_iq"][i] = telemetry["iq"]
         trace["measured_bus"][i] = telemetry["bus"]
         trace["board_temp"][i] = telemetry["temperature"]
+        trace["ground_z"][i] = np.interp(d.qpos[0], xs, zs)
         trace["contacts"][i] = False
         for a, b in d.contact.geom:
-            if floor in (a, b):
-                other = b if a == floor else a
+            if a in ground or b in ground:
+                floor, other = (a, b) if a in ground else (b, a)
                 if other in feet:
                     trace["contacts"][i, feet.index(other)] = True
+                    trace["ground_contacts"][i, feet.index(other), ground[floor]] = True
                 else:
                     trace["nonfoot_contact"][i] = True
         if plant.electric:
@@ -98,8 +104,9 @@ def record(controller, plant, n):
             trace["voltage"][i], trace["power"][i], trace["energy"][i] = telemetry["stats"][:3]
             trace["saturation_s"][i] = plant.saturated * 0.0005
         if (
-            d.qpos[2] < CONFIG["task"]["min_hip_height_m"]
-            or np.linalg.norm(d.qpos[4:6]) > np.sin(np.deg2rad(CONFIG["task"]["max_tilt_deg"]) / 2)
+            d.qpos[2] - trace["ground_z"][i] < CONFIG["task"]["min_hip_height_m"]
+            or np.linalg.norm(d.qpos[4:6])
+            > np.sin(np.deg2rad(CONFIG["task"]["max_tilt_deg"]) / 2)
             or controller.elapsed_ns >= n * PERIOD_NS
         ):
             break

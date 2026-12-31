@@ -71,6 +71,26 @@ grid.position.z = 0.0001;
 grid.material.transparent = true;
 grid.material.opacity = 0.29;
 scene.add(grid);
+for (const piece of clip.track) {
+  const {name, position, rotation, size, color} = piece;
+  if (name === 'surround') {
+    floor.position.z = position[2];
+    grid.position.z += position[2];
+    continue;
+  }
+  const trim = name.startsWith('trim_');
+  const section = new THREE.Mesh(
+    new THREE.BoxGeometry(...size),
+    new THREE.MeshStandardMaterial({
+      color: trim ? new THREE.Color(...color).convertSRGBToLinear() : 0xdce4e7,
+      roughness: 0.82,
+    })
+  );
+  section.position.fromArray(position);
+  section.quaternion.fromArray(rotation);
+  section.receiveShadow = section.castShadow = true;
+  scene.add(section);
+}
 
 const parts = clip.meshes.map(({ vertices, indices, name }) => {
   const geo = new THREE.BufferGeometry();
@@ -91,7 +111,7 @@ const camera = new THREE.PerspectiveCamera(30, 1, 0.01, 60);
 camera.up.set(0, 0, 1);
 const orbit = new OrbitControls(camera, renderer.domElement);
 orbit.minDistance = 0.55;
-orbit.maxDistance = 6;
+orbit.maxDistance = clip.track.length ? 10 : 6;
 orbit.enablePan = false;
 orbit.maxPolarAngle = Math.PI * 0.5;
 orbit.target.set(0, 0, 0.35);
@@ -100,7 +120,7 @@ let angle = 0;
 function view(deg) {
   angle = deg;
   const a = THREE.MathUtils.degToRad(deg);
-  const r = Math.max(2.25, 1.20 / camera.aspect);
+  const r = Math.max(clip.track.length ? 2.65 : 2.25, 1.20 / camera.aspect);
   camera.position.copy(orbit.target).add(new THREE.Vector3(r * Math.sin(a), -r * Math.cos(a), 0.18));
   buttons.forEach(b => b.setAttribute('aria-pressed', String(Number(b.dataset.angle) === deg)));
   orbit.update();
@@ -153,7 +173,9 @@ function draw(now) {
     p.position.fromArray(motion, offset);
     p.quaternion.fromArray(motion, offset + 3);
   });
-  delta.set(follow[i * 2], follow[i * 2 + 1], 0.35).sub(orbit.target);
+  delta.fromArray(follow, i * 3);
+  delta.z += 0.35;
+  delta.sub(orbit.target);
   orbit.target.add(delta);
   camera.position.add(delta);
   main.target.position.copy(orbit.target);

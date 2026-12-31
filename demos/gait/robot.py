@@ -4,6 +4,7 @@ from xml.etree import ElementTree as ET
 
 import mujoco as mj
 import numpy as np
+from terrain import FLAT
 
 ASSETS = "https://github.com/HybridRobotics/berkeley-humanoid-lite-assets.git"
 REVISION = "fc90fedd008b1e56a22e3c5221548d6b24f49707"
@@ -25,7 +26,9 @@ def fetch(checkout):
         subprocess.run(
             ["git", "-C", str(checkout), "fetch", "--depth=1", ASSETS, REVISION], check=True
         )
-        subprocess.run(["git", "-C", str(checkout), "checkout", "--detach", REVISION], check=True)
+        subprocess.run(
+            ["git", "-C", str(checkout), "checkout", "--detach", REVISION], check=True
+        )
     revision = subprocess.check_output(
         ["git", "-C", str(checkout), "rev-parse", "HEAD"], text=True
     ).strip()
@@ -40,7 +43,7 @@ def vector(values):
     return " ".join(format(x, ".15g") for x in values)
 
 
-def make_scene(assets, *, visual=True, friction=0.85):
+def make_scene(assets, *, visual=True, friction=0.85, terrain=FLAT):
     root = ET.parse(assets / "mjcf/berkeley_humanoid_lite.xml").getroot()
     root.find("compiler").set("meshdir", str(assets / "meshes") if visual else ".")
     for mesh in root.findall("asset/mesh"):
@@ -87,7 +90,7 @@ def make_scene(assets, *, visual=True, friction=0.85):
             size="0.002",
             group="4",
         )
-    floor = ET.SubElement(world, "geom", name="floor", type="plane", size="0 0 0.05")
+    ground = terrain.add_ground(world, visual=visual)
     for sensor in list(root.find("sensor")):
         if sensor.tag in ("framepos", "framelinvel", "framequat"):
             root.find("sensor").remove(sensor)
@@ -134,7 +137,8 @@ def make_scene(assets, *, visual=True, friction=0.85):
             texuniform="true",
             specular="0.05",
         )
-        floor.set("material", "ground")
+        for floor in ground:
+            floor.set("material", "ground")
         ET.SubElement(
             world,
             "light",

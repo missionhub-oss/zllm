@@ -6,6 +6,8 @@ import time
 import tomllib
 from pathlib import Path
 
+from terrain import add_arguments, from_args
+
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 WORK = Path(os.getenv("WALK_WORK", ROOT / ".walk-work")).resolve()
@@ -46,7 +48,9 @@ def prepare():
     source = Path(os.getenv("ZEPHYR_BASE", workspace / "zephyr")).resolve()
     if not source.exists() and "ZEPHYR_BASE" not in os.environ:
         run("git", "clone", "--depth=1", "--branch", zephyr["revision"], zephyr["repo"], source)
-    actual = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=source, text=True).strip()
+    actual = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=source, text=True
+    ).strip()
     if actual != zephyr["commit"]:
         raise SystemExit(
             f"Expected Zephyr {zephyr['revision']}. Unset ZEPHYR_BASE for a local checkout."
@@ -64,18 +68,34 @@ def prepare():
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Build, execute and replay the AX650 gait demo")
+    parser = argparse.ArgumentParser(
+        description="Build, execute and replay the AX650 gait demo"
+    )
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--out", type=Path)
     parser.add_argument("--build-only", action="store_true")
     parser.add_argument("--no-video", action="store_true")
+    add_arguments(parser)
     args = parser.parse_args()
+    terrain = from_args(args)
     python = prepare()
     options = [] if "WALK_QEMU" in os.environ else ["--with-qemu"]
     run(python, HERE / "build.py", *options)
     if not args.build_only:
         out = args.out.resolve() if args.out else WORK / "runs" / f"ax650-{time.time_ns()}"
-        run(python, HERE / "run.py", "--seed", str(args.seed), "--out", out)
+        course = (
+            []
+            if terrain.kind == "flat"
+            else [
+                "--terrain",
+                terrain.kind,
+                "--slope-deg",
+                str(terrain.slope_deg),
+                "--start-m",
+                str(terrain.start_m),
+            ]
+        )
+        run(python, HERE / "run.py", "--seed", str(args.seed), "--out", out, *course)
         run(python, HERE / "verify.py", out)
         if not args.no_video:
             run(python, HERE / "render.py", out, "--output", out / "gait.mp4")

@@ -43,7 +43,7 @@ def evaluate(trace, task):
         "distance": path[-1, 0] >= task["distance_m"],
         "arrival": arrival is not None and arrival <= task["standing_s"] + task["walking_s"],
         "lateral": lateral <= task["max_lateral_m"],
-        "upright": np.min(qpos[:, 2]) >= task["min_hip_height_m"]
+        "upright": np.min(qpos[:, 2] - trace.get("ground_z", 0)) >= task["min_hip_height_m"]
         and np.max(tilt) <= task["max_tilt_deg"],
         "unsupported": not np.any(trace["nonfoot_contact"]),
         "stopped": arrival is not None
@@ -51,6 +51,19 @@ def evaluate(trace, task):
         and np.max(speed[stop]) <= task["stop_speed_m_s"],
         "thermal": "temperature" not in trace or np.max(trace["temperature"]) < 135,
     }
+    course = {}
+    if "ground_contacts" in trace and trace["ground_contacts"].shape[2] > 1:
+        contacts = trace["ground_contacts"]
+        seconds = np.einsum("i,ijk->jk", np.diff(t, prepend=0.0), contacts)
+        checks["course"] = np.all(seconds >= 0.05) and np.all(contacts[-1, :, -1])
+        ground = trace["ground_z"]
+        course = {
+            "min_hip_clearance_m": float(np.min(qpos[:, 2] - ground)),
+            "max_ground_m": float(np.max(ground)),
+            "min_ground_m": float(np.min(ground)),
+            "left_contact_s": seconds[0].tolist(),
+            "right_contact_s": seconds[1].tolist(),
+        }
     result = {
         "distance_m": float(path[-1, 0]),
         "peak_lateral_m": lateral,
@@ -61,6 +74,8 @@ def evaluate(trace, task):
         "motion_pass": all(checks.values()),
         "motion_checks": {key: bool(ok) for key, ok in checks.items()},
     }
+    if course:
+        result["course"] = course
     if "energy" in trace:
         result.update(
             energy_j=float(trace["energy"][-1]),
@@ -100,7 +115,8 @@ def evaluate(trace, task):
     result["gait_pass"] = bool(
         evaluation.passed
         and fraction >= task["min_gait_pass_ratio"]
-        and min(evaluation.n_cycles_left, evaluation.n_cycles_right) >= task["min_cycles_each_side"]
+        and min(evaluation.n_cycles_left, evaluation.n_cycles_right)
+        >= task["min_cycles_each_side"]
     )
     rest = (t < 1.0) | (t >= t[-1] - 1.0)
     result["standing_knee_deg"] = float(np.degrees(np.percentile(observed[rest, 2:4], 95)))

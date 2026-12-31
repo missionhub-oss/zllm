@@ -4,6 +4,7 @@ import os
 import subprocess
 import time
 from contextlib import ExitStack
+from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -16,6 +17,7 @@ from observe import record
 from robot import JOINTS, SIDES, fetch, make_scene
 from scipy.spatial.transform import Rotation
 from sensors import Instruments
+from terrain import FLAT, add_arguments, from_args
 
 
 def write_json(path, value):
@@ -45,8 +47,8 @@ def conditions(seed):
     return params
 
 
-def initialize(assets, params, ref):
-    xml = make_scene(assets, visual=False, friction=params["friction"])
+def initialize(assets, params, ref, terrain=FLAT):
+    xml = make_scene(assets, visual=False, friction=params["friction"], terrain=terrain)
     model = mj.MjModel.from_xml_string(xml)
     model.body("base").mass[0] += params["payload_kg"]
     data = mj.MjData(model)
@@ -70,7 +72,7 @@ def initialize(assets, params, ref):
     return model, data, idx
 
 
-def trial(out, backend, seed, plant_name="electric", qemu=None):
+def trial(out, backend, seed, plant_name="electric", qemu=None, terrain=FLAT):
     started = time.monotonic()
     out.mkdir(parents=True, exist_ok=False)
     assets = fetch(WORK / "src/berkeley")
@@ -85,8 +87,10 @@ def trial(out, backend, seed, plant_name="electric", qemu=None):
             raise RuntimeError(f"Rebuild the modified library {name}")
     if backend == "qemu" and build.get("elf") != digest(WORK / "firmware/zephyr/zephyr.elf"):
         raise RuntimeError("Rebuild the walking firmware first")
-    model, data, idx = initialize(assets, params, reference)
-    (out / "scene.xml").write_text(make_scene(assets, friction=params["friction"]))
+    model, data, idx = initialize(assets, params, reference, terrain)
+    (out / "scene.xml").write_text(
+        make_scene(assets, friction=params["friction"], terrain=terrain)
+    )
     plant = Instruments(params, model, data, idx, plant_name == "electric", seed, reference)
     info = {
         "backend": backend,
@@ -95,8 +99,11 @@ def trial(out, backend, seed, plant_name="electric", qemu=None):
         "plant": plant_name,
         "build": build,
         "settings": params,
+        "terrain": asdict(terrain),
         "started_utc": datetime.now(UTC).isoformat(),
-        "git": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
+        "git": subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True
+        ).strip(),
         "demo_dirty": bool(
             subprocess.check_output(
                 ["git", "status", "--porcelain", "--", HERE.relative_to(ROOT)], cwd=ROOT
@@ -116,7 +123,7 @@ def trial(out, backend, seed, plant_name="electric", qemu=None):
             ctl = Board(stack, WORK, out, binary, len(reference), build["policy_id"])
         else:
             ctl = Native(WORK, reference)
-        trace = record(ctl, plant, len(reference))
+        trace = record(ctl, plant, len(reference), terrain)
         info["clocks"] = ctl.clocks
     info["wall_s"] = time.monotonic() - started
     info["control_frames"] = len(trace["time"])
@@ -126,7 +133,9 @@ def trial(out, backend, seed, plant_name="electric", qemu=None):
     info["sensor_age_ms_p99"] = float(
         np.percentile((trace["sample_ns"][:, None, None] - trace["motor_sample_ns"]) / 1e6, 99)
     )
-    info["max_clock_error_us"] = float(np.max(abs(trace["clock_ns"] / 1000 - trace["time"] * 1e6)))
+    info["max_clock_error_us"] = float(
+        np.max(abs(trace["clock_ns"] / 1000 - trace["time"] * 1e6))
+    )
     np.savez_compressed(out / "trace.npz", **trace)
     plant.save(out)
     metrics, gait = evaluate(trace, CONFIG["task"])
@@ -157,5 +166,6 @@ if __name__ == "__main__":
     parser.add_argument("--plant", choices=("electric", "ideal"), default="electric")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--qemu", type=Path, default=os.getenv("WALK_QEMU"))
+    add_arguments(parser)
     args = parser.parse_args()
-    trial(args.out.resolve(), args.backend, args.seed, args.plant, args.qemu)
+    trial(args.out.resolve(), args.backend, args.seed, args.plant, args.qemu, from_args(args))

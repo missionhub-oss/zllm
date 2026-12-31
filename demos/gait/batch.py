@@ -4,16 +4,19 @@ import os
 import subprocess
 import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
+from dataclasses import asdict
 from pathlib import Path
 
 from build import CONFIG, HERE, ROOT, WORK, digest
 from run import trial, write_json
+from terrain import FLAT, Terrain, add_arguments, from_args, mixed_course
 from verify import audit
 
 
 def run_one(out, seed, frozen, qemu):
     try:
-        trial(out, "qemu", seed, qemu=qemu)
+        course = frozen["courses"][str(seed)]
+        trial(out, "qemu", seed, qemu=qemu, terrain=Terrain(**course))
         data = audit(out)
         if (
             data["policy_id"] != frozen["policy_id"]
@@ -24,12 +27,14 @@ def run_one(out, seed, frozen, qemu):
             or data["runner"] != frozen["runner"]
             or data["gait_reference"] != frozen["gait_reference"]
             or data["gait_limits"] != frozen["gait_limits"]
+            or data["terrain"] != course
         ):
             raise RuntimeError("Build or setup changed within a frozen batch")
         return {
             key: data[key]
             for key in (
                 "seed",
+                "terrain",
                 "distance_m",
                 "peak_lateral_m",
                 "simulation_s",
@@ -47,18 +52,27 @@ def run_one(out, seed, frozen, qemu):
                 "success",
             )
         } | {"record": digest(out / "result.json")}
-    except (AssertionError, OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+    except (
+        AssertionError,
+        OSError,
+        RuntimeError,
+        ValueError,
+        subprocess.SubprocessError,
+    ) as error:
         out.mkdir(parents=True, exist_ok=True)
         failure = {"seed": seed, "success": False, "error": repr(error)}
         write_json(out / "failure.json", failure)
         return failure
 
 
-def batch(out, suite, jobs, qemu):
+def batch(out, suite, jobs, qemu, terrain=FLAT):
     protocol = CONFIG["evaluation"]
     seeds = (
         list(
-            range(protocol["first_test_seed"], protocol["first_test_seed"] + protocol["test_count"])
+            range(
+                protocol["first_test_seed"],
+                protocol["first_test_seed"] + protocol["test_count"],
+            )
         )
         if suite == "test"
         else protocol[suite]
@@ -71,12 +85,15 @@ def batch(out, suite, jobs, qemu):
     frozen = {
         "suite": suite,
         "seeds": seeds,
+        "courses": {str(seed): asdict(terrain or mixed_course(seed)) for seed in seeds},
         "policy_id": build["policy_id"],
         "elf": build["elf"],
         "qemu": digest(binary),
         "task": CONFIG["task"],
         "protocol": digest(HERE / "experiment.toml"),
-        "git": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
+        "git": subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True
+        ).strip(),
         "runner": {file.name: digest(file) for file in sorted(HERE.glob("*.py"))},
         "gait_reference": digest(HERE / "reference/reference_gait.npz"),
         "gait_limits": digest(HERE / "reference/reference_summary.json"),
@@ -98,6 +115,9 @@ def batch(out, suite, jobs, qemu):
     counts["errors"] = sum("error" in r for r in reports)
     result = {**frozen, **counts, "trials": len(reports), "wall_s": time.monotonic() - start}
     if suite == "test":
+        result["motion_accepted"] = (
+            counts["motion_pass"] >= protocol["minimum_success"] and not counts["errors"]
+        )
         result["accepted"] = (
             counts["success"] >= protocol["minimum_success"] and not counts["errors"]
         )
@@ -114,7 +134,8 @@ if __name__ == "__main__":
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--jobs", type=int, default=2)
     parser.add_argument("--qemu", type=Path, default=os.getenv("WALK_QEMU"))
+    add_arguments(parser, batch=True)
     args = parser.parse_args()
-    summary = batch(args.out.resolve(), args.suite, args.jobs, args.qemu)
+    summary = batch(args.out.resolve(), args.suite, args.jobs, args.qemu, from_args(args))
     if summary["errors"] or not summary.get("accepted", True):
         raise SystemExit(1)

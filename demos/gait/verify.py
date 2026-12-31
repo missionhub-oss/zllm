@@ -1,12 +1,35 @@
 import argparse
 import json
 from pathlib import Path
+from xml.etree import ElementTree as ET
 
 import numpy as np
 from bridge import PERIOD_NS, SHELL_NS, START_NS, Native
 from build import CONFIG, HERE, WORK, digest
 from evaluate import evaluate
 from sensors import DT_NS
+from terrain import Terrain
+
+
+def check_ground(directory, result, arrays):
+    configured = json.loads((directory / "config.json").read_text()).get("terrain")
+    if configured != result.get("terrain"):
+        raise ValueError("Terrain differs from the launch configuration")
+    if configured is None and "ground_z" not in arrays:
+        return
+    terrain = Terrain(**configured)
+    world = ET.parse(directory / "scene.xml").find("worldbody")
+    for expected in terrain.add_ground(ET.Element("worldbody")):
+        actual = world.find(f"geom[@name='{expected.get('name')}']")
+        if actual is None or any(actual.get(k) != v for k, v in expected.attrib.items()):
+            raise ValueError("Recorded ground geometry differs from the course")
+    xs, zs = np.array(terrain.points).T
+    elevation = np.interp(arrays["qpos"][:, 0], xs, zs)
+    np.testing.assert_allclose(elevation, arrays["ground_z"], rtol=0, atol=1e-10)
+    contacts = arrays["ground_contacts"]
+    if contacts.shape != (len(elevation), 2, len(xs) - 1):
+        raise ValueError("Unexpected number of terrain segments")
+    np.testing.assert_array_equal(contacts.any(axis=2), arrays["contacts"])
 
 
 def check_measurements(directory, arrays):
@@ -27,7 +50,9 @@ def check_measurements(directory, arrays):
     for frames, f2, f3 in ((rx, 5, 7), (tx, 6, 8)):
         for channel, func in ((0, f2), (1, f3)):
             actual = frames[:, channel:44:2, 0]
-            np.testing.assert_array_equal(actual, np.broadcast_to(base | (func << 7), actual.shape))
+            np.testing.assert_array_equal(
+                actual, np.broadcast_to(base | (func << 7), actual.shape)
+            )
     np.testing.assert_array_equal(tx[:, 44:, 1], 0x010040)
     np.testing.assert_array_equal(rx[:, :44:2, 1].view("<f4") * sign, arrays["input"][:, :22])
     np.testing.assert_array_equal(rx[:, :44:2, 2].view("<f4") * sign, arrays["input"][:, 22:44])
@@ -39,8 +64,12 @@ def check_measurements(directory, arrays):
         rx[:, 44:, 1].view("<f4").mean(axis=1), arrays["input"][:, 76], rtol=1e-6
     )
     np.testing.assert_array_equal(tx[:, :44:2, 1].view("<f4") * sign, arrays["command"][:, :22])
-    np.testing.assert_array_equal(tx[:, :44:2, 2].view("<f4") * sign, arrays["command"][:, 22:44])
-    np.testing.assert_array_equal(tx[:, 1:44:2, 2].view("<f4") * sign, arrays["command"][:, 44:])
+    np.testing.assert_array_equal(
+        tx[:, :44:2, 2].view("<f4") * sign, arrays["command"][:, 22:44]
+    )
+    np.testing.assert_array_equal(
+        tx[:, 1:44:2, 2].view("<f4") * sign, arrays["command"][:, 44:]
+    )
     if (
         np.any(arrays["motor_sample_ns"] > arrays["can_arrival_ns"])
         or np.any(arrays["can_arrival_ns"] > timing[:, None, None])
@@ -55,14 +84,18 @@ def check_measurements(directory, arrays):
         if motor.max() > 4095 or not np.ptp(motor[:, :, :3]):
             raise ValueError("Invalid ADC capture")
         index = (arrays["motor_sample_ns"][:, :, 0] // DT_NS).astype(int) - 1
-        reported = np.rint(arrays["input"][:, :22] * (15 * 4096 / (2 * np.pi))).astype(int) % 4096
+        reported = (
+            np.rint(arrays["input"][:, :22] * (15 * 4096 / (2 * np.pi))).astype(int) % 4096
+        )
         axis = np.broadcast_to(np.arange(22), index.shape)
         valid = index >= 0
         np.testing.assert_array_equal(reported[valid], motor[index[valid], axis[valid], 5])
         acquired = (report[:, 11] // 1000).astype(int) - 1
         valid = acquired >= 0
         scale = np.repeat([512, 256], 3)
-        np.testing.assert_array_equal(arrays["input"][valid, 70:76] * scale, imu[acquired[valid]])
+        np.testing.assert_array_equal(
+            arrays["input"][valid, 70:76] * scale, imu[acquired[valid]]
+        )
 
 
 def audit(directory, *, replay=True):
@@ -97,9 +130,10 @@ def audit(directory, *, replay=True):
         raise ValueError("QMP time range differs from trace")
     np.testing.assert_array_equal(times // 1000, arrays["input"].view("<u4")[:, 77])
     check_measurements(directory, arrays)
-    entries = np.fromfile(directory / "zephyr.tlg", dtype="<u4", offset=32, count=n * 8).reshape(
-        -1, 8
-    )
+    check_ground(directory, result, arrays)
+    entries = np.fromfile(
+        directory / "zephyr.tlg", dtype="<u4", offset=32, count=n * 8
+    ).reshape(-1, 8)
     np.testing.assert_array_equal(entries[:, 2], np.arange(n))
     np.testing.assert_array_equal(entries[:, 4], np.arange(1, n + 1))
     np.testing.assert_array_equal(entries[:, 6], times // 1000)
@@ -134,9 +168,12 @@ if __name__ == "__main__":
     record = audit(args.run)
     if args.compare:
         other = audit(args.compare)
-        if record["settings"] != other["settings"] or record["plant"] != other["plant"]:
+        if any(record.get(k) != other.get(k) for k in ("settings", "plant", "terrain")):
             raise ValueError("Initial conditions differ")
-        with np.load(args.run / "trace.npz") as left, np.load(args.compare / "trace.npz") as right:
+        with (
+            np.load(args.run / "trace.npz") as left,
+            np.load(args.compare / "trace.npz") as right,
+        ):
             for key in (
                 "input",
                 "command",
@@ -149,6 +186,8 @@ if __name__ == "__main__":
                 "qvel",
                 "torque",
                 "contacts",
+                "ground_z",
+                "ground_contacts",
                 "current",
                 "energy",
             ):

@@ -18,6 +18,46 @@ python3.12 demos/gait/demo.py --out .walk-work/runs/gait
 
 已有本地环境时，可以设置 `ZEPHYR_BASE` 指向 Zephyr `v4.5.0-rc2` 的 west 工作区源码目录，设置 `WALK_QEMU` 指向由本补丁构建的 `qemu-system-aarch64`。默认按 [QEMU 固定提交](https://github.com/processmission/qemu/commit/2011cb7c9eb33f5d8b19e52688a5bdd7f4f91738) 构建。Linux 无显示环境可以设置 `MUJOCO_GL=egl` 并安装 EGL 驱动。仅需要运行评测时可传 `--no-video`。
 
+## 上坡和下坡
+
+不指定地形时使用平地。下列命令在同一次行走中依次经过起点平地、上坡、坡顶平台、下坡和终点平地。
+
+```sh
+python3.12 demos/gait/demo.py --terrain hill --slope-deg 5 --out .walk-work/runs/hill
+```
+
+| `--terrain` | 路线 |
+| --- | --- |
+| `flat` | 全程平地 |
+| `uphill` | 上坡后在高处停稳 |
+| `downhill` | 下坡后在低处停稳 |
+| `hill` | 先上坡，经过平台，再下坡 |
+| `valley` | 先下坡，经过平台，再上坡 |
+
+坡角用度数表示，默认 5°。每段坡道的水平长度为 1.50 米，5° 时高差约 13.12 厘米。中间平台长 0.65 米。第一段坡道从前方 0.80 米开始，可用 `--start-m` 在 0.35 至 1.25 米之间调整。坡道宽 1.20 米。[地形生成程序](terrain.py) 根据端点构造 MuJoCo 碰撞体，重力始终朝下。每次都从水平地面起步。录像和交互回放使用实验记录的地形和关节位置，青色边缘表示坡道。
+
+更换坡度或起点无需重新编译固件。构建完成后，在仓库根目录执行以下命令。
+
+```sh
+export TMPDIR="$PWD/.walk-work"
+export PYTHONDONTWRITEBYTECODE=1
+PY="$PWD/.walk-work/venv/bin/python"
+DEMO="$PWD/demos/gait"
+OUT="$PWD/.walk-work/runs/valley"
+"$PY" "$DEMO/test_terrain.py"
+"$PY" "$DEMO/run.py" --terrain valley --slope-deg 5 --start-m 0.95 --out "$OUT"
+"$PY" "$DEMO/verify.py" "$OUT"
+"$PY" "$DEMO/render.py" "$OUT" --output "$OUT/gait.mp4"
+"$PY" "$DEMO/render.py" "$OUT" --output "$OUT/gait.html"
+"$PY" "$DEMO/batch.py" test --terrain mixed --jobs 4 --out .walk-work/runs/mixed
+```
+
+`mixed` 仅用于批量评测。每个种子独立抽取 `hill` 或 `valley`，坡角在 3° 至 5° 之间，起坡位置在 0.55 至 1.10 米之间。抽样使用单独的随机数序列，同一个种子的电气参数和初始条件在不同路线间保持一致。`frozen.json` 在第一轮仿真前记录全部路线和固件摘要。`config.json` 中的 `terrain` 保存单次实验路线。
+
+坡道沿用平地的距离、限时、横向偏移和停稳要求。髋部高度以正下方的路面为基准。左右脚在每段路面的累计接触时间都须达到 50 毫秒，结束时双脚都须接触终点平台。`trace.npz` 的 `ground_z` 和 `ground_contacts` 只用于评测和回放，控制器无法读取。`result.json` 的 `course` 保存各段接触时长和高度范围。
+
+100 次测试中至少 95 次通过行走检查且没有执行错误时，`motion_accepted` 为真。完整验收 `accepted` 还要求同一次试验通过支撑姿态和人体步态检查。现有人体参考来自平地行走，坡道上的人体步态分数仅供诊断。未通过完整验收时，测试命令保留全部结果并返回非零退出码。
+
 ## 从采样到动作
 
 ```mermaid
