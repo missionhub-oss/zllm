@@ -6,3 +6,5 @@ board:
   - name: ax8850
     variants:
     - name: smp
+    - name: el2
+    - name: smp_el2

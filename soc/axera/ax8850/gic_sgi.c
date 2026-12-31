@@ -22,7 +22,7 @@ void __wrap_gic_raise_sgi(unsigned int sgi_id, uint64_t target_aff,
 {
 	uint8_t aff1 = (uint8_t)MPIDR_AFFLVL(target_aff, 1);
 
-	if (aff1 < 8U) {
+	if (aff1 != 0U && aff1 < 8U) {
 		target_list = (uint16_t)BIT(aff1);
 	}
 	__real_gic_raise_sgi(sgi_id, target_aff, target_list);
