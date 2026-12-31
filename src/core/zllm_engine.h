@@ -14,11 +14,17 @@
 #ifdef CONFIG_ZLLM_MULTI_MODEL
 #include "zllm_graph.h"
 #include "zllm_model.h"
+#ifdef CONFIG_LLM_AXNPU
+#define ZLLM_BACKEND_AXNPU ((enum zllm_backend)3)
+#endif
 #else
 enum zllm_backend {
 	ZLLM_BACKEND_AUTO  = 0,
 	ZLLM_BACKEND_CPU   = 1,
 	ZLLM_BACKEND_RKNPU = 2,
+#ifdef CONFIG_LLM_AXNPU
+	ZLLM_BACKEND_AXNPU = 3,
+#endif
 };
 #endif
 
@@ -39,6 +45,9 @@ enum zllm_engine_path {
 	ZLLM_ENGINE_NONE = 0,
 	ZLLM_ENGINE_QWEN3_FAST,
 	ZLLM_ENGINE_GRAPH,
+#ifdef CONFIG_LLM_AXNPU
+	ZLLM_ENGINE_AXNPU,
+#endif
 };
 
 struct zllm_turn_stats {
@@ -58,6 +67,10 @@ double zllm_cycles_to_ms(uint64_t cyc);
 int zllm_dense_error(void);
 int zllm_abort_inference(int err);
 int zllm_disable_npu_offload(void);
+#ifdef CONFIG_LLM_AXNPU
+int zllm_engine_cpu_fallback(void);
+bool zllm_engine_axnpu_active(void);
+#endif
 
 /* Unified model lifecycle (auto-dispatches fast Qwen3 path vs multi-model graph). */
 int zllm_engine_load(enum zllm_backend backend, uint32_t req_threads,

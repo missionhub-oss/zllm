@@ -31,8 +31,12 @@ static int cmd_model_load(const struct shell *sh, size_t argc, char **argv)
 		} else if (!strcmp(argv[i], "cpu")) {
 			backend = ZLLM_BACKEND_CPU;
 		} else if (!strcmp(argv[i], "npu")) {
+#if defined(CONFIG_LLM_AXNPU)
+			backend = ZLLM_BACKEND_AXNPU;
+#else
 			backend = ZLLM_BACKEND_RKNPU;
-		} else if (!strncmp(argv[i], "0x", 2U) || strlen(argv[i]) > 3U) {
+#endif
+		} else if (!strncmp(argv[i], "0x", 2U) || argv[i][0] == '/' || strlen(argv[i]) > 3U) {
 			size_hint = argv[i];
 		} else {
 			uint32_t n = zllm_parse_threads(argv[i]);

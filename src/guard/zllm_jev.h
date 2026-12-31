@@ -197,7 +197,8 @@ int  zllm_jev_on_socket_connect(uint32_t tid, uint8_t dst_class, uint16_t port,
 /* Latency benchmark (returns average nanoseconds per eval, or negative errno). */
 int64_t zllm_jev_bench(uint32_t iterations);
 
-/* Self-test: verifies 0-LSB parity, all 5 comparators, fork inheritance, atomic hot-swap, and latency. */
+/* Interactive demo and self-test covering 0-LSB parity, comparators, fork, hot-swap, and latency. */
+int zllm_jev_demo(const struct shell *sh);
 int zllm_jev_selftest(const struct shell *sh);
 
 #endif /* ZLLM_JEV_H */

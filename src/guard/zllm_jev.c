@@ -1237,3 +1237,11 @@ int zllm_jev_selftest(const struct shell *sh)
 		crc1, (long long)(avg_ns / 1000LL), (long long)(avg_ns % 1000LL));
 	return 0;
 }
+
+#ifndef CONFIG_ZLLM_BUILTIN_DEMOS
+int zllm_jev_demo(const struct shell *sh)
+{
+	(void)sh;
+	return -ENOTSUP;
+}
+#endif

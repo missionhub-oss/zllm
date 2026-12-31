@@ -45,6 +45,13 @@ target_sources(app PRIVATE
   src/main.c
 )
 target_sources_ifdef(CONFIG_LLM_RKNPU app PRIVATE src/shell/shell_npu.c)
+if(CONFIG_LLM_AXNPU)
+  target_include_directories(app PRIVATE src/drivers/npu/axnpu)
+  target_sources(app PRIVATE
+    src/drivers/npu/axnpu/axnpu_rpc.c
+    src/drivers/npu/axnpu/axnpu_vm.c
+  )
+endif()
 
 if(CONFIG_ARM64)
   target_sources(app PRIVATE
@@ -167,6 +174,8 @@ if(CONFIG_LLM_HVF AND CONFIG_ARM64)
   target_sources(app PRIVATE src/boards/qemu_cortex_a53/hvf_boot.c)
   zephyr_ld_options(-Wl,--wrap=z_arm64_el_highest_init)
 endif()
+
+include(demos/CMakeLists.txt)
 
 # Zephyr selects its own C standard. Compile the application as ISO C11.
 get_target_property(llm_sources app SOURCES)

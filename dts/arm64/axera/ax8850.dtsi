@@ -120,7 +120,10 @@
 	gic: interrupt-controller@4901000 {
 		compatible = "arm,gic-400", "arm,gic-v2", "arm,gic";
 		reg = <0x0 0x04901000 0x0 0x1000>,
-		      <0x0 0x04902000 0x0 0x1000>;
+		      <0x0 0x04902000 0x0 0x2000>,
+		      <0x0 0x04904000 0x0 0x2000>,
+		      <0x0 0x04906000 0x0 0x2000>;
+		interrupts = <GIC_PPI 9 IRQ_TYPE_LEVEL IRQ_DEFAULT_PRIORITY>;
 		#address-cells = <2>;
 		#size-cells = <2>;
 		#interrupt-cells = <4>;

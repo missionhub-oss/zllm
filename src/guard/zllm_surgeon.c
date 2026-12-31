@@ -98,7 +98,7 @@ static bool parse_hex_u64_after(const char *text, const char *key, uint64_t *val
 	return true;
 }
 
-static const char *fault_kind_name(enum zllm_fault_kind kind)
+const char *zllm_surgeon_fault_kind_name(enum zllm_fault_kind kind)
 {
 	switch (kind) {
 	case ZLLM_FAULT_DATA_ABORT:
@@ -128,7 +128,7 @@ static const char *fault_kind_name(enum zllm_fault_kind kind)
 	}
 }
 
-static const char *action_name(enum zllm_surgeon_action act)
+const char *zllm_surgeon_action_name(enum zllm_surgeon_action act)
 {
 	switch (act) {
 	case SURGEON_ACTION_PATCH_INSN:
@@ -833,7 +833,7 @@ size_t zllm_surgeon_build_prompt(const struct zllm_fault_report *rep,
 		"DIAGNOSIS: <brief root cause>\n"
 		"ACTION: PATCH_INSN | PASS_TO_OS | HALT_FOR_DUMP\n"
 		"PATCH: 0x<8-hex-digit A64 instruction or 00000000>\n",
-		fault_kind_name(rep->kind),
+		zllm_surgeon_fault_kind_name(rep->kind),
 		rep->esr_el1,
 		rep->esr_info.summary[0] ? rep->esr_info.summary : "N/A",
 		rep->elr_el1, rep->far_el1, rep->sp_el1,
@@ -970,68 +970,14 @@ int zllm_surgeon_evaluate(const struct zllm_fault_report *rep,
 	return 0;
 }
 
+#ifndef CONFIG_ZLLM_BUILTIN_DEMOS
 int zllm_surgeon_demo(const struct shell *sh, const char *scenario)
 {
-	struct zllm_fault_report rep;
-	struct zllm_surgeon_plan plan;
-	struct zllm_surgeon_verdict verdict;
-	char prompt[512];
-
-	memset(&rep, 0, sizeof(rep));
-	rep.el = 1U;
-	rep.elr_el1 = 0xFFFF800008012340ULL;
-	rep.sp_el1 = 0xFFFF800010003F80ULL;
-	rep.gprs[29] = 0xFFFF800010003FC0ULL;
-	rep.gprs[30] = 0xFFFF800008012400ULL;
-	rep.stack_ok = true;
-	rep.obs_complete = true;
-
-	if (scenario && strcmp(scenario, "spinlock") == 0) {
-		rep.esr_el1 = (0x25ULL << 26) | (1ULL << 25) | 0x04ULL;
-		zllm_surgeon_decode_esr(rep.esr_el1, &rep.esr_info);
-		rep.kind = ZLLM_FAULT_DATA_ABORT;
-		rep.far_el1 = 0x0000000000000010ULL;
-		rep.orig_insn = 0xF9400000U; /* LDR X0, [X0] */
-		rep.lock_held = true;
-		(void)snprintf(rep.symbol, sizeof(rep.symbol), "spinlock_null_deref+0x14");
-		(void)zllm_surgeon_parse_plan(
-			"DIAGNOSIS: Null deref while holding spinlock\n"
-			"ACTION: PATCH_INSN\n"
-			"PATCH: 0xD503201F\n", &plan);
-	} else if (scenario && strcmp(scenario, "div0") == 0) {
-		rep.esr_el1 = (0x3CULL << 26) | (1ULL << 25) | 0x0001ULL;
-		zllm_surgeon_decode_esr(rep.esr_el1, &rep.esr_info);
-		rep.kind = ZLLM_FAULT_BRK_TRAP;
-		rep.orig_insn = 0xD4200020U; /* BRK #1 */
-		rep.gprs[0] = 0xDEADBEEFULL;
-		(void)snprintf(rep.symbol, sizeof(rep.symbol), "div_zero_guard+0x08");
-		(void)zllm_surgeon_parse_plan(
-			"DIAGNOSIS: Software div-by-zero trap; clamp W0 to 0\n"
-			"ACTION: PATCH_INSN\n"
-			"PATCH: 0x52800000\n", &plan);
-	} else {
-		rep.esr_el1 = (0x00ULL << 26) | (1ULL << 25);
-		zllm_surgeon_decode_esr(rep.esr_el1, &rep.esr_info);
-		rep.kind = ZLLM_FAULT_UNDEF_INSN;
-		rep.orig_insn = 0x0000DEADU; /* UDF #0xDEAD */
-		(void)snprintf(rep.symbol, sizeof(rep.symbol), "udf_fault_site+0x04");
-		(void)zllm_surgeon_parse_plan(
-			"DIAGNOSIS: Undefined instruction trap; replace with NOP\n"
-			"ACTION: PATCH_INSN\n"
-			"PATCH: 0xD503201F\n", &plan);
-	}
-
-	(void)zllm_surgeon_build_prompt(&rep, prompt, sizeof(prompt));
-	(void)zllm_surgeon_evaluate(&rep, &plan, &verdict);
-
-	surgeon_log(sh, "[surgeon-demo] scenario=%s kind=%s proposed=%s -> final=%s",
-		    scenario ? scenario : "udf",
-		    fault_kind_name(rep.kind),
-		    action_name(verdict.proposed_action),
-		    action_name(verdict.final_action));
-	surgeon_log(sh, "[surgeon-demo] reason: %s", verdict.reason);
-	return 0;
+	(void)sh;
+	(void)scenario;
+	return -ENOTSUP;
 }
+#endif
 
 int zllm_surgeon_selftest(const struct shell *sh)
 {

@@ -138,7 +138,10 @@ static int cmd_guard_jev(const struct shell *sh, size_t argc, char **argv)
 			    iters, (long long)avg_ns);
 		return 0;
 	}
-	if (argc >= 2 && (!strcmp(argv[1], "demo") || !strcmp(argv[1], "test"))) {
+	if (argc >= 2 && !strcmp(argv[1], "demo")) {
+		return zllm_jev_demo(sh);
+	}
+	if (argc >= 2 && !strcmp(argv[1], "test")) {
 		return zllm_jev_selftest(sh);
 	}
 	if (argc < 2 || !strcmp(argv[1], "status")) {
