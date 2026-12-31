@@ -18,6 +18,8 @@ IO_SIZE = 1 << 20
 TRACE_OFFSET = 4096
 HEADER = struct.Struct("<6I2Q65s")
 PERIOD_NS = 4_000_000
+SHELL_NS = 250_000_000
+START_NS = 500_000_000
 
 
 class Native:
@@ -73,6 +75,7 @@ class Board:
         log = stack.enter_context((run / "uart.log").open("wb"))
         command = [
             str(binary),
+            "-S",
             "-object",
             "memory-backend-file,id=dram,size=2G,mem-path=ram,share=on",
             "-machine",
@@ -116,7 +119,24 @@ class Board:
             env={**os.environ, "TMPDIR": str(tmp)},
         )
         stack.callback(self._stop)
-        self._wait(1)
+        self.qmp = stack.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
+        self.qmp.settimeout(5)
+        until = time.monotonic() + 15
+        while True:
+            try:
+                self.qmp.connect(str(tmp / "qmp"))
+                break
+            except (FileNotFoundError, ConnectionRefusedError):
+                if self.proc.poll() is not None or time.monotonic() > until:
+                    raise RuntimeError(f"QMP unavailable, see {self.run / 'uart.log'}") from None
+                time.sleep(0.005)
+        self.reader = stack.enter_context(self.qmp.makefile("rb"))
+        if "QMP" not in json.loads(self.reader.readline()):
+            raise RuntimeError("No QMP greeting")
+        self.query("qmp_capabilities")
+        # Arm a virtual deadline before the first instruction, including the idle boot interval.
+        self.clocks["shell_ready_ns"] = self.advance_to(SHELL_NS)
+        self._expect(1)
         abi, _, _, _, n, hz, _, _, identifier = HEADER.unpack_from(self.mapping)
         if abi != ABI or n != frames or identifier.rstrip(b"\0").decode() != policy_id:
             raise RuntimeError("Firmware and host builds differ")
@@ -126,19 +146,10 @@ class Board:
         self.clocks["tick_ns"] = self.tick_ns
         self.clocks["boot_wall_ns"] = time.monotonic_ns() - self.started
         self.clocks["timer_hz"] = hz
-        self.qmp = stack.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
-        self.qmp.settimeout(5)
-        self.qmp.connect(str(tmp / "qmp"))
-        self.reader = stack.enter_context(self.qmp.makefile("rb"))
-        if "QMP" not in json.loads(self.reader.readline()):
-            raise RuntimeError("No QMP greeting")
-        self.query("qmp_capabilities")
         self.proc.stdin.write(b"zllm gait start\r")
         self.proc.stdin.flush()
-        self._wait(2)
-        self.query("stop")
-        # Drain shell interrupts before enabling the first actuator transaction.
-        self.origin = self.advance_to(self.clock() + 3 * PERIOD_NS)
+        self.origin = self.advance_to(START_NS)
+        self._expect(2)
         self.clocks["start_icount"] = self.query("query-replay")["icount"]
         self.clocks["virtual_start_ns"] = self.origin
         self.elapsed_ns = 0
@@ -153,12 +164,9 @@ class Board:
                 self.proc.kill()
                 self.proc.wait()
 
-    def _wait(self, state):
-        until = time.monotonic() + 20
-        while struct.unpack_from("<I", self.mapping, 4)[0] != state:
-            if self.proc.poll() is not None or time.monotonic() > until:
-                raise RuntimeError(f"Missing firmware state {state}, see {self.run / 'uart.log'}")
-            time.sleep(0.002)
+    def _expect(self, state):
+        if struct.unpack_from("<I", self.mapping, 4)[0] != state:
+            raise RuntimeError(f"Missing firmware state {state}, see {self.run / 'uart.log'}")
 
     def _read(self):
         response = json.loads(self.reader.readline())
@@ -220,7 +228,7 @@ class Board:
 
     def finish(self, count):
         if HEADER.unpack_from(self.mapping)[4] == count:
-            self._wait(3)
+            self._expect(3)
         self.clocks["virtual_stop_ns"] = self.clock()
         self.clocks["stop_icount"] = self.query("query-replay")["icount"]
         self.clocks["wall_total_ns"] = time.monotonic_ns() - self.started

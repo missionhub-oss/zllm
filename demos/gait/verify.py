@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 
 import numpy as np
-from bridge import PERIOD_NS, Native
+from bridge import PERIOD_NS, SHELL_NS, START_NS, Native
 from build import CONFIG, HERE, WORK, digest
 from evaluate import evaluate
 from sensors import DT_NS
@@ -69,6 +69,14 @@ def audit(directory, *, replay=True):
     result = json.loads((directory / "result.json").read_text())
     if result["backend"] != "qemu" or result["clocks"]["source"] != "QEMU_CLOCK_VIRTUAL":
         raise ValueError("This verifier requires a QEMU run")
+    clocks = result["clocks"]
+    if not {"-S", "-icount", "shift=4,align=off,sleep=off", "tcg,thread=single"}.issubset(
+        clocks["command"]
+    ):
+        raise ValueError("Unexpected virtual clock configuration")
+    for field, expected in (("shell_ready_ns", SHELL_NS), ("virtual_start_ns", START_NS)):
+        if not expected <= clocks[field] < expected + DT_NS:
+            raise ValueError(f"Invalid virtual start time for {field}")
     for name, checksum in result["evidence"].items():
         if digest(directory / name) != checksum:
             raise ValueError(f"Recording mismatch in {name}")
@@ -132,6 +140,11 @@ if __name__ == "__main__":
             for key in (
                 "input",
                 "command",
+                "clock_ns",
+                "response_ns",
+                "applied_ns",
+                "can_tx",
+                "report",
                 "qpos",
                 "qvel",
                 "torque",
@@ -141,4 +154,10 @@ if __name__ == "__main__":
             ):
                 if key in left:
                     np.testing.assert_array_equal(left[key], right[key], err_msg=key)
+        with (
+            np.load(args.run / "samples.npz") as left,
+            np.load(args.compare / "samples.npz") as right,
+        ):
+            for key in ("motor", "imu"):
+                np.testing.assert_array_equal(left[key], right[key], err_msg=key)
     print(f"Verified {record['control_frames']} frames for {record['policy_id']}")

@@ -49,7 +49,9 @@ flowchart LR
 
 宿主机通过共享内存交换外部设备报文、实验序号和测量记录。[总线时间模型](drive/network.c) 将四路 1 Mbit/s 经典 CAN 并行推进，每个端口按顺序收发，按每帧 135 μs 预留占用时间。该模型在帧级计算排队和到达时间，尚未逐位模拟物理收发器、动态位填充和传输错误重发。驱动板上的 ADC、编码器和电流环是 C 器件模型，尚未逐块运行真实电调固件。
 
-[同步程序](bridge.py) 从 QMP 读取 `QEMU_CLOCK_VIRTUAL`。每个控制窗口由主板虚拟定时器触发暂停，传感器和机械模型推进到该时刻，再继续运行 CPU。主机计算期间虚拟时间停止。未满一个 0.5 毫秒机械步的余量保留到下一个窗口。指令到达之前保持上一条目标。用单线程 TCG 和 `-icount shift=4,align=off,sleep=off` 复测。该指令计时模型不能预测 AX650 实板的最坏执行时间。详见 [QEMU 计时说明](https://www.qemu.org/docs/master/devel/tcg-icount.html)。
+[同步程序](bridge.py) 从 QMP 读取 `QEMU_CLOCK_VIRTUAL`。QEMU 用 `-S` 暂停启动。在第一条指令执行前设置虚拟定时器，在虚拟时间 250 毫秒处检查 Shell 并发送启动命令，在 500 毫秒处开始正式采样。实际暂停时刻以 QMP 读数为准。这样，宿主机等待进程与串口的时间不会改变控制起点。
+
+每个控制窗口由主板虚拟定时器触发暂停，传感器和机械模型推进到该时刻，再继续运行 CPU。主机计算期间虚拟时间停止。未满一个 0.5 毫秒机械步的余量保留到下一个窗口。指令到达之前保持上一条目标。用单线程 TCG 和 `-icount shift=4,align=off,sleep=off` 复测。该指令计时模型不能预测 AX650 实板的最坏执行时间。详见 [QEMU 计时说明](https://www.qemu.org/docs/master/devel/tcg-icount.html)。
 
 ## 测试和复现
 
