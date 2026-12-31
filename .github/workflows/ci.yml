@@ -345,9 +345,133 @@ jobs:
           path: workspace/build/ztest_rock_5b_plus/zephyr/zephyr.elf
           retention-days: 5
 
-  rk3588-qemu-rknpu:
-    name: RK3588 QEMU RKNPU2 Ztest (rock-5b & rock-5b-plus)
-    needs: rk3588-build
+  ax8850-build:
+    name: AX8850 Build (m5stack_ai_pyramid)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: workspace/zllm
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: workspace/zllm/west.yml
+
+      - name: Restore Zephyr SDK cache (aarch64)
+        id: cache-sdk
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/zephyr-sdk-${{ env.ZEPHYR_SDK_VERSION }}
+          key: zephyr-sdk-${{ env.ZEPHYR_SDK_VERSION }}-aarch64-v1
+
+      - name: Install Zephyr SDK (aarch64 + hosttools)
+        if: steps.cache-sdk.outputs.cache-hit != 'true'
+        run: |
+          SDK_DIR="$HOME/zephyr-sdk-${ZEPHYR_SDK_VERSION}"
+          BASE_URL="https://github.com/zephyrproject-rtos/sdk-ng/releases/download/v${ZEPHYR_SDK_VERSION}"
+          wget -q "${BASE_URL}/zephyr-sdk-${ZEPHYR_SDK_VERSION}_linux-x86_64_minimal.tar.xz"
+          tar -xf "zephyr-sdk-${ZEPHYR_SDK_VERSION}_linux-x86_64_minimal.tar.xz" -C "$HOME"
+          rm -f "zephyr-sdk-${ZEPHYR_SDK_VERSION}_linux-x86_64_minimal.tar.xz"
+          "${SDK_DIR}/setup.sh" -t aarch64-zephyr-elf -h -c
+
+      - name: Save Zephyr SDK cache (aarch64)
+        if: steps.cache-sdk.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/zephyr-sdk-${{ env.ZEPHYR_SDK_VERSION }}
+          key: zephyr-sdk-${{ env.ZEPHYR_SDK_VERSION }}-aarch64-v1
+
+      - name: Ensure host build tools and west
+        run: |
+          MISSING=()
+          command -v cmake >/dev/null 2>&1 || MISSING+=(cmake)
+          command -v ninja >/dev/null 2>&1 || MISSING+=(ninja-build)
+          command -v dtc >/dev/null 2>&1 || MISSING+=(device-tree-compiler)
+          if [ "${#MISSING[@]}" -gt 0 ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends "${MISSING[@]}"
+          fi
+          python3 -m pip install --quiet west
+
+      - name: Restore West workspace cache
+        id: cache-west
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            workspace/.west
+            workspace/zephyr
+            workspace/modules
+          key: west-zllm-${{ hashFiles('workspace/zllm/west.yml') }}-v2
+
+      - name: Fetch Zephyr via West
+        if: steps.cache-west.outputs.cache-hit != 'true'
+        working-directory: workspace
+        run: |
+          west init -l zllm
+          west update --narrow -o=--depth=1
+
+      - name: Save West workspace cache
+        if: steps.cache-west.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            workspace/.west
+            workspace/zephyr
+            workspace/modules
+          key: west-zllm-${{ hashFiles('workspace/zllm/west.yml') }}-v2
+
+      - name: Install Zephyr Python build and Twister dependencies
+        run: |
+          python3 -m pip install --quiet -r workspace/zephyr/scripts/requirements-base.txt
+          python3 -m pip install --quiet -r workspace/zephyr/scripts/requirements-build-test.txt
+          python3 -m pip install --quiet -r workspace/zephyr/scripts/requirements-run-test.txt
+
+      - name: Build AX8850 interactive shell apps (SMP + UP)
+        working-directory: workspace
+        run: |
+          export ZEPHYR_SDK_INSTALL_DIR="$HOME/zephyr-sdk-${ZEPHYR_SDK_VERSION}"
+          west build -p always -b m5stack_ai_pyramid/ax8850/smp \
+            -d build/app_m5stack_ai_pyramid_smp zllm -- \
+            -DBOARD_ROOT="$PWD/zllm" \
+            -DSOC_ROOT="$PWD/zllm" \
+            -DDTS_ROOT="$PWD/zllm"
+          west build -p always -b m5stack_ai_pyramid/ax8850 \
+            -d build/app_m5stack_ai_pyramid_up zllm -- \
+            -DBOARD_ROOT="$PWD/zllm" \
+            -DSOC_ROOT="$PWD/zllm" \
+            -DDTS_ROOT="$PWD/zllm" \
+            -DCONFIG_SMP=n \
+            -DCONFIG_MP_MAX_NUM_CPUS=1 \
+            -DCONFIG_SCHED_CPU_MASK=n \
+            -DCONFIG_SCHED_CPU_MASK_PIN_ONLY=n \
+            -DCONFIG_PM_CPU_OPS=n \
+            -DCONFIG_POWEROFF=n \
+            -DCONFIG_REBOOT=n
+
+      - name: Build AX8850 Ztest ELF (ax650x-pyramid QEMU 2 GiB overlay)
+        working-directory: workspace
+        run: |
+          export ZEPHYR_SDK_INSTALL_DIR="$HOME/zephyr-sdk-${ZEPHYR_SDK_VERSION}"
+          west build -p always -b m5stack_ai_pyramid/ax8850/smp \
+            -d build/ztest_ax8850 zllm/tests/zephyr/zllm -- \
+            -DBOARD_ROOT="$PWD/zllm" \
+            -DSOC_ROOT="$PWD/zllm" \
+            -DDTS_ROOT="$PWD/zllm" \
+            -DEXTRA_DTC_OVERLAY_FILE="$PWD/zllm/boards/overlays/m5stack_ai_pyramid/qemu-2g.overlay"
+
+      - name: Upload AX8850 Ztest ELF artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zllm-ax8850-ztest
+          path: workspace/build/ztest_ax8850/zephyr/zephyr.elf
+          retention-days: 5
+
+  soc-qemu-ztest:
+    name: QEMU SoC Ztest (rock-5b, rock-5b-plus & ax650x-pyramid)
+    needs: [rk3588-build, ax8850-build]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -357,7 +481,13 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: zllm-rk3588-ztest
-          path: artifacts
+          path: artifacts/rk3588
+
+      - name: Download AX8850 Ztest ELF artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: zllm-ax8850-ztest
+          path: artifacts/ax8850
 
       - name: Resolve processmission/qemu devel commit
         id: pm-qemu
@@ -446,7 +576,7 @@ jobs:
           python3 scripts/qemu/run_qemu_ci.py \
             --qemu "$HOME/pm-qemu-bin/qemu-system-aarch64" \
             --machine rock-5b-plus \
-            --elf artifacts/zephyr.elf \
+            --elf artifacts/rk3588/zephyr.elf \
             --expect-passed 24 \
             --require-npu
 
@@ -455,6 +585,14 @@ jobs:
           python3 scripts/qemu/run_qemu_ci.py \
             --qemu "$HOME/pm-qemu-bin/qemu-system-aarch64" \
             --machine rock-5b \
-            --elf artifacts/zephyr.elf \
+            --elf artifacts/rk3588/zephyr.elf \
             --expect-passed 24 \
             --require-npu
+
+      - name: Run 15 Ztest cases (8-core Cortex-A55 SMP + full suites) on ax650x-pyramid
+        run: |
+          python3 scripts/qemu/run_qemu_ci.py \
+            --qemu "$HOME/pm-qemu-bin/qemu-system-aarch64" \
+            --machine ax650x-pyramid \
+            --elf artifacts/ax8850/zephyr.elf \
+            --expect-passed 15

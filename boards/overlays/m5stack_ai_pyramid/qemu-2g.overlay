@@ -1,0 +1,51 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/*
+ * Overlay for processmission/qemu ax650x-pyramid (2 GiB RAM at
+ * 0x100000000..0x180000000, console on UART0 at 0x02016000):
+ *   [0x100000000, 0x110000000): Reserved for QEMU boot stub and FDT
+ *   [0x110000000, 0x140000000): LLM_ARENA (768 MiB)
+ *   [0x140000000, 0x170000000): LLM_MODEL (768 MiB)
+ *   [0x170000000, 0x178000000): Zephyr DRAM (128 MiB)
+ */
+#include <zephyr/dt-bindings/memory-attr/memory-attr-arm64.h>
+
+/delete-node/ &dram;
+/delete-node/ &llm_arena;
+/delete-node/ &llm_model;
+
+/ {
+	chosen {
+		zephyr,console = &uart0;
+		zephyr,shell-uart = &uart0;
+		zephyr,sram = &dram;
+	};
+
+	dram: memory@170000000 {
+		compatible = "mmio-sram";
+		reg = <0x1 0x70000000 0x0 DT_SIZE_M(128)>;
+		device_type = "memory";
+	};
+
+	llm_arena: memory@110000000 {
+		compatible = "zephyr,memory-region";
+		reg = <0x1 0x10000000 0x0 0x30000000>;
+		zephyr,memory-region = "LLM_ARENA";
+		zephyr,memory-attr = <DT_MEM_ARM64_MMU_NORMAL>;
+	};
+
+	llm_model: memory@140000000 {
+		compatible = "zephyr,memory-region";
+		reg = <0x1 0x40000000 0x0 0x30000000>;
+		zephyr,memory-region = "LLM_MODEL";
+		zephyr,memory-attr = <DT_MEM_ARM64_MMU_NORMAL>;
+	};
+};
+
+&uart0 {
+	current-speed = <115200>;
+	status = "okay";
+};
+
+&uart1 {
+	status = "disabled";
+};

@@ -80,3 +80,20 @@ AX8850 物理内存位于 `[0x100000000, 0x300000000)`（8 GiB），需开启 `C
 - **端侧 Mini-GPT 训练（`zllm train`）**：40 步纯 CPU 训练 loss 由 `4.1029` 降至 `2.8104`（val `4.0925` → `2.8786`，**2674.6 tok/s**），plain 与 80×24 Braille TUI 均正常渲染
 - **零浮点 JEV1 与 Kernel Surgeon（`zllm guard`）**：JEV1 零浮点自检通过，10,000 次评估平均 **18.1 us/eval**；Surgeon `udf`/`div0`/`spinlock` 策略门控均符合预期
 - **Tiny-C 沙盒与自愈（`zllm app`）**：`sysmon`/`cube3d`/`arkanoid` 渲染、主题切换、`fault_div0`/`fault_oob`/`fault_loop` 故障捕获与热修复、`app tool` JSON 调度全部通过
+
+## 5. QEMU 仿真与 CI 验证
+
+[`processmission/qemu`](https://github.com/processmission/qemu)（`devel` 分支）提供 `ax650x-pyramid` 机型（8 × Cortex-A55、GIC-400、PSCI SMC、24 MHz 定时器、UART0 `0x02016000`、固定 2 GiB RAM `[0x100000000, 0x180000000)`）。通过 [boards/overlays/m5stack_ai_pyramid/qemu-2g.overlay](../boards/overlays/m5stack_ai_pyramid/qemu-2g.overlay) 将控制台切换至 `uart0` 并把内存布局收紧至 2 GiB 范围内即可直接运行 Ztest 与交互固件：
+
+```bash
+west build -p always -b m5stack_ai_pyramid/ax8850/smp \
+  -s zllm/tests/zephyr/zllm -d build/ztest_ax8850 -- \
+  -DBOARD_ROOT="$PWD/zllm" -DSOC_ROOT="$PWD/zllm" -DDTS_ROOT="$PWD/zllm" \
+  -DEXTRA_DTC_OVERLAY_FILE="$PWD/zllm/boards/overlays/m5stack_ai_pyramid/qemu-2g.overlay"
+
+python3 zllm/scripts/qemu/run_qemu_ci.py \
+  --qemu /path/to/qemu-system-aarch64 \
+  --machine ax650x-pyramid \
+  --elf build/ztest_ax8850/zephyr/zephyr.elf \
+  --expect-passed 15
+```

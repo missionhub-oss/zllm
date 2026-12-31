@@ -82,6 +82,19 @@ def build_qemu_cmd(
             "-monitor", "none",
             "-no-reboot",
         ]
+    if machine == "ax650x-pyramid":
+        return [
+            qemu_bin,
+            "-machine", "ax650x-pyramid",
+            "-accel", "tcg,thread=multi",
+            "-cpu", "cortex-a55",
+            "-smp", "8",
+            "-m", "2G",
+            "-kernel", str(elf),
+            "-nographic",
+            "-monitor", "none",
+            "-no-reboot",
+        ]
     if machine == "virt":
         cpu = "host" if accel == "hvf" else "cortex-a76"
         return [
@@ -149,7 +162,11 @@ def verify_output(
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run zllm Zephyr Ztest suites in QEMU")
     parser.add_argument("--qemu", required=True, help="Path to qemu-system-aarch64")
-    parser.add_argument("--machine", required=True, choices=("rock-5b-plus", "rock-5b", "virt"))
+    parser.add_argument(
+        "--machine",
+        required=True,
+        choices=("rock-5b-plus", "rock-5b", "ax650x-pyramid", "virt"),
+    )
     parser.add_argument("--elf", required=True, type=Path, help="Path to zephyr.elf")
     parser.add_argument("--timeout", type=int, default=180)
     parser.add_argument("--expect-passed", type=int, default=15)
