@@ -2,6 +2,8 @@
 #ifndef AXNPU_VM_H
 #define AXNPU_VM_H
 
+#include "zllm_axnpu_prof.h"
+
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -11,6 +13,7 @@ struct axnpu_status {
 	uint32_t vm_state;
 	uint32_t model_bytes;
 	uint32_t history_count;
+	uint32_t prof_mode;
 	bool online;
 	bool verify;
 	int last_error;
@@ -42,6 +45,10 @@ struct axnpu_model_meta {
 
 int axnpu_vm_start(bool reset);
 int axnpu_vm_ping(void);
+int axnpu_vm_prof_ctl(uint32_t mode);
+int axnpu_vm_prof_summary(void);
+int axnpu_vm_prof_layers(void);
+int axnpu_vm_prof_dump(void);
 void axnpu_vm_status(struct axnpu_status *status);
 bool axnpu_vm_has_zaxb(void);
 void axnpu_vm_meta(struct axnpu_model_meta *meta);

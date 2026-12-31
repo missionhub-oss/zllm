@@ -10,6 +10,7 @@
 #define ZLLM_NPU_RPC_ABI_MAJOR    1U
 #define ZLLM_NPU_RPC_ABI_MINOR    1U
 #define ZLLM_NPU_RPC_WINDOW_SIZE  (64U * 1024U * 1024U)
+#define ZLLM_NPU_RPC_PROF_OFFSET  0x03c00000U
 #define ZLLM_NPU_RPC_CACHE_LINE   64U
 #define ZLLM_NPU_RPC_RING_SIZE    256U
 #define ZLLM_NPU_RPC_HOST_PEER    UINT16_C(0xffff)
@@ -47,6 +48,7 @@ enum zllm_npu_rpc_command {
 	ZLLM_NPU_RPC_MODEL_INFO = 16,
 	ZLLM_NPU_RPC_SAMPLE_CFG = 17,
 	ZLLM_NPU_RPC_VISION_ENCODE = 18,
+	ZLLM_NPU_RPC_PROF_CTL = 19, /* arg0 selects off, events, PMU or reset */
 };
 
 struct zllm_npu_rpc_sample_cfg {
@@ -142,7 +144,7 @@ static inline uint64_t zllm_npu_rpc_reset(struct zllm_npu_rpc_header *header,
 static inline int zllm_npu_rpc_payload_valid(int tx, uint32_t offset, uint32_t size)
 {
 	uint32_t begin = tx ? ZLLM_NPU_RPC_TX_BEGIN : ZLLM_NPU_RPC_RX_BEGIN;
-	uint32_t end = tx ? ZLLM_NPU_RPC_RX_BEGIN : ZLLM_NPU_RPC_WINDOW_SIZE;
+	uint32_t end = tx ? ZLLM_NPU_RPC_RX_BEGIN : ZLLM_NPU_RPC_PROF_OFFSET;
 
 	return size == 0U ? offset == 0U :
 		offset >= begin && offset < end && size <= end - offset;

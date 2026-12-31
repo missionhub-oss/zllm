@@ -12,7 +12,265 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <linux/perf_event.h>
+#include <sys/ioctl.h>
+#include <sys/syscall.h>
+#endif
+
+struct profiler {
+	struct axnpu_prof_vm1 *ring;
+	uint32_t mode, step;
+	uint64_t npu_irqs, ipc_irqs;
+	bool opened;
+	int fd[4];
+	uint64_t before[4];
+};
+
+static inline uint64_t prof_tick(void)
+{
+#ifdef __aarch64__
+	uint64_t tick;
+
+	__asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(tick) :: "memory");
+	return tick;
+#else
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000000U * AXNPU_PROF_TICKS_PER_US +
+	       (uint64_t)ts.tv_nsec * AXNPU_PROF_TICKS_PER_US / 1000U;
+#endif
+}
+
+static inline void prof_event(struct profiler *p, uint64_t start, uint64_t end,
+			      uint8_t track, uint8_t op, uint16_t layer,
+			      uint32_t aux0, uint64_t aux1)
+{
+	struct axnpu_prof_event e = { start, end, track, op, layer, aux0, aux1 };
+
+	axnpu_prof_write(&p->ring->header, p->ring->events, AXNPU_PROF_VM1_COUNT, e);
+}
+
+static uint64_t read_digits(const char **cursor)
+{
+	uint64_t value = 0;
+
+	while (isspace((unsigned char)**cursor)) {
+		(*cursor)++;
+	}
+	while (isdigit((unsigned char)**cursor)) {
+		value = value * 10U + (unsigned int)(**cursor - '0');
+		(*cursor)++;
+	}
+	return value;
+}
+
+static void set_npu_monitor(bool enable)
+{
+	FILE *fp = fopen("/proc/ax_proc/npu/monitor_enable", "w");
+
+	if (fp) {
+		fputs(enable ? "1\n" : "0\n", fp);
+		fclose(fp);
+	}
+}
+
+static bool read_npu_freq_x10(uint32_t *out_x10)
+{
+	FILE *fp = fopen("/proc/ax_proc/npu/clk", "r");
+	char line[256];
+
+	if (!fp) {
+		return false;
+	}
+	bool found = false;
+
+	while (fgets(line, sizeof(line), fp)) {
+		const char *p = line;
+
+		while (*p && !isdigit((unsigned char)*p)) {
+			p++;
+		}
+		if (!*p) {
+			continue;
+		}
+		uint64_t val = read_digits(&p);
+
+		if (val >= 10000000ULL) {
+			*out_x10 = (uint32_t)(val / 100000ULL);
+			found = true;
+			break;
+		}
+		if (val >= 100ULL && val <= 4000ULL) {
+			*out_x10 = (uint32_t)(val * 10ULL);
+			found = true;
+			break;
+		}
+	}
+	fclose(fp);
+	return found;
+}
+
+static bool read_npu_util_x10(uint32_t *out_x10)
+{
+	static const char *const paths[] = {
+		"/proc/ax_proc/npu/top",
+		"/proc/ax_proc/npu/top_detail",
+	};
+
+	for (unsigned int i = 0; i < 2U; i++) {
+		FILE *fp = fopen(paths[i], "r");
+		char line[256];
+
+		if (!fp) {
+			continue;
+		}
+		while (fgets(line, sizeof(line), fp)) {
+			const char *pct = strchr(line, '%');
+
+			if (!pct) {
+				continue;
+			}
+			const char *p = pct;
+
+			while (p > line && (isdigit((unsigned char)p[-1]) || p[-1] == '.')) {
+				p--;
+			}
+			if (p == pct) {
+				continue;
+			}
+			uint64_t whole = read_digits(&p);
+			uint64_t frac = 0;
+
+			if (*p == '.' && isdigit((unsigned char)p[1])) {
+				frac = (uint64_t)(p[1] - '0');
+			}
+			if (whole <= 100ULL) {
+				uint32_t x10 = (uint32_t)(whole * 10ULL + frac);
+
+				*out_x10 = x10 > 1000U ? 1000U : x10;
+				fclose(fp);
+				return true;
+			}
+		}
+		fclose(fp);
+	}
+	return false;
+}
+
+static uint32_t read_cmm_kib(uint32_t fallback)
+{
+	FILE *fp = fopen("/proc/ax_proc/mem_cmm_info", "r");
+	char line[256];
+
+	if (!fp) {
+		return fallback;
+	}
+	while (fgets(line, sizeof(line), fp)) {
+		const char *used = strstr(line, "used=");
+
+		if (used) {
+			used += 5;
+			fallback = (uint32_t)read_digits(&used);
+			break;
+		}
+	}
+	fclose(fp);
+	return fallback;
+}
+
+static void read_irqs(struct profiler *p, struct axnpu_prof_hw_snap *snap)
+{
+	FILE *fp = fopen("/proc/interrupts", "r");
+	char line[512];
+	uint64_t npu = 0, ipc = 0;
+
+	if (!fp) {
+		return;
+	}
+	while (fgets(line, sizeof(line), fp)) {
+		const char *q = strchr(line, ':');
+		uint64_t count = 0;
+
+		if (!q) {
+			continue;
+		}
+		q++;
+		do {
+			count += read_digits(&q);
+			while (isspace((unsigned char)*q)) {
+				q++;
+			}
+		} while (isdigit((unsigned char)*q));
+		if (strcasestr(q, "ivshmem")) {
+			ipc += count;
+		} else if (strcasestr(q, "npu") && !strcasestr(q, "input")) {
+			npu += count;
+		}
+	}
+	fclose(fp);
+	if (snap) {
+		snap->npu_irqs = npu >= p->npu_irqs ? npu - p->npu_irqs : 0;
+		snap->ipc_irqs = ipc >= p->ipc_irqs ? ipc - p->ipc_irqs : 0;
+	}
+	p->npu_irqs = npu;
+	p->ipc_irqs = ipc;
+}
+
+static void prof_counters(struct profiler *p, bool enable)
+{
+#ifdef __linux__
+	static const uint64_t config[] = {
+		PERF_COUNT_HW_CPU_CYCLES, PERF_COUNT_HW_INSTRUCTIONS,
+		PERF_COUNT_HW_CACHE_L1D | (PERF_COUNT_HW_CACHE_OP_READ << 8) |
+			(PERF_COUNT_HW_CACHE_RESULT_MISS << 16),
+		PERF_COUNT_HW_CACHE_MISSES,
+	};
+
+	if (!enable && !p->opened) {
+		return;
+	}
+	for (unsigned int i = 0; i < 4; i++) {
+		if (!p->opened) {
+			struct perf_event_attr attr = {
+				.size = sizeof(attr), .config = config[i],
+				.type = i == 2 ? PERF_TYPE_HW_CACHE : PERF_TYPE_HARDWARE,
+				.disabled = 1, .exclude_kernel = 1, .exclude_hv = 1,
+			};
+
+			p->fd[i] = syscall(SYS_perf_event_open, &attr, 0, -1, -1,
+					   PERF_FLAG_FD_CLOEXEC);
+		}
+		if (p->fd[i] >= 0) {
+			ioctl(p->fd[i], enable ? PERF_EVENT_IOC_ENABLE : PERF_EVENT_IOC_DISABLE, 0);
+		}
+	}
+	p->opened = true;
+#else
+	(void)p;
+	(void)enable;
+#endif
+}
+
+static uint64_t prof_counter(const struct profiler *p, unsigned int i)
+{
+	uint64_t value;
+
+	return p->opened && p->fd[i] >= 0 && read(p->fd[i], &value, sizeof(value)) == sizeof(value)
+	       ? value : 0;
+}
+
+static void prof_close(struct profiler *p)
+{
+	for (unsigned int i = 0; p->opened && i < 4; i++) {
+		if (p->fd[i] >= 0) {
+			close(p->fd[i]);
+		}
+	}
+}
 
 #ifdef HAVE_AX_ENGINE
 #include <ax_engine_api.h>
@@ -21,6 +279,8 @@
 #define BF16_NEG_INF UINT16_C(0xc780) /* -65536.0f in IEEE-754 bfloat16 */
 #define MAX_GROUPS   32U
 #define MAX_HISTORY  4096U
+
+_Static_assert(ZAXB_MAX_LAYERS <= AXNPU_PROF_MAX_LAYERS, "model metadata capacity");
 
 static inline float bf16_to_f32(uint16_t b)
 {
@@ -233,6 +493,7 @@ struct cmm_buf {
 
 struct group_desc {
 	uint32_t gid;
+	uint64_t io_bytes;
 	uint32_t n_inputs;
 	uint32_t n_outputs;
 	int      in_input;
@@ -267,6 +528,7 @@ struct layer_slot {
 };
 
 struct ax_llm_runtime {
+	struct profiler prof;
 	void *math_lib, *sys_lib, *eng_lib;
 	bool  sys_ready, eng_ready;
 	SYS_FNS(DECL_FN)
@@ -337,6 +599,19 @@ struct ax_llm_runtime {
 
 	struct sampler_state sampler;
 };
+
+static inline uint64_t prof_start(const struct ax_llm_runtime *rt)
+{
+	return rt->prof.mode ? prof_tick() : 0;
+}
+
+static inline void prof_finish(struct ax_llm_runtime *rt, uint64_t start, uint8_t track,
+			       uint8_t op, uint16_t layer, uint32_t aux0, uint64_t bytes)
+{
+	if (rt->prof.mode) {
+		prof_event(&rt->prof, start, prof_tick(), track, op, layer, aux0, bytes);
+	}
+}
 
 static int cmm_alloc(struct ax_llm_runtime *rt, struct cmm_buf *b, size_t size, bool cached)
 {
@@ -422,6 +697,7 @@ static int introspect_layer(struct ax_llm_runtime *rt, struct layer_slot *slot)
 
 		memset(gd, 0, sizeof(*gd));
 		gd->gid = g;
+		gd->io_bytes = 0;
 		gd->in_input = gd->in_indices = gd->in_mask = gd->in_k_cache = gd->in_v_cache = -1;
 		gd->out_output = gd->out_k_cache = gd->out_v_cache = -1;
 
@@ -436,6 +712,7 @@ static int introspect_layer(struct ax_llm_runtime *rt, struct layer_slot *slot)
 
 			if (i < 8U) {
 				gd->in_sizes[i] = io->pInputs[i].nSize;
+				gd->io_bytes += gd->in_sizes[i];
 			}
 			if (name_eq(nm, "input")) {
 				gd->in_input = (int)i;
@@ -459,6 +736,7 @@ static int introspect_layer(struct ax_llm_runtime *rt, struct layer_slot *slot)
 
 			if (i < 8U) {
 				gd->out_sizes[i] = io->pOutputs[i].nSize;
+				gd->io_bytes += gd->out_sizes[i];
 			}
 			if (name_eq(nm, "output")) {
 				gd->out_output = (int)i;
@@ -556,6 +834,9 @@ static int instantiate_layer(struct ax_llm_runtime *rt, uint32_t idx,
 	if (idx + 1U > rt->n_layers) {
 		rt->n_layers = idx + 1U;
 	}
+	if (rt->prof.ring) {
+		rt->prof.ring->meta.layer_bytes[idx] = (uint32_t)size;
+	}
 	return 0;
 }
 
@@ -611,6 +892,9 @@ static int instantiate_post(struct ax_llm_runtime *rt, const void *data, size_t 
 		cmm_free(rt, &rt->post_in);
 		cmm_free(rt, &rt->post_out);
 		return -ENOMEM;
+	}
+	if (rt->prof.ring) {
+		rt->prof.ring->meta.post_bytes = (uint32_t)size;
 	}
 	return 0;
 }
@@ -830,7 +1114,12 @@ static int run_layer_group(struct ax_llm_runtime *rt, struct layer_slot *slot,
 		.pInputs = in_b, .nInputSize = gd->n_inputs,
 		.pOutputs = out_b, .nOutputSize = gd->n_outputs,
 	};
-	if (rt->AX_ENGINE_RunGroupIOSync(slot->handle, slot->ctx, gd->gid, &io) != 0) {
+	uint16_t layer = (uint16_t)(slot - rt->layers);
+	uint64_t t = prof_start(rt);
+	int rc = rt->AX_ENGINE_RunGroupIOSync(slot->handle, slot->ctx, gd->gid, &io);
+
+	prof_finish(rt, t, AX_TRACK_AX_NPU, AX_OP_NPU_LAYER, layer, gd->gid, gd->io_bytes);
+	if (rc != 0) {
 		return -EIO;
 	}
 
@@ -841,12 +1130,18 @@ static int run_layer_group(struct ax_llm_runtime *rt, struct layer_slot *slot,
 	if (kv_byte_off + kv_slice_bytes > slot->k_cache.size) {
 		return -ENOSPC;
 	}
+	t = prof_start(rt);
 	cmm_inv(rt, &rt->k_out_buf, 0, kv_slice_bytes);
 	cmm_inv(rt, &rt->v_out_buf, 0, kv_slice_bytes);
+	prof_finish(rt, t, AX_TRACK_CMM_DMA, AX_OP_CMM_INV, layer, gd->gid, 2 * kv_slice_bytes);
+	t = prof_start(rt);
 	memcpy((uint8_t *)slot->k_cache.vir + kv_byte_off, rt->k_out_buf.vir, kv_slice_bytes);
 	memcpy((uint8_t *)slot->v_cache.vir + kv_byte_off, rt->v_out_buf.vir, kv_slice_bytes);
+	prof_finish(rt, t, AX_TRACK_VM1_CPU, AX_OP_KV_COPY, layer, gd->gid, 2 * kv_slice_bytes);
+	t = prof_start(rt);
 	cmm_flush(rt, &slot->k_cache, kv_byte_off, kv_slice_bytes);
 	cmm_flush(rt, &slot->v_cache, kv_byte_off, kv_slice_bytes);
+	prof_finish(rt, t, AX_TRACK_CMM_DMA, AX_OP_CMM_FLUSH, layer, gd->gid, 2 * kv_slice_bytes);
 	return 0;
 }
 
@@ -855,10 +1150,14 @@ static int run_post_and_sample(struct ax_llm_runtime *rt, const struct cmm_buf *
 {
 	size_t row_bytes = (size_t)rt->hidden_size * sizeof(uint16_t);
 	size_t row_off = (size_t)token_row * row_bytes;
+	uint64_t t = prof_start(rt);
 
 	cmm_inv(rt, last_hidden, row_off, row_bytes);
+	prof_finish(rt, t, AX_TRACK_CMM_DMA, AX_OP_CMM_INV, AXNPU_PROF_NO_LAYER, 0, row_bytes);
 	memcpy(rt->post_in.vir, (const uint8_t *)last_hidden->vir + row_off, row_bytes);
+	t = prof_start(rt);
 	cmm_flush(rt, &rt->post_in, 0, row_bytes);
+	prof_finish(rt, t, AX_TRACK_CMM_DMA, AX_OP_CMM_FLUSH, AXNPU_PROF_NO_LAYER, 0, row_bytes);
 	AX_ENGINE_IO_BUFFER_T in_b = {
 		.phyAddr = rt->post_in.phy,
 		.pVirAddr = rt->post_in.vir,
@@ -874,12 +1173,23 @@ static int run_post_and_sample(struct ax_llm_runtime *rt, const struct cmm_buf *
 		.pOutputs = &out_b, .nOutputSize = 1,
 	};
 
-	if (rt->AX_ENGINE_RunSync(rt->post_handle, &io) != 0) {
+	t = prof_start(rt);
+	int rc = rt->AX_ENGINE_RunSync(rt->post_handle, &io);
+
+	prof_finish(rt, t, AX_TRACK_AX_NPU, AX_OP_NPU_POST, AXNPU_PROF_NO_LAYER, 0,
+		    rt->post_in.size + rt->post_out.size);
+	if (rc != 0) {
 		return -EIO;
 	}
+	t = prof_start(rt);
 	cmm_inv(rt, &rt->post_out, 0, rt->post_out.size);
+	prof_finish(rt, t, AX_TRACK_CMM_DMA, AX_OP_CMM_INV, AXNPU_PROF_NO_LAYER, 0,
+		    rt->post_out.size);
+	t = prof_start(rt);
 	uint32_t tok = sample_logits_bf16_or_f32(rt->post_out.vir, rt->post_out_bf16,
 						 rt->vocab_size, &rt->sampler);
+	prof_finish(rt, t, AX_TRACK_VM1_CPU, AX_OP_SAMPLE_LOGITS, AXNPU_PROF_NO_LAYER,
+		    rt->vocab_size, rt->post_out.size);
 	if (rt->sampler.hist_len < MAX_HISTORY) {
 		rt->sampler.history[rt->sampler.hist_len++] = tok;
 	}
@@ -903,6 +1213,9 @@ void ax_llm_unload(struct ax_llm_runtime *rt)
 {
 	if (!rt) {
 		return;
+	}
+	if (rt->prof.ring) {
+		rt->prof.ring->meta = (struct axnpu_prof_meta){0};
 	}
 	if (rt->single_handle && rt->eng_ready) {
 		(void)rt->AX_ENGINE_DestroyHandle(rt->single_handle);
@@ -1010,6 +1323,7 @@ void ax_llm_destroy(struct ax_llm_runtime *rt)
 		return;
 	}
 	ax_llm_close_hw(rt);
+	prof_close(&rt->prof);
 	free(rt);
 }
 
@@ -1208,6 +1522,14 @@ int ax_llm_commit_multi(struct ax_llm_runtime *rt)
 	}
 	rt->loaded = true;
 	rt->multi_layer = true;
+	if (rt->prof.ring) {
+		struct axnpu_prof_meta *meta = &rt->prof.ring->meta;
+
+		meta->n_layers = rt->n_layers;
+		meta->hidden_size = rt->hidden_size;
+		meta->kv_dim = rt->layers[0].kv_dim;
+		meta->vocab_size = rt->vocab_size;
+	}
 	ax_llm_kv_reset(rt);
 	return 0;
 }
@@ -1481,37 +1803,12 @@ int ax_llm_get_info(const struct ax_llm_runtime *rt, struct ax_llm_info *out)
 		cmm += rt->layers[m].cmm_bytes + rt->layers[m].k_cache.size +
 		       rt->layers[m].v_cache.size;
 	}
-	uint32_t cmm_kib = (uint32_t)(cmm / 1024ULL);
-	FILE *fp = fopen("/proc/ax_proc/mem_cmm_info", "r");
-
-	if (fp) {
-		char line[256];
-
-		while (fgets(line, sizeof(line), fp)) {
-			const char *u = strstr(line, "used=");
-
-			if (u) {
-				const char *q = u + 5;
-				uint32_t val = 0;
-
-				while (isdigit((unsigned char)*q)) {
-					val = val * 10U + (uint32_t)(*q - '0');
-					q++;
-				}
-				if (val > 0U) {
-					cmm_kib = val;
-					break;
-				}
-			}
-		}
-		fclose(fp);
-	}
 	out->n_layers = rt->n_layers;
 	out->prefill_chunk = rt->prefill_chunk;
 	out->max_kv_len = rt->max_kv_len;
 	out->hidden_size = rt->hidden_size;
 	out->vocab_size = rt->vocab_size;
-	out->cmm_used_kib = cmm_kib;
+	out->cmm_used_kib = read_cmm_kib((uint32_t)(cmm / 1024ULL));
 	out->has_vision = (rt->vision_handle != NULL);
 	out->multi_layer = rt->multi_layer;
 	return 0;
@@ -1536,16 +1833,38 @@ static int run_single_step(struct ax_llm_runtime *rt, const uint32_t *tokens, ui
 	if (rt->single_io.nInputSize == 2) {
 		memcpy(rt->single_in[1].pVirAddr, &rt->single_count, sizeof(rt->single_count));
 	}
-	if (rt->AX_ENGINE_RunSync(rt->single_handle, &rt->single_io) != 0) {
+	uint64_t t = prof_start(rt);
+	int rc = rt->AX_ENGINE_RunSync(rt->single_handle, &rt->single_io);
+
+	prof_finish(rt, t, AX_TRACK_AX_NPU, AX_OP_NPU_LAYER, 0, 0,
+		    (uint64_t)rt->single_in[0].nSize + rt->single_in[1].nSize + rt->single_out.nSize);
+	if (rc != 0) {
 		return -EIO;
 	}
 	if (rt->single_logits) {
+		t = prof_start(rt);
 		*next_token = sample_logits_bf16_or_f32(rt->single_out.pVirAddr, false,
 							rt->vocab_size, &rt->sampler);
+		prof_finish(rt, t, AX_TRACK_VM1_CPU, AX_OP_SAMPLE_LOGITS, AXNPU_PROF_NO_LAYER,
+			    rt->vocab_size, rt->single_out.nSize);
 	} else {
 		memcpy(next_token, rt->single_out.pVirAddr, sizeof(*next_token));
 	}
 	return 0;
+}
+
+static void finish_mask(struct ax_llm_runtime *rt, uint64_t start, const struct group_desc *gd,
+			uint32_t rows, size_t mask_bytes)
+{
+	size_t idx_bytes = (size_t)rows * gd->idx_elem_sz;
+
+	prof_finish(rt, start, AX_TRACK_VM1_CPU, AX_OP_MASK_IDX_PREP, AXNPU_PROF_NO_LAYER,
+		    gd->gid, idx_bytes + mask_bytes);
+	start = prof_start(rt);
+	cmm_flush(rt, &rt->indices_buf, 0, idx_bytes);
+	cmm_flush(rt, &rt->mask_buf, 0, mask_bytes);
+	prof_finish(rt, start, AX_TRACK_CMM_DMA, AX_OP_CMM_FLUSH, AXNPU_PROF_NO_LAYER,
+		    gd->gid, idx_bytes + mask_bytes);
 }
 
 static int decode_one_multi(struct ax_llm_runtime *rt, uint32_t token,
@@ -1560,16 +1879,19 @@ static int decode_one_multi(struct ax_llm_runtime *rt, uint32_t token,
 		return -ENOSPC;
 	}
 	size_t row_bytes = (size_t)rt->hidden_size * sizeof(uint16_t);
+	uint64_t t = prof_start(rt);
 
 	embed_lookup_bf16(rt, token, (uint16_t *)rt->hidden_a.vir);
+	prof_finish(rt, t, AX_TRACK_VM1_CPU, AX_OP_EMBED_LOOKUP, AXNPU_PROF_NO_LAYER, 1, row_bytes);
+	t = prof_start(rt);
 	cmm_flush(rt, &rt->hidden_a, 0, row_bytes);
+	prof_finish(rt, t, AX_TRACK_CMM_DMA, AX_OP_CMM_FLUSH, AXNPU_PROF_NO_LAYER, 0, row_bytes);
 
+	t = prof_start(rt);
 	if (gd0->idx_elem_sz == 2U) {
 		((uint16_t *)rt->indices_buf.vir)[0] = (uint16_t)rt->kv_pos;
-		cmm_flush(rt, &rt->indices_buf, 0, sizeof(uint16_t));
 	} else {
 		((uint32_t *)rt->indices_buf.vir)[0] = rt->kv_pos;
-		cmm_flush(rt, &rt->indices_buf, 0, sizeof(uint32_t));
 	}
 
 	uint16_t *mask = (uint16_t *)rt->mask_buf.vir;
@@ -1584,7 +1906,7 @@ static int decode_one_multi(struct ax_llm_runtime *rt, uint32_t token,
 		mask[i] = 0;
 	}
 	mask[elems - 1U] = 0;
-	cmm_flush(rt, &rt->mask_buf, 0, elems * sizeof(uint16_t));
+	finish_mask(rt, t, gd0, 1U, elems * sizeof(uint16_t));
 
 	const struct cmm_buf *cur_in = &rt->hidden_a;
 	const struct cmm_buf *cur_out = &rt->hidden_b;
@@ -1658,6 +1980,7 @@ int ax_llm_prefill(struct ax_llm_runtime *rt, const uint32_t *tokens, uint32_t c
 		uint32_t kv_hist = gd0->kv_cap;
 		size_t hid_bytes = (size_t)p * rt->hidden_size * sizeof(uint16_t);
 		uint16_t *emb = (uint16_t *)rt->hidden_a.vir;
+		uint64_t t = prof_start(rt);
 
 		memset(emb, 0, hid_bytes);
 		for (uint32_t i = 0; i < chunk; i++) {
@@ -1670,8 +1993,14 @@ int ax_llm_prefill(struct ax_llm_runtime *rt, const uint32_t *tokens, uint32_t c
 			       (size_t)rt->vision_tokens * rt->hidden_size * sizeof(uint16_t));
 			rt->vision_ready = false;
 		}
+		prof_finish(rt, t, AX_TRACK_VM1_CPU, AX_OP_EMBED_LOOKUP, AXNPU_PROF_NO_LAYER,
+			    chunk, hid_bytes);
+		t = prof_start(rt);
 		cmm_flush(rt, &rt->hidden_a, 0, hid_bytes);
+		prof_finish(rt, t, AX_TRACK_CMM_DMA, AX_OP_CMM_FLUSH, AXNPU_PROF_NO_LAYER,
+			    0, hid_bytes);
 
+		t = prof_start(rt);
 		if (gd0->idx_elem_sz == 2U) {
 			uint16_t *idxp = (uint16_t *)rt->indices_buf.vir;
 
@@ -1679,7 +2008,6 @@ int ax_llm_prefill(struct ax_llm_runtime *rt, const uint32_t *tokens, uint32_t c
 			for (uint32_t i = 0; i < chunk; i++) {
 				idxp[i] = (uint16_t)(rt->kv_pos + i);
 			}
-			cmm_flush(rt, &rt->indices_buf, 0, p * sizeof(uint16_t));
 		} else {
 			uint32_t *idxp = (uint32_t *)rt->indices_buf.vir;
 
@@ -1687,7 +2015,6 @@ int ax_llm_prefill(struct ax_llm_runtime *rt, const uint32_t *tokens, uint32_t c
 			for (uint32_t i = 0; i < chunk; i++) {
 				idxp[i] = rt->kv_pos + i;
 			}
-			cmm_flush(rt, &rt->indices_buf, 0, p * sizeof(uint32_t));
 		}
 
 		uint32_t cols = kv_hist + p;
@@ -1706,7 +2033,7 @@ int ax_llm_prefill(struct ax_llm_runtime *rt, const uint32_t *tokens, uint32_t c
 				row[kv_hist + j] = 0;
 			}
 		}
-		cmm_flush(rt, &rt->mask_buf, 0, (size_t)p * cols * sizeof(uint16_t));
+		finish_mask(rt, t, gd0, p, (size_t)p * cols * sizeof(uint16_t));
 
 		const struct cmm_buf *cur_in = &rt->hidden_a;
 		const struct cmm_buf *cur_out = &rt->hidden_b;
@@ -1788,7 +2115,7 @@ int ax_llm_vision_encode(struct ax_llm_runtime *rt, const void *data, size_t siz
 #else /* Host / non-AX build stub for rpc-verify mode */
 
 struct ax_llm_runtime {
-	int unused;
+	struct profiler prof;
 };
 
 struct ax_llm_runtime *ax_llm_create(void)
@@ -1798,6 +2125,9 @@ struct ax_llm_runtime *ax_llm_create(void)
 
 void ax_llm_destroy(struct ax_llm_runtime *rt)
 {
+	if (rt) {
+		prof_close(&rt->prof);
+	}
 	free(rt);
 }
 
@@ -1904,3 +2234,100 @@ int ax_llm_vision_encode(struct ax_llm_runtime *rt, const void *d, size_t s, uin
 }
 
 #endif
+
+int ax_llm_set_prof_ring(struct ax_llm_runtime *rt, void *ptr, size_t size)
+{
+	if (!rt || !ptr || size < sizeof(struct axnpu_prof_vm1) ||
+	    (uintptr_t)ptr % _Alignof(struct axnpu_prof_vm1)) {
+		return -EINVAL;
+	}
+	struct profiler *p = &rt->prof;
+
+	prof_counters(p, false);
+	p->ring = ptr;
+	p->mode = AX_PROF_OFF;
+	p->step = 0;
+	p->ring->meta = (struct axnpu_prof_meta){0};
+	axnpu_prof_reset(&p->ring->header, p->mode);
+	return 0;
+}
+
+int ax_llm_prof_ctl(struct ax_llm_runtime *rt, uint64_t mode)
+{
+	if (!rt || !rt->prof.ring || mode > AX_PROF_RESET) {
+		return -EINVAL;
+	}
+	struct profiler *p = &rt->prof;
+
+	if (mode == AX_PROF_RESET) {
+		p->step = 0;
+		axnpu_prof_reset(&p->ring->header, p->mode);
+	} else {
+		prof_counters(p, mode == AX_PROF_PMU);
+		set_npu_monitor(mode == AX_PROF_PMU);
+		p->mode = p->ring->header.mode = (uint32_t)mode;
+	}
+	if (p->mode == AX_PROF_PMU) {
+		read_irqs(p, NULL);
+	}
+	return 0;
+}
+
+void ax_llm_prof_step_begin(struct ax_llm_runtime *rt, uint32_t tokens, uint64_t request)
+{
+	struct profiler *p = &rt->prof;
+
+	if (!p->mode) {
+		return;
+	}
+	uint64_t tick = prof_tick();
+
+	prof_event(p, tick, tick, AX_TRACK_IPC, AX_OP_RPC_VM1_WAKE, AXNPU_PROF_NO_LAYER,
+		   tokens, request);
+	if (p->mode == AX_PROF_PMU) {
+		for (unsigned int i = 0; i < 4; i++) {
+			p->before[i] = prof_counter(p, i);
+		}
+	}
+	tick = prof_tick();
+	prof_event(p, tick, tick, AX_TRACK_VM1_CPU, AX_OP_STEP_BEGIN, AXNPU_PROF_NO_LAYER,
+		   p->step, tokens);
+}
+
+void ax_llm_prof_step_end(struct ax_llm_runtime *rt, uint32_t tokens)
+{
+	struct profiler *p = &rt->prof;
+
+	if (!p->mode) {
+		return;
+	}
+	uint64_t tick = prof_tick();
+
+	prof_event(p, tick, tick, AX_TRACK_VM1_CPU, AX_OP_STEP_END, AXNPU_PROF_NO_LAYER,
+		   p->step, tokens);
+	if (p->mode == AX_PROF_PMU) {
+		struct axnpu_prof_hw_snap snap = { .step = p->step };
+		uint64_t *counts[] = { &snap.cycles, &snap.inst, &snap.l1d_refill, &snap.l2d_refill };
+		uint64_t *head = &p->ring->header.hw_idx;
+		uint64_t idx = __atomic_load_n(head, __ATOMIC_RELAXED);
+
+		for (unsigned int i = 0; i < 4; i++) {
+			uint64_t end = prof_counter(p, i);
+
+			*counts[i] = end >= p->before[i] ? end - p->before[i] : 0;
+		}
+		snap.cmm_kib = read_cmm_kib(0);
+		read_irqs(p, &snap);
+		if (read_npu_freq_x10(&snap.npu_freq_mhz_x10)) {
+			snap.flags |= AXNPU_PROF_HW_F_NPU_FREQ;
+		}
+		if (read_npu_util_x10(&snap.npu_util_pct_x10)) {
+			snap.flags |= AXNPU_PROF_HW_F_NPU_UTIL;
+		}
+		p->ring->hw[idx % AXNPU_PROF_HW_COUNT] = snap;
+		__atomic_store_n(head, idx + 1U, __ATOMIC_RELEASE);
+		prof_event(p, tick, prof_tick(), AX_TRACK_HW_SNAP, AX_OP_HW_PMU_SNAP,
+			   AXNPU_PROF_NO_LAYER, p->step, idx);
+	}
+	p->step++;
+}

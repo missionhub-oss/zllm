@@ -4,11 +4,15 @@
 #include "zllm_axb.h"
 
 #include <errno.h>
+#include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
 #include <zephyr/devicetree.h>
 #include <zephyr/kernel.h>
 #include <zephyr/kernel/internal/mm.h>
+#ifdef CONFIG_LLM_AXNPU_NONCOHERENT
+#include <zephyr/arch/arm64/cache.h>
+#endif
 
 #define MODEL       DT_REG_ADDR(DT_NODELABEL(axmodel_stage))
 #define MODEL_LIMIT DT_REG_SIZE(DT_NODELABEL(axmodel_stage))
@@ -33,6 +37,198 @@ static uint32_t history[CONFIG_LLM_DEFAULT_CTX];
 static uint32_t active_slot;
 static bool monitoring;
 static atomic_t recovering;
+static struct axnpu_prof_vm0 *vm0;
+static struct axnpu_prof_vm1 *vm1;
+
+int axnpu_vm_prof_ctl(uint32_t mode)
+{
+	struct zllm_npu_rpc_msg msg = { .command = ZLLM_NPU_RPC_PROF_CTL, .arg0 = mode };
+
+	if (mode > AX_PROF_RESET) {
+		return -EINVAL;
+	}
+	k_mutex_lock(&control, K_FOREVER);
+	int rc = status.online ? axnpu_rpc_call(&rpc, &msg, NULL, 0, REQUEST_MS) : -ENOTCONN;
+
+	if (!rc) {
+		if (mode == AX_PROF_RESET) {
+			axnpu_prof_reset(&vm0->header, status.prof_mode);
+		} else {
+			vm0->header.mode = status.prof_mode = mode;
+		}
+	}
+	k_mutex_unlock(&control);
+	return rc;
+}
+
+struct prof_cursor {
+	const struct axnpu_prof_event *events;
+	uint64_t pos, end;
+	uint32_t capacity;
+};
+
+static struct prof_cursor prof_cursor(const struct axnpu_prof_header *h,
+				      const struct axnpu_prof_event *events, uint32_t capacity)
+{
+	uint64_t end = __atomic_load_n(&h->write_idx, __ATOMIC_ACQUIRE);
+
+	return (struct prof_cursor){ events, end > capacity ? end - capacity : 0, end, capacity };
+}
+
+static const struct axnpu_prof_event *prof_peek(const struct prof_cursor *c)
+{
+	return c->pos < c->end ? &c->events[c->pos % c->capacity] : NULL;
+}
+
+static void prof_print_meta(void)
+{
+	const struct axnpu_prof_meta *m = &vm1->meta;
+	uint32_t n = MIN(m->n_layers, AXNPU_PROF_MAX_LAYERS);
+
+	printf("PROF_META model=%s layers=%u hidden=%u vocab=%u kv_dim=%u layer_bytes=",
+	       model_meta.model_name[0] ? model_meta.model_name : "unknown",
+	       n, m->hidden_size, m->vocab_size, m->kv_dim);
+	for (uint32_t i = 0; i < n; i++) {
+		printf("%s%u", i ? "," : "", m->layer_bytes[i]);
+	}
+	printf(" post_bytes=%u\n", m->post_bytes);
+}
+
+static void prof_print_hw(void)
+{
+	uint64_t end = __atomic_load_n(&vm1->header.hw_idx, __ATOMIC_ACQUIRE);
+	uint64_t start = end > AXNPU_PROF_HW_COUNT ? end - AXNPU_PROF_HW_COUNT : 0;
+
+	for (uint64_t i = start; i < end; i++) {
+		const struct axnpu_prof_hw_snap *s = &vm1->hw[i % AXNPU_PROF_HW_COUNT];
+
+		printf("PROF_HW step=%u cycles=%" PRIu64 " inst=%" PRIu64
+		       " l1d_refill=%" PRIu64 " l2d_refill=%" PRIu64 " cmm_kib=%u"
+		       " npu_irqs=%" PRIu64 " ipc_irqs=%" PRIu64,
+		       s->step, s->cycles, s->inst, s->l1d_refill, s->l2d_refill,
+		       s->cmm_kib, s->npu_irqs, s->ipc_irqs);
+		if (s->flags & AXNPU_PROF_HW_F_NPU_FREQ) {
+			printf(" npu_freq_mhz=%u.%u", s->npu_freq_mhz_x10 / 10U,
+			       s->npu_freq_mhz_x10 % 10U);
+		}
+		if (s->flags & AXNPU_PROF_HW_F_NPU_UTIL) {
+			printf(" npu_util_pct=%u.%u", s->npu_util_pct_x10 / 10U,
+			       s->npu_util_pct_x10 % 10U);
+		}
+		if (s->flags & AXNPU_PROF_HW_F_DDR_BM) {
+			printf(" ddr_rd_bytes=%" PRIu64 " ddr_wr_bytes=%" PRIu64,
+			       s->ddr_rd_bytes, s->ddr_wr_bytes);
+		}
+		if (s->flags & AXNPU_PROF_HW_F_SPEC) {
+			printf(" spec_rounds=%u spec_accepted=%u spec_drafted=%u",
+			       s->spec_rounds, s->spec_accepted, s->spec_drafted);
+		}
+		printf("\n");
+	}
+}
+
+enum prof_report { PROF_SUMMARY, PROF_LAYERS, PROF_DUMP };
+
+static int prof_report(enum prof_report report)
+{
+	/* The control mutex excludes inference and keeps both cursors stable. */
+	static struct {
+		uint64_t ticks;
+		uint32_t calls;
+	} layers[AXNPU_PROF_MAX_LAYERS];
+	uint64_t ticks[AX_OP_HW_PMU_SNAP + 1] = {0};
+	uint64_t rpc_ticks = 0, tx = 0;
+	uint32_t steps = 0;
+
+	k_mutex_lock(&control, K_FOREVER);
+	if (!status.online) {
+		k_mutex_unlock(&control);
+		return -ENOTCONN;
+	}
+#ifdef CONFIG_LLM_AXNPU_NONCOHERENT
+	arch_dcache_invd_range(vm1, sizeof(*vm1));
+#endif
+	if (vm1->header.magic != AXNPU_PROF_MAGIC) {
+		k_mutex_unlock(&control);
+		return -ENODATA;
+	}
+	struct prof_cursor a = prof_cursor(&vm0->header, vm0->events, AXNPU_PROF_VM0_COUNT);
+	struct prof_cursor b = prof_cursor(&vm1->header, vm1->events, AXNPU_PROF_VM1_COUNT);
+	uint64_t n0 = a.end - a.pos, n1 = b.end - b.pos;
+
+	if (report == PROF_DUMP) {
+		prof_print_meta();
+	} else if (report == PROF_LAYERS) {
+		memset(layers, 0, sizeof(layers));
+	}
+	while (a.pos < a.end || b.pos < b.end) {
+		const struct axnpu_prof_event *x = prof_peek(&a), *y = prof_peek(&b);
+		struct prof_cursor *c = !y || (x && x->start_tick <= y->start_tick) ? &a : &b;
+		const struct axnpu_prof_event *e = prof_peek(c);
+		uint64_t duration = e->end_tick - e->start_tick;
+
+		c->pos++;
+		if (report == PROF_DUMP) {
+			printf("TR %" PRIu64 " %" PRIu64 " %u %u %u %u %" PRIu64 "\n",
+			       e->start_tick, e->end_tick, e->track, e->op, e->layer,
+			       e->aux0, e->aux1);
+		} else if (report == PROF_SUMMARY && e->op < ARRAY_SIZE(ticks)) {
+			ticks[e->op] += duration;
+			steps += e->op == AX_OP_STEP_END;
+			if (e->op == AX_OP_RPC_TX_BELL) {
+				tx = e->start_tick;
+			} else if (e->op == AX_OP_RPC_RX_BELL && tx) {
+				rpc_ticks += e->start_tick - tx;
+				tx = 0;
+			}
+		} else if (e->op == AX_OP_NPU_LAYER && e->layer < ARRAY_SIZE(layers)) {
+			layers[e->layer].ticks += duration;
+			layers[e->layer].calls++;
+		}
+	}
+	if (report == PROF_DUMP) {
+		prof_print_hw();
+	} else if (report == PROF_LAYERS) {
+		for (unsigned int i = 0; i < ARRAY_SIZE(layers); i++) {
+			if (layers[i].calls) {
+				printf("layer=%u calls=%u mean_us=%" PRIu64 " model_bytes=%u\n",
+				       i, layers[i].calls, layers[i].ticks / layers[i].calls /
+				       AXNPU_PROF_TICKS_PER_US, vm1->meta.layer_bytes[i]);
+			}
+		}
+	} else {
+		printf("steps=%u rpc_us=%" PRIu64 " embed_us=%" PRIu64 " prep_us=%" PRIu64
+		       " npu_us=%" PRIu64 " post_us=%" PRIu64 " kv_us=%" PRIu64
+		       " cache_us=%" PRIu64 " sample_us=%" PRIu64 "\n", steps,
+		       rpc_ticks / AXNPU_PROF_TICKS_PER_US,
+		       ticks[AX_OP_EMBED_LOOKUP] / AXNPU_PROF_TICKS_PER_US,
+		       ticks[AX_OP_MASK_IDX_PREP] / AXNPU_PROF_TICKS_PER_US,
+		       ticks[AX_OP_NPU_LAYER] / AXNPU_PROF_TICKS_PER_US,
+		       ticks[AX_OP_NPU_POST] / AXNPU_PROF_TICKS_PER_US,
+		       ticks[AX_OP_KV_COPY] / AXNPU_PROF_TICKS_PER_US,
+		       (ticks[AX_OP_CMM_FLUSH] + ticks[AX_OP_CMM_INV]) / AXNPU_PROF_TICKS_PER_US,
+		       ticks[AX_OP_SAMPLE_LOGITS] / AXNPU_PROF_TICKS_PER_US);
+	}
+	printf("PROF_END vm0_events=%" PRIu64 " vm1_events=%" PRIu64 " overwritten=%" PRIu64 "\n",
+	       n0, n1, vm0->header.overwritten + vm1->header.overwritten);
+	k_mutex_unlock(&control);
+	return 0;
+}
+
+int axnpu_vm_prof_summary(void)
+{
+	return prof_report(PROF_SUMMARY);
+}
+
+int axnpu_vm_prof_layers(void)
+{
+	return prof_report(PROF_LAYERS);
+}
+
+int axnpu_vm_prof_dump(void)
+{
+	return prof_report(PROF_DUMP);
+}
 
 static void *map_stage(uintptr_t hpa, size_t bytes)
 {
@@ -331,9 +527,22 @@ static int forward(bool decode, const uint32_t *tokens, uint32_t n, uint32_t *ne
 		.command = decode ? ZLLM_NPU_RPC_DECODE_STEP : ZLLM_NPU_RPC_PREFILL,
 		.model_id = 1, .session_id = 1,
 	};
+	uint64_t tx = status.prof_mode ? k_cycle_get_64() : 0;
 	int rc = axnpu_rpc_call(&rpc, &msg, tokens, n * sizeof(*tokens),
 				decode ? REQUEST_MS : PREFILL_MS);
 
+	if (status.prof_mode) {
+		uint64_t rx = k_cycle_get_64();
+		struct axnpu_prof_event e = {
+			tx, tx, AX_TRACK_IPC, AX_OP_RPC_TX_BELL, AXNPU_PROF_NO_LAYER,
+			n, msg.request_id,
+		};
+
+		axnpu_prof_write(&vm0->header, vm0->events, AXNPU_PROF_VM0_COUNT, e);
+		e.start_tick = e.end_tick = rx;
+		e.op = AX_OP_RPC_RX_BELL;
+		axnpu_prof_write(&vm0->header, vm0->events, AXNPU_PROF_VM0_COUNT, e);
+	}
 	if (!rc && msg.arg0 > UINT32_MAX) {
 		rc = -EPROTO;
 	}
@@ -352,6 +561,10 @@ static int connect_peer(bool reset)
 		(void)simple(ZLLM_NPU_RPC_NPU_QUIESCE, 500);
 	}
 	status.online = false;
+	status.prof_mode = AX_PROF_OFF;
+	vm0 = (void *)((uint8_t *)rpc.window + AXNPU_PROF_VM0_OFFSET);
+	vm1 = (void *)((uint8_t *)rpc.window + AXNPU_PROF_VM1_OFFSET);
+	axnpu_prof_reset(&vm0->header, AX_PROF_OFF);
 	axnpu_rpc_reset(&rpc);
 	status.generation = rpc.generation;
 	status.vm_state = axnpu_rpc_local_peer();

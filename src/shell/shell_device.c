@@ -98,11 +98,45 @@ static int cmd_device_decode(const struct shell *sh, size_t argc, char **argv)
 ZLLM_SHELL_DEFINE_WRAPPER(device_info)
 ZLLM_SHELL_DEFINE_WRAPPER(device_threads)
 #ifdef CONFIG_LLM_AXNPU
+static int axnpu_profile(const struct shell *sh, const char *action)
+{
+	static const char *const modes[] = {
+		[AX_PROF_OFF] = "off", [AX_PROF_EVENTS] = "on",
+		[AX_PROF_PMU] = "pmu", [AX_PROF_RESET] = "reset",
+	};
+	int rc = -EINVAL;
+
+	if (!strcmp(action, "summary")) {
+		rc = axnpu_vm_prof_summary();
+	} else if (!strcmp(action, "layers")) {
+		rc = axnpu_vm_prof_layers();
+	} else if (!strcmp(action, "dump")) {
+		rc = axnpu_vm_prof_dump();
+	} else {
+		for (uint32_t i = 0; i < ARRAY_SIZE(modes); i++) {
+			if (!strcmp(action, modes[i])) {
+				rc = axnpu_vm_prof_ctl(i);
+				if (!rc) {
+					shell_print(sh, "axnpu profile %s OK", action);
+				}
+				break;
+			}
+		}
+	}
+	if (rc) {
+		shell_error(sh, "axnpu profile %s failed (%d)", action, rc);
+	}
+	return rc;
+}
+
 static int cmd_device_axnpu(const struct shell *sh, size_t argc, char **argv)
 {
 	const char *op = argv[1];
 	int rc;
 
+	if (!strcmp(op, "profile")) {
+		return argc == 3 ? axnpu_profile(sh, argv[2]) : -EINVAL;
+	}
 	if (argc > 2 && strcmp(op, "load")) {
 		return -EINVAL;
 	}
@@ -157,7 +191,8 @@ SHELL_STATIC_SUBCMD_SET_CREATE(
 	SHELL_CMD_ARG(threads, NULL, "Set/show active worker thread count",
 		      ZLLM_SHELL_HANDLER(device_threads), 1, 1),
 #ifdef CONFIG_LLM_AXNPU
-	SHELL_CMD_ARG(axnpu, NULL, "status|ping|start|reset|load [axmodel_bytes]|cpu_fallback",
+	SHELL_CMD_ARG(axnpu, NULL, "status|ping|start|reset|load [axmodel_bytes]|cpu_fallback|"
+		      "profile <on|pmu|off|reset|summary|layers|dump>",
 		      ZLLM_SHELL_HANDLER(device_axnpu), 2, 1),
 #endif
 #ifdef CONFIG_LLM_DECODE_EXPERIMENTS

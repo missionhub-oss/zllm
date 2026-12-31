@@ -95,6 +95,9 @@ static int dispatch(const struct zllm_npu_rpc_msg *q, const uint8_t *payload,
 	if (cmd == ZLLM_NPU_RPC_HEARTBEAT) {
 		return 0;
 	}
+	if (cmd == ZLLM_NPU_RPC_PROF_CTL) {
+		return ax_llm_prof_ctl(axrt, arg0);
+	}
 	if (cmd == ZLLM_NPU_RPC_SAMPLE_CFG) {
 		if (size != sizeof(struct zllm_npu_rpc_sample_cfg)) {
 			return -EINVAL;
@@ -306,6 +309,7 @@ static int dispatch(const struct zllm_npu_rpc_msg *q, const uint8_t *payload,
 		if (count > MAX_TOKENS) {
 			return -ENOSPC;
 		}
+		ax_llm_prof_step_begin(axrt, n, ZLLM_NPU_RPC_LE64(q->request_id));
 		for (uint32_t i = 0; i < n; i++) {
 			uint32_t id;
 
@@ -313,13 +317,15 @@ static int dispatch(const struct zllm_npu_rpc_msg *q, const uint8_t *payload,
 			state.history[state.count + i] = ZLLM_NPU_RPC_LE32(id);
 		}
 		next = state.history[count - 1];
+		rc = 0;
 		if (!verify) {
 			rc = (cmd == ZLLM_NPU_RPC_PREFILL)
 			     ? ax_llm_prefill(axrt, state.history + state.count, n, &next)
 			     : ax_llm_decode(axrt, state.history[state.count], &next);
-			if (rc) {
-				return rc;
-			}
+		}
+		ax_llm_prof_step_end(axrt, n);
+		if (rc) {
+			return rc;
 		}
 		state.count = count;
 		reply->arg0 = ZLLM_NPU_RPC_LE64(next);
@@ -359,6 +365,12 @@ static int process(struct zllm_npu_rpc_control *w)
 	if (state.generation != generation) {
 		if (unload(true)) {
 			return -EIO;
+		}
+		int rc = ax_llm_set_prof_ring(axrt, (uint8_t *)w + AXNPU_PROF_VM1_OFFSET,
+					      AXNPU_PROF_RING_BYTES);
+
+		if (rc) {
+			return rc;
 		}
 		state.generation = generation;
 	}

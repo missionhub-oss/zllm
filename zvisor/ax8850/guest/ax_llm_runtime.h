@@ -3,6 +3,7 @@
 #define AX_LLM_RUNTIME_H
 
 #include "zllm_axb.h"
+#include "zllm_axnpu_prof.h"
 #include "zllm_npu_rpc.h"
 
 #include <stdbool.h>
@@ -24,6 +25,10 @@ struct ax_llm_runtime;
 
 struct ax_llm_runtime *ax_llm_create(void);
 void ax_llm_destroy(struct ax_llm_runtime *rt);
+int ax_llm_set_prof_ring(struct ax_llm_runtime *rt, void *ptr, size_t size);
+int ax_llm_prof_ctl(struct ax_llm_runtime *rt, uint64_t mode);
+void ax_llm_prof_step_begin(struct ax_llm_runtime *rt, uint32_t tokens, uint64_t request);
+void ax_llm_prof_step_end(struct ax_llm_runtime *rt, uint32_t tokens);
 
 int ax_llm_open_hw(struct ax_llm_runtime *rt);
 void ax_llm_close_hw(struct ax_llm_runtime *rt);

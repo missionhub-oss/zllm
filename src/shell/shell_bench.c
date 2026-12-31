@@ -14,6 +14,9 @@
 
 #include "llm_engine.h"
 #include "llm_sessions.h"
+#ifdef CONFIG_LLM_AXNPU
+#include "axnpu_vm.h"
+#endif
 #ifdef CONFIG_LLM_RKNPU
 #include "rknpu_device.h"
 #include "rknpu_runtime.h"
@@ -103,7 +106,32 @@ static int cmd_bench_measure(const struct shell *sh, size_t argc, char **argv)
 		}
 		tg = (uint32_t)v;
 	}
-	return zllm_engine_bench_pp_tg(pp, tg, false);
+	bool profile = argc == 4;
+
+	if (profile && strcmp(argv[3], "profile") && strcmp(argv[3], "--profile")) {
+		return -EINVAL;
+	}
+#ifdef CONFIG_LLM_AXNPU
+	if (profile && zllm_engine_axnpu_active()) {
+		struct axnpu_status state;
+
+		axnpu_vm_status(&state);
+		int rc = axnpu_vm_prof_ctl(AX_PROF_RESET);
+
+		if (!rc && !state.prof_mode) {
+			rc = axnpu_vm_prof_ctl(AX_PROF_EVENTS);
+		}
+		if (rc) {
+			return rc;
+		}
+		rc = zllm_engine_bench_pp_tg(pp, tg, false);
+		int stop = state.prof_mode ? 0 : axnpu_vm_prof_ctl(AX_PROF_OFF);
+		int summary = axnpu_vm_prof_summary();
+
+		return rc ? rc : (stop ? stop : summary);
+	}
+#endif
+	return zllm_engine_bench_pp_tg(pp, tg, profile);
 }
 
 static int cmd_bench_prefill(const struct shell *sh, size_t argc, char **argv)
@@ -232,8 +260,8 @@ SHELL_STATIC_SUBCMD_SET_CREATE(
 		      ZLLM_SHELL_HANDLER(bench_decode), 1, 2),
 	SHELL_CMD_ARG(b64, NULL, "Fixed-length UTF-8 benchmark <max_tok> <base64>",
 		      ZLLM_SHELL_HANDLER(bench_b64), 3, 0),
-	SHELL_CMD_ARG(measure, NULL, "Run pp/tg throughput bench [pp=34] [tg=64]",
-		      ZLLM_SHELL_HANDLER(bench_measure), 1, 2),
+	SHELL_CMD_ARG(measure, NULL, "Run pp/tg throughput bench [pp=34] [tg=64] [profile]",
+		      ZLLM_SHELL_HANDLER(bench_measure), 1, 3),
 	SHELL_CMD_ARG(prefill, NULL, "Measure prefill throughput [tokens=512]",
 		      ZLLM_SHELL_HANDLER(bench_prefill), 1, 1),
 	SHELL_CMD_ARG(sweep, NULL, "Run pp34/tg64 thread scaling sweep",
