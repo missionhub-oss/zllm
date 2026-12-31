@@ -43,6 +43,12 @@ static int read_gateway(struct hw_input *input)
     for (int i = 0; i < 16; ++i) {
         report.imu[i] = sys_read32(mmio + 0x20 + 4 * i);
     }
+#ifdef HW_COMPASS_API
+    if ((report.imu[0] >> 31) != (uint32_t)hw_use_compass(selected_motion)) {
+        return -EBADMSG;
+    }
+    report.imu[0] &= 0x7fffffff;
+#endif
     for (int i = 0; i < HW_PACKETS; ++i) {
         report.frames[i].tag = sys_read32(mmio + 0x04);
         report.frames[i].words[0] = sys_read32(mmio + 0x08);

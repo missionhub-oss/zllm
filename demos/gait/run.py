@@ -116,7 +116,10 @@ def trial(
     (out / "scene.xml").write_text(
         make_scene(assets, friction=params["friction"], terrain=terrain)
     )
-    plant = Instruments(params, model, data, idx, plant_name == "electric", seed, reference)
+    compass = mode in build.get("compass_modes", [])
+    plant = Instruments(
+        params, model, data, idx, plant_name == "electric", seed, reference, compass
+    )
     info = {
         "backend": backend,
         "seed": seed,
@@ -126,6 +129,7 @@ def trial(
         "settings": params,
         "terrain": asdict(terrain),
         "mode": mode,
+        "compass": compass,
         "started_utc": datetime.now(UTC).isoformat(),
         "git": subprocess.check_output(
             ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True

@@ -50,12 +50,12 @@ def check_ground(directory, result, arrays):
     np.testing.assert_array_equal(contacts.any(axis=2), arrays["contacts"])
 
 
-def check_measurements(directory, arrays, range_enabled):
+def check_measurements(directory, arrays, range_enabled, compass):
     report = arrays["report"]
     rx = report[:, 16:].reshape(-1, 48, 3)
     tx = arrays["can_tx"]
     timing = arrays["sample_ns"]
-    np.testing.assert_array_equal(report[:, 0], 0x001C6575)
+    np.testing.assert_array_equal(report[:, 0], 0x001C6575 | (int(compass) << 31))
     np.testing.assert_array_equal(report[:, 12], timing // 1000)
     if np.any(report[:, 11] > report[:, 12]) or np.any(report[:, 12] - report[:, 11] > 15000):
         raise ValueError("Missing or future IMU readings")
@@ -97,6 +97,8 @@ def check_measurements(directory, arrays, range_enabled):
     with np.load(directory / "samples.npz") as raw:
         steps = int(arrays["clock_ns"][-1] // DT_NS)
         motor, imu = raw["motor"], raw["imu"]
+        if compass and raw["magnetometer"].shape != (steps // 40, 3):
+            raise ValueError("Unexpected magnetometer sampling rate")
         if range_enabled:
             ranges = raw["range_mm"]
             if ranges.shape != (steps // 40, 4):
@@ -153,7 +155,14 @@ def replay_physics(directory, result, arrays, terrain, plan, mode):
     assets = fetch(WORK / "src/berkeley")
     model, data, indices = initialize(assets, params, plan, terrain)
     plant = Instruments(
-        params, model, data, indices, result["plant"] == "electric", result["seed"], plan
+        params,
+        model,
+        data,
+        indices,
+        result["plant"] == "electric",
+        result["seed"],
+        plan,
+        result.get("compass", False),
     )
     # Only the two timing arrays enter the new simulation. Recompute every sensor sample.
     timing = arrays["clock_ns"], arrays["response_ns"]
@@ -168,6 +177,10 @@ def replay_physics(directory, result, arrays, terrain, plan, mode):
         np.testing.assert_array_equal(raw["motor"], plant.codes[: plant.steps])
         np.testing.assert_array_equal(raw["imu"], plant.imu.raw[: plant.steps // 2])
         np.testing.assert_array_equal(raw["range_mm"], plant.ranger.raw[: plant.ranger.count])
+        if "magnetometer" in raw:
+            np.testing.assert_array_equal(
+                raw["magnetometer"], plant.imu.mag_raw[: plant.steps // 40]
+            )
 
 
 def audit(directory, *, replay=True, physics=False):
@@ -201,7 +214,10 @@ def audit(directory, *, replay=True, physics=False):
     if ticks[-1] != result["clocks"]["virtual_stop_ns"] - result["clocks"]["virtual_start_ns"]:
         raise ValueError("QMP time range differs from trace")
     np.testing.assert_array_equal(times // 1000, arrays["input"].view("<u4")[:, 77])
-    check_measurements(directory, arrays, result["build"].get("range_enabled", False))
+    compass = result.get("mode") in result["build"].get("compass_modes", [])
+    if compass != result.get("compass", False):
+        raise ValueError("IMU mode differs from the firmware configuration")
+    check_measurements(directory, arrays, result["build"].get("range_enabled", False), compass)
     phase = result["settings"].get("tx_phase_us", 0) * 1000
     release = times + np.maximum(arrays["response_ns"], phase)
     release += round(result["settings"]["bus_delay_us"] * 1000)

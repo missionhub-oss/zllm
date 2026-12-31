@@ -151,9 +151,16 @@ def build(policy, zephyr, with_qemu, native_only):
     }
     inputs.update({path.name: digest(path) for path in paths})
     policy_id = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
+    lib = ct.CDLL(str(WORK / "control.so"))
+    compass = []
+    if hasattr(lib, "hw_use_compass"):
+        lib.hw_use_compass.argtypes = [ct.c_uint32]
+        lib.hw_use_compass.restype = ct.c_int
+        compass = [name for i, name in enumerate(MOTIONS) if lib.hw_use_compass(i)]
     manifest = {
         "policy_id": policy_id,
         "range_enabled": len(paths) > 1,
+        "compass_modes": compass,
         "sources": inputs,
         "model": REVISION,
         "mujoco": mj.__version__,

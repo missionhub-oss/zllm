@@ -24,6 +24,7 @@ enum {
 
 #define HW_MOTION_API 1
 #define HW_RANGE_API 1
+#define HW_COMPASS_API 1
 
 struct hw_schedule {
     int ticks;
@@ -96,6 +97,7 @@ struct hw_state {
 };
 
 uint32_t hw_set_mode(struct hw_state *state, uint32_t mode);
+int hw_use_compass(uint32_t mode);
 void hw_control(struct hw_state *state, const struct hw_reference *plan,
                 const struct hw_input *input, struct hw_output *output);
 void hw_servo(const struct hw_output *command, const double *q, const double *dq,

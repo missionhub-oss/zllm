@@ -31,10 +31,16 @@ TELEMETRY = np.dtype(
 
 
 class Imu:
-    def __init__(self, data, seed, duration):
+    def __init__(self, data, seed, duration, compass):
         self.gyro = data.sensor("imu_gyro").data
         self.acc = data.sensor("imu_acc").data
-        self.ahrs = VQF(0.001, tauAcc=3.0)
+        self.compass = compass
+        self.ahrs = VQF(0.001, magTs=0.020, tauAcc=3.0)
+        self.mag = data.sensor("imu_mag").data
+        self.mag_raw = np.empty((duration // 40 + 1, 3), np.int16)
+        rng = np.random.default_rng(np.random.SeedSequence([seed, 11, 73]))
+        self.mag_bias = rng.normal(0, 0.04, 3)
+        self.mag_noise = self.mag_bias + rng.normal(0, 0.12, self.mag_raw.shape)
         self.rng = np.random.default_rng(np.random.SeedSequence([seed, 85]))
         self.bias = self.rng.uniform(-1, 1, size=6) * np.repeat([0.001, 0.025], 3)
         self.noise = self.rng.normal(size=(duration // 2 + 1, 6)) * np.repeat([0.002, 0.03], 3)
@@ -53,8 +59,15 @@ class Imu:
             self.raw[n] = np.clip(np.rint(reading * self.scale), -32768, 32767)
             sample = self.raw[n] / self.scale
             self.ahrs.update(sample[:3], sample[3:])
+            if step % 40 == 0:
+                k = step // 40 - 1
+                reading = self.mag * 1e6 + self.mag_noise[k]
+                self.mag_raw[k] = np.clip(np.rint(reading * 20), -32768, 32767)
+                if self.compass:
+                    self.ahrs.updateMag(self.mag_raw[k] / 20.0)
             if step % 10 == 0:
-                self.value[:4] = np.rint(self.ahrs.getQuat6D() * 16384) / 16384
+                q = self.ahrs.getQuat9D() if self.compass else self.ahrs.getQuat6D()
+                self.value[:4] = np.rint(q * 16384) / 16384
                 self.value[4:] = sample
         elif step % 10 == 1 and step > 1:
             self.report[:] = self.value
@@ -104,7 +117,7 @@ class Ranger:
 
 
 class Instruments:
-    def __init__(self, params, model, data, idx, electric, seed, reference):
+    def __init__(self, params, model, data, idx, electric, seed, reference, compass=False):
         frames = len(reference)
         lib = self.lib = ct.CDLL(str(WORK / "plant.so"))
         ptr, ns = ct.c_void_p, ct.c_uint64
@@ -149,7 +162,7 @@ class Instruments:
         )
         self.steps = self.saturated = 0
         self.codes = np.empty((frames * 8 + 64, 22, 6), dtype=np.uint16)
-        self.imu = Imu(data, seed, len(self.codes))
+        self.imu = Imu(data, seed, len(self.codes), compass)
         self.ranger = Ranger(model, data, seed, len(self.codes))
 
     def measure(self, t, packet):
@@ -163,6 +176,8 @@ class Instruments:
         ):
             raise RuntimeError("Expired actuator report")
         self.ranger.report(packet)
+        if self.imu.compass:
+            packet[0] |= 0x80000000
 
     def dispatch(self, tx, command, sample, response, timestamps):
         if self.lib.hw_unpack_commands(tx.ctypes.data, command.ctypes.data):
@@ -207,6 +222,8 @@ class Instruments:
             motor=self.codes[: self.steps],
             imu=self.imu.raw[: self.steps // 2],
             imu_bias=self.imu.bias,
+            magnetometer=self.imu.mag_raw[: self.steps // 40],
+            mag_bias=self.imu.mag_bias,
             support=support & 7,
             feature_contacts=support >> 3,
             range_mm=self.ranger.raw[: self.ranger.count],

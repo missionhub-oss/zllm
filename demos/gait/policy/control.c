@@ -13,6 +13,11 @@ size_t hw_state_size(void)
     return sizeof(struct hw_state);
 }
 
+int hw_use_compass(uint32_t mode)
+{
+    return mode == HW_TRACK_WALK;
+}
+
 uint32_t hw_set_mode(struct hw_state *state, uint32_t mode)
 {
     if (mode >= HW_MOTIONS) {
@@ -232,10 +237,10 @@ void hw_control(struct hw_state *state, const struct hw_reference *plan,
     float pitch = (float)asin(clampf(2.0f * (w * y - z * x), -1.0f, 1.0f));
     float yaw = (float)atan2(2.0f * (w * z + x * y), 1.0f - 2.0f * (y * y + z * z));
 
-    /* A six axis IMU has no absolute heading. Acquire the local forward direction
-     * after both feet have settled, before weight transfer begins. */
+    /* The calibrated course runs along magnetic east. In inertial mode keep
+     * the settled startup heading instead. */
     if (idx < HW_STAND - HW_HZ / 2) {
-        state->heading = yaw;
+        state->heading = hw_use_compass(state->mode) ? 0.0f : yaw;
     }
     if (idx < HW_HZ / 4) {
         return;

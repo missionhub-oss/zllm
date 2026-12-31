@@ -49,7 +49,7 @@ test_count = 100
 minimum_success = 95
 
 [track]
-first_test_seed = 81001
+first_test_seed = 82001
 max_lateral_m = 0.65
 walking_s = 45.0
 min_contact_s = 0.050

@@ -69,19 +69,21 @@ OUT="$PWD/.walk-work/runs/track_run"
 
 身体前方的四束测距光线每 20 毫秒采样一次。光线与机器人和环境的实际几何体求交，量程为 40 至 1500 毫米，模拟 1.5 毫米标准差的测量噪声，量化到 1 毫米，延迟 4 毫秒后写入外设寄存器。固件结合 IMU 姿态估算前方高差，比较远近测量并过滤遮挡。跑步时还用髋、膝编码器估计骨盆相对支撑踝的位置，按误差改变下一脚的落点。开发阶段使用 GPT 6.3 Astra 和 Gemini 4 Neon。运行过程中只执行 C 控制代码。
 
+长程步行使用三轴磁力计校正航向，VQF 融合陀螺仪、加速度计和磁场采样。场地按磁东向布置。仿真设定的磁场向量为 `(0, 24, -37)` 微特斯拉，采样频率 50 Hz，量化间隔 0.05 微特斯拉，每轴零偏和噪声标准差分别为 0.04 和 0.12 微特斯拉。模型没有模拟电机磁干扰和附近钢结构造成的局部畸变。跑步和短程步行使用六轴惯性估计，以站稳后的朝向为基准。[固件策略](policy/control.c) 的 `hw_use_compass` 选择姿态报告类型，构建程序从同源 C 库读取该选择。网关用报告首字的最高位标识磁场融合状态。固件收到错误的报告类型时拒绝发送控制命令。
+
 验收以通过终点线、最大横向偏移不超过 65 厘米、没有跌倒和身体触地、在终点区连续站稳 3 秒为基础。双脚必须在每段路面分别累计接触至少 50 毫秒，碰到立柱会判定失败。步行限时从起步算 45 秒。跑步还要求从起步到越过终点线的平均速度不低于 0.58 米每秒，左右脚分别至少 12 次在对侧脚离地后落地，并且每一段都有有效腾空。每次有效腾空须连续至少 12 毫秒，按每 0.5 毫秒的物理接触记录核对。同脚反弹不计入。人体参考数据来自平地步行，跑步单独评测。
 
 单次结果中 `motion_pass` 表示是否完成路线，`posture_pass` 表示姿态检查。步行的 `gait_pass` 采用独立人体参考，跑步的 `running_pass` 采用速度和腾空检查。`success` 要求对应的检查同时通过。`result.json` 中的 `track` 包含各段实际摩擦、脚底滑移速度、泥地沉降和松动石子的位移。速度按接触点相对地面的切向速度计算，同一只脚有多个接触点时按法向力加权。统计排除法向力不足 20 牛的轻触。
 
 ### 整条跑道的独立复测
 
-下面的命令使用同一份固件。两组测试使用配对的 100 个种子，从 81001 到 81100，随机化姿态、摩擦、电池、电机、编码器、通信延迟和负载。每次试验都会重新启动主板。先保存全部种子、轨迹、控制代码和固件摘要，再启动首个试验。按 [实验配置](experiment.toml) 统计，单项至少 95 次成功且没有执行错误才通过。保留未通过和提前停止的记录。测试程序按完整验收结果返回退出码，行走通过率与人体步态通过率分开统计。
+下面的命令使用同一份固件。两组测试使用配对的 100 个种子，从 82001 到 82100，随机化姿态、摩擦、电池、电机、编码器、通信延迟和负载。每次试验都会重新启动主板。先保存全部种子、轨迹、控制代码和固件摘要，再启动首个试验。按 [实验配置](experiment.toml) 统计，单项至少 95 次成功且没有执行错误才通过。保留未通过和提前停止的记录。测试程序按完整验收结果返回退出码，行走通过率与人体步态通过率分开统计。
 
 ```sh
 "$PY" "$DEMO/batch.py" test --terrain track --gait walk --jobs 4 --out .walk-work/runs/test_walk
 "$PY" "$DEMO/batch.py" test --terrain track --gait run --jobs 4 --out .walk-work/runs/test_run
-"$PY" "$DEMO/run.py" --terrain track --gait run --seed 81001 --out .walk-work/runs/repeat_run
-"$PY" "$DEMO/verify.py" .walk-work/runs/test_run/81001 --compare .walk-work/runs/repeat_run
+"$PY" "$DEMO/run.py" --terrain track --gait run --seed 82001 --out .walk-work/runs/repeat_run
+"$PY" "$DEMO/verify.py" .walk-work/runs/test_run/82001 --compare .walk-work/runs/repeat_run
 "$PY" "$DEMO/verify.py" .walk-work/runs/track_run --physics
 "$PY" "$DEMO/test_io.py" .walk-work/runs/track_run --out .walk-work/runs/track_faults
 ```
@@ -195,7 +197,7 @@ DEMO="$PWD/demos/gait"
 | --- | --- |
 | `config.json`、`result.json` | UTC 时间、Git 提交、工作目录状态、固件及策略标识、物理参数、耗时、验收结果与文件摘要 |
 | `trace.npz` | 每个控制窗口的输入、输出、关节姿态、触地、功率、能耗、CAN 帧、采样及到达时间 |
-| `samples.npz` | 每 0.5 毫秒留存 22 轴的相电流、母线电压、温度、编码器原始码和地面接触，每毫秒留存 IMU 样本，每 20 毫秒留存四束测距原始码 |
+| `samples.npz` | 每 0.5 毫秒留存 22 轴的相电流、母线电压、温度、编码器原始码和地面接触，每毫秒留存 IMU 样本，每 20 毫秒留存四束测距和磁力计原始码 |
 | `uart.log`、`zephyr.tlg` | 主板启动、固件标识、Shell 启动命令、每个控制周期的 Zephyr 遥测 |
 | `gait.json` | 各通道误差、支撑时间、周期分数和失败项 |
 | `frozen.json`、`trials.jsonl`、`summary.json` | 批次冻结清单、逐次记录、成功次数和执行错误 |

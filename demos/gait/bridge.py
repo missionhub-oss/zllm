@@ -31,6 +31,9 @@ class Native:
         self.library.hw_control.restype = None
         self.library.hw_state_size.restype = ct.c_size_t
         self.state = ct.create_string_buffer(self.library.hw_state_size())
+        self.compass = hasattr(self.library, "hw_use_compass") and bool(
+            self.library.hw_use_compass(MOTIONS.index(mode))
+        )
         if mode != "walk":
             self.library.hw_set_mode.argtypes = [ct.c_void_p, ct.c_uint32]
             self.library.hw_set_mode.restype = ct.c_uint32
@@ -47,6 +50,11 @@ class Native:
             self.frames.hw_sensors.argtypes = [ct.c_void_p] * 2
             self.frames.hw_commands.argtypes = [ct.c_void_p] * 2
             self.frames.hw_commands.restype = None
+        if int(report[0]) >> 31 != self.compass:
+            raise RuntimeError("Unexpected IMU report mode")
+        if self.compass:
+            report = report.copy()
+            report[0] &= 0x7FFFFFFF
         if self.frames.hw_sensors(report.ctypes.data, obs.ctypes.data):
             raise RuntimeError("Malformed sensor packet")
         out = np.empty(66, np.float32)

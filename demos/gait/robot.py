@@ -71,6 +71,7 @@ def make_scene(assets, *, visual=True, friction=0.85, terrain=FLAT):
         cone="elliptic",
         impratio="5",
         tolerance="1e-10",
+        magnetic="0 0.000024 -0.000037",
     )
     world = root.find("worldbody")
     for side in SIDES:
@@ -94,6 +95,7 @@ def make_scene(assets, *, visual=True, friction=0.85, terrain=FLAT):
     for sensor in list(root.find("sensor")):
         if sensor.tag in ("framepos", "framelinvel", "framequat"):
             root.find("sensor").remove(sensor)
+    ET.SubElement(root.find("sensor"), "magnetometer", name="imu_mag", site="imu")
     if visual:
         mesh_assets = root.find("asset")
         ET.SubElement(
