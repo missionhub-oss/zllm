@@ -59,6 +59,15 @@ int axnpu_vm_set_sampler(float temperature, uint32_t top_k, float top_p,
 			 float rep_penalty, uint32_t penalty_window, uint64_t rng_seed);
 int axnpu_vm_prefill(uint32_t slot, const uint32_t *tokens, uint32_t n, uint32_t *next);
 int axnpu_vm_decode(uint32_t slot, uint32_t token, uint32_t *next);
+typedef void (*axnpu_token_cb_t)(uint32_t token, void *user);
+
+/* out_tokens may be NULL or have room for max_steps tokens. The callback runs
+ * under the VM control mutex and must not issue another RPC.
+ */
+int axnpu_vm_decode_batch(uint32_t slot, uint32_t first_token, uint32_t max_steps,
+			  uint32_t eos_1, uint32_t eos_2, uint32_t im_end,
+			  uint32_t *out_tokens, uint32_t *out_count, uint32_t *out_stop_reason,
+			  axnpu_token_cb_t on_token, void *user);
 int axnpu_vm_infer(uint32_t slot, const uint32_t *history, uint32_t pos, uint32_t n,
 		   bool decode, uint32_t vocab, uint32_t *next);
 void axnpu_vm_clear(uint32_t slot);

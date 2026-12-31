@@ -2431,8 +2431,10 @@ void ax_llm_prof_step_begin(struct ax_llm_runtime *rt, uint32_t tokens, uint64_t
 	}
 	uint64_t tick = prof_tick();
 
-	prof_event(p, tick, tick, AX_TRACK_IPC, AX_OP_RPC_VM1_WAKE, AXNPU_PROF_NO_LAYER,
-		   tokens, request);
+	if (request) {
+		prof_event(p, tick, tick, AX_TRACK_IPC, AX_OP_RPC_VM1_WAKE, AXNPU_PROF_NO_LAYER,
+			   tokens, request);
+	}
 	if (p->mode == AX_PROF_PMU) {
 		for (unsigned int i = 0; i < 4; i++) {
 			p->before[i] = prof_counter(p, i);

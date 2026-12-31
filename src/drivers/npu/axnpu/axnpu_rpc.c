@@ -2,6 +2,7 @@
 #include "axnpu_rpc.h"
 
 #include <errno.h>
+#include <stdbool.h>
 #include <string.h>
 
 #ifdef __ZEPHYR__
@@ -84,9 +85,9 @@ static int64_t now_ms(void)
 	return k_uptime_get();
 }
 
-static void wait_reply(int64_t remaining)
+static void wait_reply(int64_t remaining, bool live)
 {
-	k_sem_take(&doorbell, K_MSEC(MIN(remaining, 50)));
+	k_sem_take(&doorbell, live ? K_USEC(200) : K_MSEC(MIN(remaining, 50)));
 }
 #else
 #include <time.h>
@@ -99,10 +100,10 @@ static int64_t now_ms(void)
 	return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
-static void wait_reply(int64_t remaining)
+static void wait_reply(int64_t remaining, bool live)
 {
 	(void)remaining;
-	nanosleep(&(struct timespec){ .tv_nsec = 500000 }, NULL);
+	nanosleep(&(struct timespec){ .tv_nsec = live ? 200000 : 500000 }, NULL);
 }
 #endif
 
@@ -182,8 +183,48 @@ static int consume(struct axnpu_rpc *rpc, struct zllm_npu_rpc_msg *msg)
 	return -EAGAIN;
 }
 
-int axnpu_rpc_call(struct axnpu_rpc *rpc, struct zllm_npu_rpc_msg *msg,
-		   const void *payload, uint32_t size, int timeout_ms)
+static int drain_stream(struct zllm_npu_rpc_decode_stream_hdr *sh,
+			struct axnpu_rpc_stream *stream, const struct zllm_npu_rpc_msg *reply)
+{
+	invalidate(sh, sizeof(*sh));
+	if (ZLLM_NPU_RPC_LE32(__atomic_load_n(&sh->magic, __ATOMIC_ACQUIRE)) !=
+	    ZLLM_NPU_RPC_MAGIC) {
+		/* The daemon may reject a request before opening the stream. */
+		return reply && !reply->status ? -EPROTO : 0;
+	}
+	uint32_t count = ZLLM_NPU_RPC_LE32(__atomic_load_n(&sh->count, __ATOMIC_ACQUIRE));
+
+	if (count < stream->count || count > stream->limit) {
+		return -EPROTO;
+	}
+	if (reply) {
+		if (ZLLM_NPU_RPC_LE32(__atomic_load_n(&sh->done, __ATOMIC_ACQUIRE)) != 1 ||
+		    reply->arg0 != count || reply->arg1 != ZLLM_NPU_RPC_LE32(sh->stop_reason) ||
+		    reply->arg1 > ZLLM_NPU_RPC_STOP_KV_LIMIT ||
+		    reply->status != (int32_t)ZLLM_NPU_RPC_LE32(sh->status)) {
+			return -EPROTO;
+		}
+		bool exhausted = reply->arg1 == ZLLM_NPU_RPC_STOP_MAX_TOKENS;
+
+		if (!reply->status && exhausted != (count == stream->limit)) {
+			return -EPROTO;
+		}
+	}
+	if (count > stream->count) {
+		invalidate(sh->tokens + stream->count, (count - stream->count) * sizeof(uint32_t));
+		if (stream->on_token) {
+			for (uint32_t i = stream->count; i < count; ++i) {
+				stream->on_token(ZLLM_NPU_RPC_LE32(sh->tokens[i]), stream->user);
+			}
+		}
+		stream->count = count;
+	}
+	return 0;
+}
+
+int axnpu_rpc_call_stream(struct axnpu_rpc *rpc, struct zllm_npu_rpc_msg *msg,
+			  const void *payload, uint32_t size, int timeout_ms,
+			  struct axnpu_rpc_stream *stream)
 {
 	struct zllm_npu_rpc_control *w = rpc->window;
 	uint32_t offset = size ? ZLLM_NPU_RPC_TX_BEGIN : 0;
@@ -210,6 +251,17 @@ int axnpu_rpc_call(struct axnpu_rpc *rpc, struct zllm_npu_rpc_msg *msg,
 	}
 	if (pending == ZLLM_NPU_RPC_RING_SIZE || (pending && size)) {
 		return -EBUSY;
+	}
+	if (stream) {
+		struct zllm_npu_rpc_decode_stream_hdr *sh = zllm_npu_rpc_stream(w);
+
+		if (msg->command != ZLLM_NPU_RPC_DECODE_BATCH || !stream->limit ||
+		    stream->limit > ZLLM_NPU_RPC_STREAM_CAPACITY) {
+			return -EINVAL;
+		}
+		stream->count = 0;
+		__atomic_store_n(&sh->magic, 0, __ATOMIC_RELEASE);
+		clean(sh, sizeof(*sh));
 	}
 	if (size) {
 		void *dst = (uint8_t *)w + offset;
@@ -245,6 +297,18 @@ int axnpu_rpc_call(struct axnpu_rpc *rpc, struct zllm_npu_rpc_msg *msg,
 #endif
 	for (;;) {
 		rc = consume(rpc, msg);
+		if (stream && (!rc || rc == -EAGAIN)) {
+			uint32_t before = stream->count;
+			int err = drain_stream(zllm_npu_rpc_stream(w), stream, rc ? NULL : msg);
+
+			if (err) {
+				return err;
+			}
+			/* Bound stalls per decode step, even for long generations. */
+			if (stream->count != before) {
+				deadline = now_ms() + timeout_ms;
+			}
+		}
 		if (rc != -EAGAIN) {
 			return rc ? rc : msg->status;
 		}
@@ -253,6 +317,12 @@ int axnpu_rpc_call(struct axnpu_rpc *rpc, struct zllm_npu_rpc_msg *msg,
 		if (remaining <= 0) {
 			return -ETIMEDOUT;
 		}
-		wait_reply(remaining);
+		wait_reply(remaining, stream && stream->on_token);
 	}
+}
+
+int axnpu_rpc_call(struct axnpu_rpc *rpc, struct zllm_npu_rpc_msg *msg,
+		   const void *payload, uint32_t size, int timeout_ms)
+{
+	return axnpu_rpc_call_stream(rpc, msg, payload, size, timeout_ms, NULL);
 }

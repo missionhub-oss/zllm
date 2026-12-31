@@ -521,6 +521,22 @@ static int upload(uint32_t *bytes_inout)
 	return upload_single(*bytes_inout);
 }
 
+static void profile_rpc(uint64_t tx, uint32_t n, uint64_t request)
+{
+	if (!status.prof_mode) {
+		return;
+	}
+	uint64_t rx = k_cycle_get_64();
+	struct axnpu_prof_event e = {
+		tx, tx, AX_TRACK_IPC, AX_OP_RPC_TX_BELL, AXNPU_PROF_NO_LAYER, n, request,
+	};
+
+	axnpu_prof_write(&vm0->header, vm0->events, AXNPU_PROF_VM0_COUNT, e);
+	e.start_tick = e.end_tick = rx;
+	e.op = AX_OP_RPC_RX_BELL;
+	axnpu_prof_write(&vm0->header, vm0->events, AXNPU_PROF_VM0_COUNT, e);
+}
+
 static int forward(bool decode, const uint32_t *tokens, uint32_t n, uint32_t *next)
 {
 	struct zllm_npu_rpc_msg msg = {
@@ -531,18 +547,7 @@ static int forward(bool decode, const uint32_t *tokens, uint32_t n, uint32_t *ne
 	int rc = axnpu_rpc_call(&rpc, &msg, tokens, n * sizeof(*tokens),
 				decode ? REQUEST_MS : PREFILL_MS);
 
-	if (status.prof_mode) {
-		uint64_t rx = k_cycle_get_64();
-		struct axnpu_prof_event e = {
-			tx, tx, AX_TRACK_IPC, AX_OP_RPC_TX_BELL, AXNPU_PROF_NO_LAYER,
-			n, msg.request_id,
-		};
-
-		axnpu_prof_write(&vm0->header, vm0->events, AXNPU_PROF_VM0_COUNT, e);
-		e.start_tick = e.end_tick = rx;
-		e.op = AX_OP_RPC_RX_BELL;
-		axnpu_prof_write(&vm0->header, vm0->events, AXNPU_PROF_VM0_COUNT, e);
-	}
+	profile_rpc(tx, n, msg.request_id);
 	if (!rc && msg.arg0 > UINT32_MAX) {
 		rc = -EPROTO;
 	}
@@ -583,6 +588,9 @@ static int connect_peer(bool reset)
 		uint32_t bytes = status.model_bytes;
 
 		rc = upload(&bytes);
+		if (!rc && status.history_count > ARRAY_SIZE(history)) {
+			return -ENOSPC;
+		}
 		if (!rc && status.history_count) {
 			rc = forward(false, history, status.history_count, NULL);
 		}
@@ -839,6 +847,75 @@ int axnpu_vm_decode(uint32_t slot, uint32_t token, uint32_t *next)
 		}
 		status.history_count++;
 	}
+out:
+	status.last_error = rc;
+	k_mutex_unlock(&control);
+	return rc;
+}
+
+int axnpu_vm_decode_batch(uint32_t slot, uint32_t first_token, uint32_t max_steps,
+			  uint32_t eos_1, uint32_t eos_2, uint32_t im_end,
+			  uint32_t *out_tokens, uint32_t *out_count, uint32_t *out_stop_reason,
+			  axnpu_token_cb_t on_token, void *user)
+{
+	if (!out_count || !out_stop_reason || !max_steps ||
+	    max_steps > ZLLM_NPU_RPC_STREAM_CAPACITY) {
+		return -EINVAL;
+	}
+	*out_count = 0;
+	*out_stop_reason = ZLLM_NPU_RPC_STOP_MAX_TOKENS;
+	if (atomic_get(&recovering) || k_mutex_lock(&control, K_MSEC(5000))) {
+		return -EBUSY;
+	}
+	int rc;
+
+	if (!status.online || !status.model_bytes || status.verify) {
+		rc = -ENODEV;
+		goto out;
+	}
+	if (active_slot != slot) {
+		rc = -EINVAL;
+		goto out;
+	}
+	struct zllm_npu_rpc_decode_batch_req req = {
+		.first_token = ZLLM_NPU_RPC_LE32(first_token),
+		.max_steps = ZLLM_NPU_RPC_LE32(max_steps),
+		.eos_1 = ZLLM_NPU_RPC_LE32(eos_1),
+		.eos_2 = ZLLM_NPU_RPC_LE32(eos_2),
+		.im_end = ZLLM_NPU_RPC_LE32(im_end),
+	};
+	struct zllm_npu_rpc_msg msg = {
+		.command = ZLLM_NPU_RPC_DECODE_BATCH, .model_id = 1, .session_id = 1,
+	};
+	struct axnpu_rpc_stream stream = {
+		.limit = max_steps, .on_token = on_token, .user = user,
+	};
+	uint64_t tx = status.prof_mode ? k_cycle_get_64() : 0;
+
+	rc = axnpu_rpc_call_stream(&rpc, &msg, &req, sizeof(req), REQUEST_MS, &stream);
+	uint32_t steps = zllm_npu_rpc_decode_steps(stream.count, (uint32_t)msg.arg1);
+
+	profile_rpc(tx, steps, msg.request_id);
+	if (rc && rc != msg.status) {
+		goto out;
+	}
+	/* The serialized transport keeps RX stable until the next request. */
+	const uint32_t *tokens = zllm_npu_rpc_stream(rpc.window)->tokens;
+
+	if (out_tokens) {
+		memcpy(out_tokens, tokens, stream.count * sizeof(*tokens));
+	}
+	/* Replay needs the inputs, including the one that predicted EOS. */
+	if (steps && status.history_count < ARRAY_SIZE(history)) {
+		uint32_t n = MIN(steps, ARRAY_SIZE(history) - status.history_count);
+		uint32_t *dst = history + status.history_count;
+
+		dst[0] = first_token;
+		memcpy(dst + 1, tokens, (n - 1U) * sizeof(*tokens));
+	}
+	status.history_count += steps;
+	*out_count = stream.count;
+	*out_stop_reason = (uint32_t)msg.arg1;
 out:
 	status.last_error = rc;
 	k_mutex_unlock(&control);

@@ -14,6 +14,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #define RING_HOST       _IO('Z', 0x01)
@@ -54,8 +55,76 @@ static int unload(bool quiesce)
 	return 0;
 }
 
-static int dispatch(const struct zllm_npu_rpc_msg *q, const uint8_t *payload,
-		    struct zllm_npu_rpc_msg *reply)
+static int decode_batch(struct zllm_npu_rpc_control *w, const struct zllm_npu_rpc_msg *q,
+			const uint8_t *payload, struct zllm_npu_rpc_msg *reply)
+{
+	struct zllm_npu_rpc_decode_batch_req req;
+	struct zllm_npu_rpc_decode_stream_hdr *sh = zllm_npu_rpc_stream(w);
+
+	if (ZLLM_NPU_RPC_LE32(q->payload_size) != sizeof(req)) {
+		return -EINVAL;
+	}
+	memcpy(&req, payload, sizeof(req));
+	uint32_t steps = ZLLM_NPU_RPC_LE32(req.max_steps);
+	uint32_t cur = ZLLM_NPU_RPC_LE32(req.first_token);
+	uint32_t eos_1 = ZLLM_NPU_RPC_LE32(req.eos_1);
+	uint32_t eos_2 = ZLLM_NPU_RPC_LE32(req.eos_2);
+	uint32_t im_end = ZLLM_NPU_RPC_LE32(req.im_end);
+	uint32_t produced = 0, reason = ZLLM_NPU_RPC_STOP_MAX_TOKENS;
+	int rc = 0;
+
+	if (!steps || steps > ZLLM_NPU_RPC_STREAM_CAPACITY || req.flags) {
+		return -EINVAL;
+	}
+	sh->count = 0;
+	sh->done = 0;
+	sh->status = 0;
+	sh->stop_reason = 0;
+	memset(sh->reserved, 0, sizeof(sh->reserved));
+	__atomic_store_n(&sh->magic, ZLLM_NPU_RPC_LE32(ZLLM_NPU_RPC_MAGIC), __ATOMIC_RELEASE);
+	while (produced < steps) {
+		uint32_t next = cur;
+
+		if (stopping) {
+			rc = -EINTR;
+			break;
+		}
+		if (state.count == MAX_TOKENS) {
+			reason = ZLLM_NPU_RPC_STOP_KV_LIMIT;
+			break;
+		}
+		ax_llm_prof_step_begin(axrt, 1, produced ? 0 : ZLLM_NPU_RPC_LE64(q->request_id));
+		if (!verify) {
+			rc = ax_llm_decode(axrt, cur, &next);
+		}
+		ax_llm_prof_step_end(axrt, 1);
+		if (rc == -ENOSPC) {
+			reason = ZLLM_NPU_RPC_STOP_KV_LIMIT;
+			rc = 0;
+			break;
+		}
+		if (rc) {
+			break;
+		}
+		state.history[state.count++] = cur;
+		if (zllm_npu_rpc_is_eos(next, eos_1, eos_2, im_end)) {
+			reason = ZLLM_NPU_RPC_STOP_EOS;
+			break;
+		}
+		sh->tokens[produced++] = ZLLM_NPU_RPC_LE32(next);
+		__atomic_store_n(&sh->count, ZLLM_NPU_RPC_LE32(produced), __ATOMIC_RELEASE);
+		cur = next;
+	}
+	sh->stop_reason = ZLLM_NPU_RPC_LE32(reason);
+	sh->status = (int32_t)ZLLM_NPU_RPC_LE32(rc);
+	__atomic_store_n(&sh->done, ZLLM_NPU_RPC_LE32(1), __ATOMIC_RELEASE);
+	reply->arg0 = ZLLM_NPU_RPC_LE64(produced);
+	reply->arg1 = ZLLM_NPU_RPC_LE64(reason);
+	return rc;
+}
+
+static int dispatch(struct zllm_npu_rpc_control *w, const struct zllm_npu_rpc_msg *q,
+		    const uint8_t *payload, struct zllm_npu_rpc_msg *reply)
 {
 	uint16_t cmd = ZLLM_NPU_RPC_LE16(q->command);
 	uint64_t model = ZLLM_NPU_RPC_LE64(q->model_id);
@@ -70,7 +139,8 @@ static int dispatch(const struct zllm_npu_rpc_msg *q, const uint8_t *payload,
 	}
 	if (size && cmd != ZLLM_NPU_RPC_MODEL_CHUNK && cmd != ZLLM_NPU_RPC_PREFILL &&
 	    cmd != ZLLM_NPU_RPC_DECODE_STEP && cmd != ZLLM_NPU_RPC_MODEL_OPEN_PATH &&
-	    cmd != ZLLM_NPU_RPC_SAMPLE_CFG && cmd != ZLLM_NPU_RPC_VISION_ENCODE) {
+	    cmd != ZLLM_NPU_RPC_SAMPLE_CFG && cmd != ZLLM_NPU_RPC_VISION_ENCODE &&
+	    cmd != ZLLM_NPU_RPC_DECODE_BATCH) {
 		return -EINVAL;
 	}
 	if (cmd == ZLLM_NPU_RPC_NPU_QUIESCE) {
@@ -297,6 +367,8 @@ static int dispatch(const struct zllm_npu_rpc_msg *q, const uint8_t *payload,
 		reply->arg1 = ZLLM_NPU_RPC_LE64(vhid);
 		return 0;
 	}
+	case ZLLM_NPU_RPC_DECODE_BATCH:
+		return decode_batch(w, q, payload, reply);
 	case ZLLM_NPU_RPC_PREFILL:
 	case ZLLM_NPU_RPC_DECODE_STEP: {
 		uint32_t n = size / sizeof(uint32_t);
@@ -399,7 +471,7 @@ static int process(struct zllm_npu_rpc_control *w)
 	} else if (!zllm_npu_rpc_payload_valid(1, offset, size)) {
 		rc = -EINVAL;
 	} else {
-		rc = dispatch(&q, (uint8_t *)w + offset, &reply);
+		rc = dispatch(w, &q, (uint8_t *)w + offset, &reply);
 	}
 	reply.status = (int32_t)ZLLM_NPU_RPC_LE32(rc);
 	w->rx[rx % ZLLM_NPU_RPC_RING_SIZE] = reply;
@@ -414,9 +486,18 @@ static void stop(int signo)
 	stopping = 1;
 }
 
+static uint64_t monotonic_us(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000000U + ts.tv_nsec / 1000U;
+}
+
 static int serve(int fd, bool file, struct zllm_npu_rpc_control *w)
 {
 	struct pollfd pfd = { .fd = fd, .events = POLLIN };
+	uint64_t spin_until = 0;
 
 	while (!stopping) {
 		int rc = process(w);
@@ -428,8 +509,13 @@ static int serve(int fd, bool file, struct zllm_npu_rpc_control *w)
 			if (!file && ioctl(fd, RING_HOST) < 0) {
 				return -errno;
 			}
+			spin_until = monotonic_us() + 2000U;
 			continue;
 		}
+		if (spin_until && monotonic_us() < spin_until) {
+			continue;
+		}
+		spin_until = 0;
 		rc = file ? poll(NULL, 0, 1) : poll(&pfd, 1, 100);
 		if (rc < 0 && errno != EINTR) {
 			return -errno;

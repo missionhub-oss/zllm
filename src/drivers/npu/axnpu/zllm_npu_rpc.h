@@ -8,7 +8,7 @@
 /* All multibyte fields are little-endian, including the ring counters. */
 #define ZLLM_NPU_RPC_MAGIC        UINT32_C(0x504e415a) /* "ZANP" */
 #define ZLLM_NPU_RPC_ABI_MAJOR    1U
-#define ZLLM_NPU_RPC_ABI_MINOR    1U
+#define ZLLM_NPU_RPC_ABI_MINOR    2U
 #define ZLLM_NPU_RPC_WINDOW_SIZE  (64U * 1024U * 1024U)
 #define ZLLM_NPU_RPC_PROF_OFFSET  0x03c00000U
 #define ZLLM_NPU_RPC_CACHE_LINE   64U
@@ -49,6 +49,50 @@ enum zllm_npu_rpc_command {
 	ZLLM_NPU_RPC_SAMPLE_CFG = 17,
 	ZLLM_NPU_RPC_VISION_ENCODE = 18,
 	ZLLM_NPU_RPC_PROF_CTL = 19, /* arg0 selects off, events, PMU or reset */
+	ZLLM_NPU_RPC_DECODE_BATCH = 20,
+};
+
+enum zllm_npu_rpc_stop_reason {
+	ZLLM_NPU_RPC_STOP_MAX_TOKENS = 0,
+	ZLLM_NPU_RPC_STOP_EOS = 1,
+	ZLLM_NPU_RPC_STOP_KV_LIMIT = 2,
+};
+
+/* A prediction of EOS consumes its input without emitting another token. */
+static inline uint32_t zllm_npu_rpc_decode_steps(uint32_t produced, uint32_t reason)
+{
+	return produced + (reason == ZLLM_NPU_RPC_STOP_EOS);
+}
+
+struct zllm_npu_rpc_decode_batch_req {
+	uint32_t first_token;
+	uint32_t max_steps;
+	uint32_t eos_1;
+	uint32_t eos_2;
+	uint32_t im_end;
+	uint32_t flags;
+};
+
+/* All zero stop IDs disable EOS for fixed length benchmarks. */
+static inline int zllm_npu_rpc_is_eos(uint32_t token, uint32_t eos_1, uint32_t eos_2,
+				      uint32_t im_end)
+{
+	return ((eos_1 || eos_2 || im_end) && token == eos_1) ||
+	       (eos_2 && token == eos_2) || (im_end && token == im_end);
+}
+
+/* VM0 clears magic before submitting a batch. VM1 publishes magic, each
+ * immutable token prefix via count, then status and stop_reason via done.
+ * The final reply echoes count and stop_reason.
+ */
+struct zllm_npu_rpc_decode_stream_hdr {
+	_Alignas(ZLLM_NPU_RPC_CACHE_LINE) uint32_t magic;
+	uint32_t count;
+	uint32_t done;
+	uint32_t stop_reason;
+	int32_t status;
+	uint32_t reserved[11];
+	uint32_t tokens[];
 };
 
 struct zllm_npu_rpc_sample_cfg {
@@ -119,6 +163,15 @@ struct zllm_npu_rpc_control {
 
 #define ZLLM_NPU_RPC_TX_BEGIN 0x10000U
 #define ZLLM_NPU_RPC_RX_BEGIN (ZLLM_NPU_RPC_WINDOW_SIZE / 2U)
+#define ZLLM_NPU_RPC_STREAM_CAPACITY \
+	((ZLLM_NPU_RPC_PROF_OFFSET - ZLLM_NPU_RPC_RX_BEGIN - \
+	  sizeof(struct zllm_npu_rpc_decode_stream_hdr)) / sizeof(uint32_t))
+
+static inline struct zllm_npu_rpc_decode_stream_hdr *
+zllm_npu_rpc_stream(struct zllm_npu_rpc_control *w)
+{
+	return (void *)((uint8_t *)w + ZLLM_NPU_RPC_RX_BEGIN);
+}
 
 /* Call before first entry and each reset with the previous Host-owned
  * generation in CPU order (zero on first use). Keep the returned value
@@ -150,6 +203,8 @@ static inline int zllm_npu_rpc_payload_valid(int tx, uint32_t offset, uint32_t s
 		offset >= begin && offset < end && size <= end - offset;
 }
 
+_Static_assert(sizeof(struct zllm_npu_rpc_decode_batch_req) == 24, "batch request size");
+_Static_assert(offsetof(struct zllm_npu_rpc_decode_stream_hdr, tokens) == 64, "stream header");
 _Static_assert(sizeof(struct zllm_npu_rpc_index) == 64, "index size");
 _Static_assert(_Alignof(struct zllm_npu_rpc_index) == 64, "index alignment");
 _Static_assert(sizeof(struct zllm_npu_rpc_msg) == 64, "message size");

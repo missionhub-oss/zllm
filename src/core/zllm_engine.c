@@ -1345,6 +1345,12 @@ static uint32_t axnpu_bpe_encode(const uint8_t *text, uint32_t len,
 	return tok_encode_bpe(text, len, out_ids, max_ids);
 }
 
+static void axnpu_stream_token(uint32_t token, void *user)
+{
+	ARG_UNUSED(user);
+	print_qwen3_token(token, true);
+}
+
 static int run_axnpu_generation(const char *prompt, uint32_t max_tokens, bool raw_mode,
 				bool reset_kv, bool print_tokens, bool stream_output,
 				bool stream_markers)
@@ -1437,37 +1443,37 @@ static int run_axnpu_generation(const char *prompt, uint32_t max_tokens, bool ra
 
 	uint32_t n_gen = 0U;
 	uint32_t dec_steps = 0U;
-	const char *stop_reason = "max_tokens";
+	const char *stop_reason = "eos";
 	bool last_unfed = false;
 	uint64_t t_dec0 = k_cycle_get_64();
 
-	while (n_gen < eff_max && g_ax_kv_pos + 1U < max_seq) {
-		if (next_tok == g_ax_meta.eos_1 ||
-		    (g_ax_meta.eos_2 != 0U && next_tok == g_ax_meta.eos_2) ||
-		    (g_ax_meta.im_end_id != 0U && next_tok == g_ax_meta.im_end_id)) {
-			stop_reason = "eos";
-			break;
-		}
+	if (!zllm_npu_rpc_is_eos(next_tok, g_ax_meta.eos_1, g_ax_meta.eos_2,
+				 g_ax_meta.im_end_id)) {
+		uint32_t produced = 0U, reason = ZLLM_NPU_RPC_STOP_MAX_TOKENS;
+
 		g_ax_gen_buf[n_gen++] = next_tok;
 		if (stream_output) {
 			print_qwen3_token(next_tok, true);
 		}
-		if (n_gen >= eff_max) {
-			last_unfed = true;
-			stop_reason = (max_tokens == 0U) ? "kv_limit" : "max_tokens";
-			break;
+		if (eff_max > 1U) {
+			rc = axnpu_vm_decode_batch(0U, next_tok, eff_max - 1U,
+						   g_ax_meta.eos_1, g_ax_meta.eos_2,
+						   g_ax_meta.im_end_id, g_ax_gen_buf + 1,
+						   &produced, &reason,
+						   stream_output ? axnpu_stream_token : NULL, NULL);
 		}
-		if (g_ax_kv_pos + 1U >= max_seq) {
-			stop_reason = "kv_limit";
-			break;
-		}
-		rc = axnpu_vm_decode(0U, next_tok, &next_tok);
+		n_gen += produced;
+		dec_steps = zllm_npu_rpc_decode_steps(produced, reason);
+		g_ax_kv_pos += dec_steps;
 		if (rc != 0) {
 			printf("\n[axnpu] decode failed (%d)\n", rc);
 			return rc;
 		}
-		g_ax_kv_pos++;
-		dec_steps++;
+		last_unfed = reason != ZLLM_NPU_RPC_STOP_EOS;
+		if (last_unfed) {
+			stop_reason = (max_tokens == 0U || reason == ZLLM_NPU_RPC_STOP_KV_LIMIT)
+				      ? "kv_limit" : "max_tokens";
+		}
 	}
 	uint64_t t_dec1 = k_cycle_get_64();
 
@@ -1477,7 +1483,7 @@ static int run_axnpu_generation(const char *prompt, uint32_t max_tokens, bool ra
 		uint32_t n_close = 0U;
 
 		if (last_unfed && g_ax_kv_pos + 1U < max_seq) {
-			close_toks[n_close++] = next_tok;
+			close_toks[n_close++] = g_ax_gen_buf[n_gen - 1U];
 		}
 #ifdef CONFIG_ZLLM_RUNTIME
 		struct zllm_chat_special_toks sp = {
@@ -1656,7 +1662,7 @@ int zllm_engine_bench_pp_tg(uint32_t n_prompt, uint32_t n_gen_steps, bool do_pro
 	if (g_eng.path == ZLLM_ENGINE_AXNPU) {
 		uint32_t max_seq = g_ax_meta.max_seq ? g_ax_meta.max_seq : CONFIG_LLM_DEFAULT_CTX;
 
-		if (max_seq < n_prompt + n_gen_steps + 1U) {
+		if (n_prompt >= max_seq || n_gen_steps >= max_seq - n_prompt) {
 			printf("[bench] NPU context %u too small for %u tokens\n",
 			       max_seq, n_prompt + n_gen_steps);
 			return -EINVAL;
@@ -1683,15 +1689,18 @@ int zllm_engine_bench_pp_tg(uint32_t n_prompt, uint32_t n_gen_steps, bool do_pro
 		uint64_t t_dec1 = t_pre1;
 
 		if (n_gen_steps > 0U) {
+			uint32_t produced, reason;
+
 			t_dec0 = k_cycle_get_64();
-			for (uint32_t i = 0U; i < n_gen_steps; ++i) {
-				rc = axnpu_vm_decode(0U, tok, &tok);
-				if (rc != 0) {
-					printf("[bench] axnpu decode failed (%d)\n", rc);
-					return rc;
-				}
-			}
+			rc = axnpu_vm_decode_batch(0U, tok, n_gen_steps, 0U, 0U, 0U, NULL,
+						   &produced, &reason, NULL, NULL);
 			t_dec1 = k_cycle_get_64();
+			if (rc || produced != n_gen_steps) {
+				rc = rc ? rc : -ENOSPC;
+				printf("[bench] axnpu decode failed (%d)\n", rc);
+				axnpu_vm_clear(0U);
+				return rc;
+			}
 		}
 		axnpu_vm_clear(0U);
 
