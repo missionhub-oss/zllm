@@ -61,7 +61,7 @@ static void adapt_step(struct hw_state *s, const struct hw_reference *ref,
     /* Move the swing ankle under the predicted fall while keeping the foot parallel. */
     float predicted = error + 0.10f * s->pitch_rate;
     float excursion = predicted - clampf(predicted, -0.025f, 0.025f);
-    float placement = fade * clampf(-0.38f * excursion, -0.09f, 0.09f);
+    float placement = fade * clampf(-0.60f * excursion, -0.15f, 0.15f);
     float lean = 0.20f * fmaxf(grade, 0.0f);
     for (int side = 0; side < 2; ++side) {
         int j = side * 6 + 2;
@@ -87,7 +87,10 @@ static void adapt_step(struct hw_state *s, const struct hw_reference *ref,
         }
         out->q[j + 2] += load * clampf(0.55f * error + 0.075f * s->pitch_rate, -0.15f, 0.15f);
         out->q[j] += load * clampf(0.25f * error + 0.018f * s->pitch_rate, -0.12f, 0.12f);
-        float shift = (1.0f - support) * placement;
+        /* Retain part of the correction through heel strike and unload it gradually. */
+        float transfer = side == stance ? smooth(1.0f - phase / 0.60f)
+                                        : smooth((phase - 0.70f) / 0.30f);
+        float shift = (1.0f - support + 0.30f * support * transfer) * placement;
         out->q[j] += shift - lean;
         out->q[j + 2] -= shift;
     }
