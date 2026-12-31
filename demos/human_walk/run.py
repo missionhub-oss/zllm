@@ -99,7 +99,7 @@ def trial(out, backend, seed, plant_name="electric", qemu=None):
         "git": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
         "demo_dirty": bool(
             subprocess.check_output(
-                ["git", "status", "--porcelain", "--", "demo/human_walk"], cwd=ROOT
+                ["git", "status", "--porcelain", "--", HERE.relative_to(ROOT)], cwd=ROOT
             )
         ),
         "runner": {file.name: digest(file) for file in sorted(HERE.glob("*.py"))},

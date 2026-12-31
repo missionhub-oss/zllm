@@ -1,13 +1,13 @@
 # 离线机器人步态评测 Python 接口文档
 
-`demo.human_walk.gait` 提供纯 Python 与 `numpy` 实现的离线步态评测接口，运行时仅依赖标准库与 `numpy`，不依赖 `ezc3d`、物理引擎或神经网络，供主程序直接传入仿真或真机采样数组完成评估。
+`demos.human_walk.gait` 接收仿真或真机采集的时间序列。离线评测只依赖 Python 标准库和 NumPy。
 
 ## 模块导出
 
-从 `demo.human_walk.gait` 导入以下常量、数据结构与函数。
+从 `demos.human_walk.gait` 导入以下常量、数据结构与函数。
 
 ```python
-from demo.human_walk.gait import (
+from demos.human_walk.gait import (
     CANONICAL_CYCLE_CHANNELS,
     JOINT_NAMES,
     PHASE_POINTS,
@@ -158,7 +158,7 @@ def evaluate_single_cycle(
 
 ```python
 import numpy as np
-from demo.human_walk.gait import evaluate_gait, load_reference
+from demos.human_walk.gait import evaluate_gait, load_reference
 
 ref = load_reference()
 

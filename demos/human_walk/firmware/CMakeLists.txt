@@ -8,7 +8,7 @@ find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
 project(zllm_human_walk LANGUAGES C ASM)
 
 if(NOT EXISTS "${WALK_REFERENCE}" OR NOT WALK_POLICY_ID)
-  message(FATAL_ERROR "Build with demo/human_walk/build.py to generate the reference motion")
+  message(FATAL_ERROR "Run ${CMAKE_CURRENT_SOURCE_DIR}/../build.py to generate the reference motion")
 endif()
 set_source_files_properties(reference.S PROPERTIES OBJECT_DEPENDS "${WALK_REFERENCE}")
 target_compile_definitions(app PRIVATE WALK_REFERENCE="${WALK_REFERENCE}" WALK_POLICY_ID="${WALK_POLICY_ID}")

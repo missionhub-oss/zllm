@@ -145,6 +145,7 @@ def build(policy, zephyr, with_qemu, native_only):
         run(
             "west",
             "build",
+            "--pristine=auto",
             "-b",
             CONFIG["zephyr"]["board"],
             "-s",

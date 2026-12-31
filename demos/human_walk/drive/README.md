@@ -54,7 +54,7 @@ flowchart LR
 ```sh
 mkdir -p .walk-work
 export TMPDIR="$PWD/.walk-work"
-cc -std=c17 -O3 -Wall -Wextra -Werror demo/human_walk/drive/drive.c \
-    demo/human_walk/drive/check.c -lm -o .walk-work/check-drive
+cc -std=c17 -O3 -Wall -Wextra -Werror demos/human_walk/drive/drive.c \
+    demos/human_walk/drive/check.c -lm -o .walk-work/check-drive
 .walk-work/check-drive
 ```

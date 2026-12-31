@@ -9,7 +9,7 @@
 ```sh
 brew install uv python@3.12 cmake ninja dtc pkg-config glib pixman ffmpeg node
 export ZEPHYR_SDK_INSTALL_DIR="$HOME/.tools/zephyr-sdk-1.0.1"
-python3.12 demo/human_walk/demo.py --out .walk-work/runs/walk
+python3.12 demos/human_walk/demo.py --out .walk-work/runs/walk
 ```
 
 [入口程序](demo.py) 创建 Python 环境，按 [版本配置](experiment.toml) 准备 Zephyr、QEMU 与 [主板补丁](patches/ax650x-clock.patch)，从 [机器人模型仓库](https://github.com/HybridRobotics/berkeley-humanoid-lite-assets/tree/fc90fedd008b1e56a22e3c5221548d6b24f49707) 获取固定版本的 MJCF 与网格。模型加载规则在 [robot.py](robot.py)。Python 依赖在 [requirements.txt](requirements.txt)，三维回放依赖在 [web/package-lock.json](web/package-lock.json)。工具将源码依赖、中间产物和实验输出放在 Git 忽略的 `.walk-work/` 下。
@@ -59,7 +59,7 @@ flowchart LR
 export TMPDIR="$PWD/.walk-work"
 export PYTHONDONTWRITEBYTECODE=1
 PY="$PWD/.walk-work/venv/bin/python"
-DEMO="$PWD/demo/human_walk"
+DEMO="$PWD/demos/human_walk"
 "$PY" "$DEMO/run.py" --out .walk-work/runs/repeat
 "$PY" "$DEMO/verify.py" .walk-work/runs/walk --compare .walk-work/runs/repeat
 "$PY" "$DEMO/test_io.py" .walk-work/runs/walk --out .walk-work/runs/faults

@@ -755,7 +755,7 @@ def main() -> None:
     parser.add_argument(
         "--out-dir",
         type=Path,
-        default=Path("demo/human_walk/gait"),
+        default=Path(__file__).resolve().parent,
         help="Output directory for reference_gait.npz and reference_summary.json",
     )
     parser.add_argument(

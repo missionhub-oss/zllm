@@ -38,7 +38,7 @@ export TMPDIR="$PWD/.walk-work"
 export ZEPHYR_BASE="$PWD/.walk-work/zephyr-ws/zephyr"
 export PATH="$PWD/.walk-work/venv/bin:$PATH"
 PY="$PWD/.walk-work/venv/bin/python"
-DEMO="$PWD/demo/human_walk"
+DEMO="$PWD/demos/human_walk"
 "$PY" "$DEMO/iterations/restore.py" 1 .walk-work/policy-1
 "$PY" "$DEMO/build.py" --policy .walk-work/policy-1
 "$PY" "$DEMO/run.py" --seed 104 --out .walk-work/runs/round1-104
