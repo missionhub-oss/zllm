@@ -1,0 +1,10 @@
+# Copyright (c) 2026 Process Mission
+# SPDX-License-Identifier: Apache-2.0
+
+config SOC_AX8850
+	select ARM64
+	select CPU_CORTEX_A55
+	select ARM_ARCH_TIMER
+
+config SOC_PART_NUMBER
+	default "AX8850" if SOC_AX8850

@@ -1,0 +1,4 @@
+family:
+- name: axera
+  socs:
+  - name: ax8850
