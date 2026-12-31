@@ -49,6 +49,12 @@ struct hw_state {
     float pitch_i;
     float yaw_i;
     float heading;
+    float body_pitch;
+    float pitch_rate;
+    float roll_rate;
+    float sole_grade;
+    float grade;
+    float leg_offset[2][3];
 };
 
 void hw_control(struct hw_state *state, const struct hw_reference *plan,
