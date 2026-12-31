@@ -146,8 +146,12 @@ class Board:
         self.clocks["tick_ns"] = self.tick_ns
         self.clocks["boot_wall_ns"] = time.monotonic_ns() - self.started
         self.clocks["timer_hz"] = hz
-        self.proc.stdin.write(b"zllm gait start\r")
-        self.proc.stdin.flush()
+        # Give the UART an event loop turn for each byte before the idle CPUs
+        # can advance the virtual clock directly to the first sensor deadline.
+        for n, byte in enumerate(b"zllm gait start\r", 1):
+            self.proc.stdin.write(bytes([byte]))
+            self.proc.stdin.flush()
+            self.advance_to(SHELL_NS + n * PERIOD_NS)
         self.origin = self.advance_to(START_NS)
         self._expect(2)
         self.clocks["start_icount"] = self.query("query-replay")["icount"]
