@@ -1,0 +1,9 @@
+# Copyright (c) 2026 Process Mission
+# SPDX-License-Identifier: Apache-2.0
+
+config SOC_AX8850
+	bool
+	select SOC_FAMILY_AXERA
+
+config SOC
+	default "ax8850" if SOC_AX8850

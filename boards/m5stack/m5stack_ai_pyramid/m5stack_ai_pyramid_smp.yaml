@@ -1,0 +1,10 @@
+identifier: m5stack_ai_pyramid/ax8850/smp
+name: M5Stack AI Pyramid SMP
+type: mcu
+arch: arm64
+toolchain:
+  - zephyr
+  - cross-compile
+ram: 131072
+supported:
+  - smp

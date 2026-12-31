@@ -1,0 +1,5 @@
+# Copyright (c) 2026 Process Mission
+# SPDX-License-Identifier: Apache-2.0
+
+config BOARD_M5STACK_AI_PYRAMID
+	select SOC_AX8850

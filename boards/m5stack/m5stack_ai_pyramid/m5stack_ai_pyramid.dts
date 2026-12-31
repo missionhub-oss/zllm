@@ -1,0 +1,31 @@
+/*
+ * Copyright (c) 2026 Process Mission
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/dts-v1/;
+
+#include <common/mem.h>
+#include <arm64/axera/ax8850.dtsi>
+
+/ {
+	compatible = "m5stack,ai-pyramid", "axera,ax8850";
+	model = "M5Stack AI Pyramid";
+
+	chosen {
+		zephyr,console = &uart1;
+		zephyr,shell-uart = &uart1;
+		zephyr,sram = &dram;
+	};
+
+	dram: memory@280000000 {
+		compatible = "mmio-sram";
+		reg = <0x2 0x80000000 0x0 DT_SIZE_M(128)>;
+		device_type = "memory";
+	};
+};
+
+&uart1 {
+	current-speed = <115200>;
+	status = "okay";
+};

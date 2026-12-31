@@ -12,6 +12,8 @@
 #include "shell_common.h"
 #ifdef CONFIG_LLM_RK3588
 #include "rk3588.h"
+#elif defined(CONFIG_LLM_AX8850) && defined(CONFIG_SMP)
+#include "ax8850.h"
 #endif
 
 static void print_zephyr_logo(void)
@@ -111,6 +113,16 @@ int main(void)
 	printf("[cpu] verified %u cores, inference entry on CPU %d (A76)\n",
 	       arch_num_cpus(), llm_rk3588_cpu(0));
 	return llm_rk3588_run(run_app, NULL, 0, NULL);
+#elif defined(CONFIG_LLM_AX8850) && defined(CONFIG_SMP)
+	int rc = llm_ax8850_init();
+
+	if (rc) {
+		printf("[err] AX8850 CPU setup failed: %d\n", rc);
+		return rc;
+	}
+	printf("[cpu] verified %u cores, inference entry on CPU %d (A55)\n",
+	       arch_num_cpus(), llm_ax8850_cpu(0));
+	return llm_ax8850_run(run_app, NULL, 0, NULL);
 #else
 	return run_app(NULL, 0, NULL);
 #endif

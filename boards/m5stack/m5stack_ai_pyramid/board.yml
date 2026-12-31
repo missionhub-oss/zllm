@@ -1,0 +1,8 @@
+board:
+  name: m5stack_ai_pyramid
+  full_name: AI Pyramid
+  vendor: m5stack
+  socs:
+  - name: ax8850
+    variants:
+    - name: smp

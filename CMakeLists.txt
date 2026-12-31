@@ -19,6 +19,7 @@ target_include_directories(app PRIVATE
   src/arch/arm64
   src/arch/x86_64
   src/socs/rk3588
+  src/socs/ax8850
   src/drivers/npu/rknpu
   src/boards/qemu_cortex_a53
   src/runtime
@@ -61,6 +62,9 @@ target_compile_options(app PRIVATE -O3)
 
 target_sources_ifdef(CONFIG_LLM_SME_PREFILL app PRIVATE src/arch/arm64/sme_arm64.S)
 target_sources_ifdef(CONFIG_LLM_RK3588 app PRIVATE src/socs/rk3588/rk3588.c)
+if(CONFIG_LLM_AX8850 AND CONFIG_SMP)
+  target_sources(app PRIVATE src/socs/ax8850/ax8850.c)
+endif()
 target_sources_ifdef(CONFIG_LLM_DECODE_EXPERIMENTS app PRIVATE
   src/arch/arm64/w4.c
   src/core/spec.c

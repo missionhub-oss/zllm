@@ -16,6 +16,8 @@
 #endif
 #ifdef CONFIG_LLM_RK3588
 #include "rk3588.h"
+#elif defined(CONFIG_LLM_AX8850) && defined(CONFIG_SMP)
+#include "ax8850.h"
 #endif
 
 #define TP_WORKER_STACK_SIZE 8192
@@ -368,6 +370,8 @@ int tp_init(uint32_t max_threads)
 #ifdef CONFIG_SCHED_CPU_MASK
 #ifdef CONFIG_LLM_RK3588
 		int cpu = llm_rk3588_cpu(i);
+#elif defined(CONFIG_LLM_AX8850) && defined(CONFIG_SMP)
+		int cpu = llm_ax8850_cpu(i);
 #else
 		int cpu = (int)i;
 #endif
