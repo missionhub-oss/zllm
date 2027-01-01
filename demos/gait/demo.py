@@ -6,7 +6,7 @@ import time
 import tomllib
 from pathlib import Path
 
-from terrain import add_arguments, from_args
+from simulation.terrain import add_arguments, from_args
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -18,7 +18,7 @@ def run(*command, cwd=ROOT):
     subprocess.run(command, cwd=cwd, check=True)
 
 
-def prepare():
+def prepare(sources=None):
     WORK.mkdir(parents=True, exist_ok=True)
     os.environ.update(
         TMPDIR=str(WORK),
@@ -43,27 +43,9 @@ def prepare():
         run("uv", "venv", "--python", "3.12", python.parents[1])
     run("uv", "pip", "install", "--python", python, "-r", HERE / "requirements.txt")
     os.environ["PATH"] = str(python.parent) + os.pathsep + os.environ["PATH"]
-    zephyr = CONFIG["zephyr"]
-    workspace = WORK / "zephyr-ws"
-    source = Path(os.getenv("ZEPHYR_BASE", workspace / "zephyr")).resolve()
-    if not source.exists() and "ZEPHYR_BASE" not in os.environ:
-        run("git", "clone", "--depth=1", "--branch", zephyr["revision"], zephyr["repo"], source)
-    actual = subprocess.check_output(
-        ["git", "rev-parse", "HEAD"], cwd=source, text=True
-    ).strip()
-    if actual != zephyr["commit"]:
-        raise SystemExit(
-            f"Expected Zephyr {zephyr['revision']}. Unset ZEPHYR_BASE for a local checkout."
-        )
-    if source == workspace / "zephyr" and not (workspace / ".west/config").is_file():
-        (workspace / ".west").mkdir(exist_ok=True)
-        for key, value in (
-            ("manifest.path", "zephyr"),
-            ("manifest.file", "west.yml"),
-            ("zephyr.base", "zephyr"),
-        ):
-            run("west", "config", "--local", key, value, cwd=workspace)
-    os.environ["ZEPHYR_BASE"] = str(source)
+    options = ["--sources", sources.resolve()] if sources else []
+    run(python, HERE / "workspace.py", *options)
+    os.environ.setdefault("ZEPHYR_BASE", str(WORK / "zephyr-ws/zephyr"))
     return python
 
 
@@ -74,13 +56,18 @@ if __name__ == "__main__":
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--out", type=Path)
     parser.add_argument("--build-only", action="store_true")
+    parser.add_argument("--setup", action="store_true", help="Prepare the local west workspace")
+    parser.add_argument("--sources", type=Path, help="Use a Gait source archive as west cache")
     parser.add_argument("--no-video", action="store_true")
     parser.add_argument("--camera-hz", type=int, choices=(25, 50), default=25)
     parser.add_argument("--pipeline", action="store_true", help="Render during camera readout")
     add_arguments(parser, paired=True)
     args = parser.parse_args()
     terrain = from_args(args)
-    python = prepare()
+    python = prepare(args.sources)
+    if args.setup:
+        print(f"cd {WORK} && ./venv/bin/west gait")
+        raise SystemExit(0)
     options = [] if "WALK_QEMU" in os.environ else ["--with-qemu"]
     run(python, HERE / "build.py", *options)
     if not args.build_only:

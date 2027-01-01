@@ -5,10 +5,10 @@ from pathlib import Path
 import numpy as np
 
 from build import CONFIG
-from contacts import FEATURES
 from reference import evaluate_gait, evaluate_single_cycle, load_reference
-from terrain import load_course
-from track import FINISH_M
+from simulation.contacts import FEATURES
+from simulation.terrain import load_course
+from simulation.track import FINISH_M
 
 
 def angles(qpos):

@@ -7,10 +7,10 @@ from pathlib import Path
 
 import numpy as np
 
-from bridge import HEADER, Board
 from build import WORK, reference_path
-from camera import FIELDS
-from sensors import PORT_FRAMES
+from communication.bridge import HEADER, Board
+from simulation.camera import FIELDS
+from simulation.sensors import PORT_FRAMES
 
 
 def exercise_camera(run, folder, qemu, build, frames, mode):

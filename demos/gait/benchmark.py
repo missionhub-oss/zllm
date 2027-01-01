@@ -8,10 +8,10 @@ from pathlib import Path
 
 import numpy as np
 
-from bridge import ENGINES, PERIOD_NS, Board
 from build import CONFIG, WORK, digest, reference_path
-from camera import FIELDS, HEIGHT, WIDTH
+from communication.bridge import ENGINES, PERIOD_NS, Board
 from run import write_json
+from simulation.camera import FIELDS, HEIGHT, WIDTH
 from timing import compile_probe, plugin_argument
 
 

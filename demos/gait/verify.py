@@ -5,9 +5,10 @@ from xml.etree import ElementTree as ET
 
 import numpy as np
 
-from bridge import ENGINES, PERIOD_NS, SHELL_NS, START_NS, Native
 from build import CONFIG, HERE, WORK, digest, reference_path
-from camera import (
+from communication.bridge import ENGINES, PERIOD_NS, SHELL_NS, START_NS, Native
+from evaluate import evaluate
+from simulation.camera import (
     FIELDS,
     HEIGHT,
     WIDTH,
@@ -16,10 +17,9 @@ from camera import (
     schedule,
     statistics,
 )
-from contacts import flight_events
-from evaluate import evaluate
-from sensors import DT_NS
-from terrain import load_course
+from simulation.contacts import flight_events
+from simulation.sensors import DT_NS
+from simulation.terrain import load_course
 
 
 def check_ground(directory, result, arrays):
@@ -223,10 +223,10 @@ def check_camera(directory, result, arrays, controller):
 
 
 def replay_physics(directory, result, arrays, terrain, plan, mode):
-    from observe import record
-    from robot import fetch, make_scene
     from run import initialize
-    from sensors import Instruments
+    from simulation.observe import record
+    from simulation.robot import fetch, make_scene
+    from simulation.sensors import Instruments
 
     params = result["settings"]
     assets = fetch(WORK / "src/berkeley")

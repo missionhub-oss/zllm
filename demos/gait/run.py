@@ -12,15 +12,15 @@ import mujoco as mj
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from bridge import ENGINES, PERIOD_NS, Board, Native
-from build import CONFIG, HERE, ROOT, WORK, digest, reference_path
-from camera import FIELDS, RATES, CameraStream, feedback_timing
+from build import CONFIG, HERE, ROOT, WORK, digest, reference_path, runner_sources
+from communication.bridge import ENGINES, PERIOD_NS, Board, Native
 from evaluate import evaluate
-from observe import record
-from robot import JOINTS, SIDES, fetch, make_scene
-from sensors import Instruments
-from terrain import FLAT, add_arguments, from_args
-from track import Track
+from simulation.camera import FIELDS, RATES, CameraStream, feedback_timing
+from simulation.observe import record
+from simulation.robot import JOINTS, SIDES, fetch, make_scene
+from simulation.sensors import Instruments
+from simulation.terrain import FLAT, add_arguments, from_args
+from simulation.track import Track
 
 
 def write_json(path, value):
@@ -114,6 +114,7 @@ def trial(
     engine="icount",
     camera_hz=25,
     pipeline=False,
+    viewer=None,
 ):
     if backend != "qemu" and engine != "icount":
         raise ValueError("Engine selection requires QEMU")
@@ -179,7 +180,7 @@ def trial(
                 ["git", "status", "--porcelain", "--", HERE.relative_to(ROOT)], cwd=ROOT
             )
         ),
-        "runner": {file.name: digest(file) for file in sorted(HERE.glob("*.py"))},
+        "runner": runner_sources(),
         "protocol": digest(HERE / "experiment.toml"),
         "gait_reference": digest(HERE / "reference/reference_gait.npz"),
         "gait_limits": digest(HERE / "reference/reference_summary.json"),
@@ -200,6 +201,8 @@ def trial(
                 pipeline=pipeline,
             )
             stack.callback(stream.camera.close)
+        if viewer is not None:
+            viewer.start(out, len(reference), model.nq, len(stream.pixels) if stream else 0)
         if backend == "qemu":
             ctl = Board(
                 stack,
@@ -214,7 +217,9 @@ def trial(
             )
         else:
             ctl = Native(WORK, reference, mode, camera=camera)
-        trace, support = record(ctl, plant, len(reference), terrain, stream)
+        trace, support = record(ctl, plant, len(reference), terrain, stream, viewer)
+        if viewer is not None:
+            viewer.complete()
         info["clocks"] = ctl.clocks
     if stream is not None:
         info["camera_fields"] = FIELDS[: trace["camera"].shape[1]]

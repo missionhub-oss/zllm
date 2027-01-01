@@ -74,7 +74,7 @@ GPT 6.3 Astra 在 [第 11 轮](11-compass.patch) 为长程步行启用磁力计�
 
 ## 头部相机与乱序道路
 
-Gemini 4 Neon 编写了 [QEMU 相机外设](../patches/ax650x-camera.patch)，GPT 6.3 Astra 编写 [Zephyr 视频驱动](../src/camera.c)、[传感器同步](../src/perception.c) 和 [C 图像算法](../policy/vision.c)。视觉线程接收完整像素。开发时可以检查 MuJoCo 的接触位置和法向力，运行时只允许板载传感器参与决策。
+Gemini 4 Neon 编写了 [QEMU 相机外设](../patches/ax650x-camera.patch)，GPT 6.3 Astra 编写 [Zephyr 视频驱动](../../../src/drivers/ax650x/camera.c)、[传感器同步](../firmware/perception.c) 和 [C 图像算法](../policy/vision.c)。视觉线程接收完整像素。开发时可以检查 MuJoCo 的接触位置和法向力，运行时只允许板载传感器参与决策。
 
 下表记录种子 101 至 106 的六次 `field` 跑步。中途倾倒、完成路线但缺少腾空的试验都计入分母。表中标识为策略摘要前十二位。复测要使用对应轮次的完整策略，并重新生成参考轨迹。
 

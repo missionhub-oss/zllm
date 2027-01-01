@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-#include "../../app.overlay"
+#include <zephyr/dt-bindings/memory-attr/memory-attr-arm64.h>
 
 / {
 	captured: memory@120000000 {

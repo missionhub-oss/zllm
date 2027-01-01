@@ -1,4 +1,6 @@
 mujoco==3.17.0
+glfw==2.11.1
+PyOpenGL==4.0.0
 numpy==2.3.5
 pillow==13.0.0
 scipy==1.18.1
@@ -6,6 +8,8 @@ ezc3d==1.7.3
 fast-simplification==0.2.0
 vqf==2.1.2
 west==1.5.0
+setuptools==84.2.1
+wheel==0.48.0
 pyelftools>=0.29
 PyYAML>=6
 packaging>=24

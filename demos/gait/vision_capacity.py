@@ -11,10 +11,10 @@ from tempfile import TemporaryDirectory
 
 import numpy as np
 
-from bridge import ENGINES
 from build import CONFIG, HERE, WORK, digest
-from camera import HEIGHT, WIDTH
+from communication.bridge import ENGINES
 from run import write_json
+from simulation.camera import HEIGHT, WIDTH
 
 OFFSET = 0x20000000
 LAYOUT = np.dtype(

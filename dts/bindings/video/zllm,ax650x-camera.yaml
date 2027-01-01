@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: Apache-2.0
+
+description: External RGB camera receiver for the AX650X simulator
+compatible: "zllm,ax650x-camera"
+include: base.yaml
+properties:
+  reg:
+    required: true
+  interrupts:
+    required: true
+  width:
+    type: int
+    required: true
+    description: Width of the RGB888 image in pixels
+  height:
+    type: int
+    required: true
+    description: Height of the RGB888 image in pixels
+  memory-region:
+    type: phandle
+    required: true
+    description: Uncached frame buffers for the receiver DMA engine

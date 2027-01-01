@@ -6,8 +6,8 @@ from xml.etree import ElementTree as ET
 import mujoco as mj
 import numpy as np
 
-from terrain import FLAT, Terrain, load_course, mixed_course
-from track import FINISH_M, Track
+from simulation.terrain import FLAT, Terrain, load_course, mixed_course
+from simulation.track import FINISH_M, Track
 
 
 class TerrainTest(unittest.TestCase):

@@ -7,7 +7,7 @@ from statistics import median
 from batch import batch
 from build import CONFIG, digest
 from run import write_json
-from track import Track
+from simulation.track import Track
 
 
 def read_trials(folder):

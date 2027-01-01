@@ -7,10 +7,10 @@ from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import asdict
 from pathlib import Path
 
-from build import CONFIG, HERE, ROOT, WORK, digest
+from build import CONFIG, HERE, ROOT, WORK, digest, runner_sources
 from evaluate import criteria
 from run import camera_options, course_for_seed, trial, write_json
-from terrain import FLAT, add_arguments, from_args, load_course, mixed_course
+from simulation.terrain import FLAT, add_arguments, from_args, load_course, mixed_course
 from verify import audit
 
 
@@ -143,7 +143,7 @@ def batch(
         "git": subprocess.check_output(
             ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True
         ).strip(),
-        "runner": {file.name: digest(file) for file in sorted(HERE.glob("*.py"))},
+        "runner": runner_sources(),
         "gait_reference": digest(HERE / "reference/reference_gait.npz"),
         "gait_limits": digest(HERE / "reference/reference_summary.json"),
     }

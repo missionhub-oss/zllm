@@ -3,6 +3,7 @@ import ctypes as ct
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -13,7 +14,8 @@ from pathlib import Path
 
 import mujoco as mj
 
-from robot import JOINTS, REVISION, fetch, make_scene
+from simulation.robot import JOINTS, REVISION, fetch, make_scene
+from workspace import PROJECTS, check
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -50,6 +52,42 @@ def digest(path):
         return hashlib.file_digest(source, "sha256").hexdigest()
 
 
+def runner_sources():
+    scripts = [
+        *HERE.glob("*.py"),
+        *HERE.glob("communication/*.py"),
+        *HERE.glob("simulation/*.py"),
+    ]
+    return {str(path.relative_to(HERE)): digest(path) for path in sorted(scripts)}
+
+
+def can_reuse(policy, zephyr, with_qemu):
+    try:
+        manifest = json.loads((WORK / "build.json").read_text())
+        files = [(WORK / "firmware/zephyr/zephyr.elf", manifest["elf"])]
+        files.extend((WORK / name, sha) for name, sha in manifest["binaries"].items())
+        files.extend((HERE / name, sha) for name, sha in manifest["firmware_sources"].items())
+        files.extend((ROOT / name, sha) for name, sha in manifest["platform_sources"].items())
+        files.extend((HERE / name, sha) for name, sha in manifest["generator"].items())
+        for name, sha in manifest["sources"].items():
+            files.append(((WORK if name.endswith(".bin") else policy) / name, sha))
+        if with_qemu:
+            check("qemu")
+            files.append((WORK / "build-qemu/qemu-system-aarch64", manifest["qemu_binary"]))
+        return (
+            manifest["zephyr"] == PROJECTS["zephyr"].revision
+            and manifest["mujoco"] == mj.__version__
+            and manifest["experiment"] == digest(HERE / "experiment.toml")
+            and manifest["qemu_patch"] == digest(HERE / CONFIG["qemu"]["patch"])
+            and manifest["camera_patch"] == digest(HERE / CONFIG["qemu"]["camera_patch"])
+            and policy == HERE / "policy"
+            and zephyr is not None
+            and all(digest(file) == fingerprint for file, fingerprint in files)
+        )
+    except (FileNotFoundError, KeyError, json.JSONDecodeError):
+        return False
+
+
 def run(*command, cwd=None, **extra):
     subprocess.run(
         command, cwd=cwd, check=True, env={**os.environ, "TMPDIR": str(WORK), **extra}
@@ -58,12 +96,15 @@ def run(*command, cwd=None, **extra):
 
 def build_qemu():
     spec = CONFIG["qemu"]
+    upstream = check("qemu")
+    if PROJECTS["qemu"].revision != spec["revision"]:
+        raise ValueError("The QEMU source differs from the experiment protocol")
     source = WORK / "src/qemu"
     target = WORK / "build-qemu"
     target.mkdir(exist_ok=True)
     if not source.exists():
         run("git", "init", "-q", source)
-        run("git", "fetch", "--depth=1", spec["repo"], spec["revision"], cwd=source)
+        run("git", "fetch", "--no-tags", "--depth=1", upstream, spec["revision"], cwd=source)
         run("git", "checkout", "--detach", "FETCH_HEAD", cwd=source)
     if (
         subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=source, text=True).strip()
@@ -86,15 +127,42 @@ def build_qemu():
         run("git", "apply", "--check", patch, cwd=source)
         run("git", "apply", patch, cwd=source)
     if not (target / "build.ninja").exists():
-        run(source / "configure", *spec["configure"], cwd=target)
+        for name in ("dtc", "keycodemapdb", "berkeley-softfloat-3", "berkeley-testfloat-3"):
+            dependency = check(name)
+            staged = source / "subprojects" / name
+            if not staged.exists():
+                shutil.copytree(dependency, staged, ignore=shutil.ignore_patterns(".git"))
+                overlay = source / "subprojects/packagefiles" / name
+                if overlay.is_dir():
+                    shutil.copytree(overlay, staged, dirs_exist_ok=True)
+        run(
+            source / "configure",
+            "--disable-download",
+            "--enable-fdt=internal",
+            *spec["configure"],
+            cwd=target,
+        )
     run("ninja", "-j", str(min(os.cpu_count() or 1, 8)), "qemu-system-aarch64", cwd=target)
 
 
-def build(policy, zephyr, with_qemu, native_only):
+def build(policy, zephyr, with_qemu, native_only, reuse=False):
     started = time.monotonic()
     stamp = datetime.now(UTC).isoformat()
     WORK.mkdir(parents=True, exist_ok=True)
     os.environ["TMPDIR"] = str(WORK)
+    if zephyr:
+        check("zephyr", zephyr)
+    if PROJECTS["zephyr"].revision != CONFIG["zephyr"]["commit"]:
+        raise ValueError("The Zephyr source differs from the experiment protocol")
+    headers = check("mujoco") / "include"
+    if mj.__version__ != PROJECTS["mujoco"].userdata["version"]:
+        raise ValueError("The MuJoCo runtime differs from west.yml")
+    sdk = Path.home() / ".tools" / ("zephyr-sdk-" + CONFIG["zephyr"]["sdk"])
+    if sdk.is_dir():
+        os.environ.setdefault("ZEPHYR_SDK_INSTALL_DIR", str(sdk))
+    if reuse and not native_only and can_reuse(policy, zephyr, with_qemu):
+        print("Using the existing AX650 firmware", flush=True)
+        return
     if with_qemu:
         build_qemu()
     assets = fetch(WORK / "src/berkeley")
@@ -118,11 +186,13 @@ def build(policy, zephyr, with_qemu, native_only):
         "-Wextra",
         "-I",
         str(policy),
+        "-I",
+        str(ROOT / "src/drivers/ax650x"),
     ]
     run(
         *cc,
         "-I",
-        mjdir / "include",
+        headers,
         policy / "preview.c",
         library,
         "-lm",
@@ -136,8 +206,8 @@ def build(policy, zephyr, with_qemu, native_only):
     reference, paths = make_references(xml, mjdir)
     run(
         *shared,
-        HERE / "src/transport.c",
-        HERE / "src/frames.c",
+        HERE / "communication/transport.c",
+        HERE / "communication/frames.c",
         "-lm",
         "-o",
         WORK / "transport.so",
@@ -145,11 +215,13 @@ def build(policy, zephyr, with_qemu, native_only):
     run(
         *shared,
         "-I",
-        HERE / "src",
+        HERE / "communication",
+        "-I",
+        HERE / "electrical",
         policy / "servo.c",
-        HERE / "drive/drive.c",
-        HERE / "drive/network.c",
-        HERE / "src/frames.c",
+        HERE / "electrical/drive.c",
+        HERE / "communication/network.c",
+        HERE / "communication/frames.c",
         "-lm",
         "-o",
         WORK / "plant.so",
@@ -174,6 +246,16 @@ def build(policy, zephyr, with_qemu, native_only):
         "sources": inputs,
         "model": REVISION,
         "mujoco": mj.__version__,
+        "west_projects": {name: project.revision for name, project in PROJECTS.items()},
+        "generator": {
+            name: digest(HERE / name)
+            for name in (
+                "build.py",
+                "workspace.py",
+                "simulation/robot.py",
+                "simulation/terrain.py",
+            )
+        },
         "started_utc": stamp,
         "experiment": digest(HERE / "experiment.toml"),
         "qemu_patch": digest(HERE / CONFIG["qemu"]["patch"]),
@@ -182,24 +264,47 @@ def build(policy, zephyr, with_qemu, native_only):
             str(path.relative_to(HERE)): digest(path)
             for path in sorted(
                 [
-                    *HERE.glob("src/*.[ch]"),
-                    *HERE.glob("dts/bindings/**/*.yaml"),
-                    HERE / "dts/bindings/vendor-prefixes.txt",
-                    HERE / "src/reference.S",
-                    HERE / "app.overlay",
+                    *HERE.glob("app/*.[ch]"),
+                    *HERE.glob("communication/*.[ch]"),
+                    *HERE.glob("firmware/*.[ch]"),
+                    *HERE.glob("electrical/*.[ch]"),
+                    HERE / "firmware/reference.S",
                     HERE / "prj.conf",
                     HERE / "CMakeLists.txt",
+                    HERE / "west.yml",
                 ]
             )
         },
-        "drive": digest(HERE / "drive/drive.c"),
-        "bus": digest(HERE / "drive/network.c"),
-        "codec": digest(HERE / "src/frames.c"),
+        "platform_sources": {
+            str(path.relative_to(ROOT)): digest(path)
+            for path in sorted(
+                [
+                    *ROOT.glob("src/drivers/ax650x/*.[ch]"),
+                    *ROOT.glob("boards/shields/ax650x_sim/**/*"),
+                    *ROOT.glob("dts/bindings/*/zllm,ax650x-*.yaml"),
+                    ROOT / "dts/bindings/vendor-prefixes.txt",
+                    ROOT / "src/drivers/CMakeLists.txt",
+                    ROOT / "src/drivers/Kconfig",
+                    ROOT / "zephyr/module.yml",
+                    ROOT / "src/shell/shell_root.c",
+                    ROOT / "src/runtime/zllm_tlog.c",
+                    ROOT / "src/runtime/zllm_tlog.h",
+                    *ROOT.glob("boards/m5stack/m5stack_ai_pyramid/*"),
+                    ROOT / "dts/arm64/axera/ax8850.dtsi",
+                ]
+            )
+            if path.is_file()
+        },
+        "drive": digest(HERE / "electrical/drive.c"),
+        "bus": digest(HERE / "communication/network.c"),
+        "codec": digest(HERE / "communication/frames.c"),
         "physics": digest(xml),
         "binaries": {
             lib: digest(WORK / lib) for lib in ("transport.so", "plant.so", "control.so")
         },
     }
+    if with_qemu:
+        manifest["qemu_binary"] = digest(WORK / "build-qemu/qemu-system-aarch64")
     if not native_only:
         if not zephyr or not (zephyr / "Kconfig").is_file():
             raise SystemExit("Specify --zephyr-base or set ZEPHYR_BASE to a Zephyr checkout")
@@ -210,6 +315,8 @@ def build(policy, zephyr, with_qemu, native_only):
             "--pristine=auto",
             "-b",
             CONFIG["zephyr"]["board"],
+            "--shield",
+            "ax650x_sim",
             "-s",
             HERE,
             "-d",
@@ -218,7 +325,7 @@ def build(policy, zephyr, with_qemu, native_only):
             f"-DWALK_REFERENCE={reference}",
             f"-DWALK_POLICY_ID={policy_id}",
             f"-DWALK_POLICY_DIR={policy}",
-            cwd=zephyr,
+            cwd=WORK if (WORK / ".west/config").exists() else zephyr,
             ZEPHYR_BASE=str(zephyr),
         )
         manifest["zephyr"] = subprocess.check_output(
@@ -234,14 +341,20 @@ def build(policy, zephyr, with_qemu, native_only):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Build the zLLM gait demo")
-    parser.add_argument("--zephyr-base", type=Path, default=os.getenv("ZEPHYR_BASE"))
+    parser.add_argument(
+        "--zephyr-base",
+        type=Path,
+        default=os.getenv("ZEPHYR_BASE", WORK / PROJECTS["zephyr"].path),
+    )
     parser.add_argument("--policy", type=Path, default=HERE / "policy")
     parser.add_argument("--with-qemu", action="store_true")
     parser.add_argument("--native-only", action="store_true")
+    parser.add_argument("--reuse", action="store_true")
     args = parser.parse_args()
     build(
         args.policy.resolve(),
         args.zephyr_base.resolve() if args.zephyr_base else None,
         args.with_qemu,
         args.native_only,
+        args.reuse,
     )

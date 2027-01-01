@@ -16,9 +16,9 @@ from scipy.ndimage import gaussian_filter1d
 from scipy.spatial.transform import Rotation
 
 from build import HERE, WORK, digest, run
-from camera import FIELDS, HEIGHT, WIDTH
-from robot import fetch
-from surfaces import apply_textures
+from simulation.camera import FIELDS, HEIGHT, WIDTH
+from simulation.robot import fetch
+from simulation.surfaces import apply_textures
 
 
 def track(model):
@@ -98,19 +98,19 @@ def received(trace, t):
     return trace["rgb"][log[0] - 1], log
 
 
-def inset(rgb, trace, t):
+def camera_panel(trace, t, w, h):
     image, log = received(trace, t)
     if image is None:
         return
-    h, w = rgb.shape[:2]
     width = min(round(w * 0.28), h // 2)
     height = width * HEIGHT // WIDTH
     margin = max(6, min(h, w) // 24)
     border = max(2, margin // 10)
-    x, y = margin, margin
     color = (237, 166, 53) if t * 1e6 - log[1] > 120000 else (245, 248, 250)
     edge = border + max(1, border // 2)
-    rgb[y - edge : y + height + edge, x - edge : x + width + edge] = (30, 46, 55)
+    x = y = edge
+    rgb = np.empty((height + 2 * edge, width + 2 * edge, 3), dtype=np.uint8)
+    rgb[:] = (30, 46, 55)
     rgb[y - border : y + height + border, x - border : x + width + border] = color
     rgb[y : y + height, x : x + width] = Image.fromarray(image).resize(
         (width, height), Image.Resampling.NEAREST
@@ -120,6 +120,16 @@ def inset(rgb, trace, t):
         for col in (x + width * 3 // 8, x + width * 9 // 16):
             rgb[row - 1 : row + border + 1, col - 1 : col + width // 16 + 1] = (14, 78, 70)
             rgb[row : row + border, col : col + width // 16] = (42, 249, 200)
+    return margin - edge, rgb
+
+
+def inset(rgb, trace, t):
+    h, w = rgb.shape[:2]
+    panel = camera_panel(trace, t, w, h)
+    if panel is not None:
+        margin, pixels = panel
+        ph, pw = pixels.shape[:2]
+        rgb[margin : margin + ph, margin : margin + pw] = pixels
 
 
 def sensor_movie(trace, path):
@@ -187,6 +197,22 @@ def playback_model(path):
     return model
 
 
+def pose_at(model, data, velocity, times, qpos, t):
+    upper = min(len(times) - 1, max(1, int(np.searchsorted(times, t))))
+    lower = upper - 1
+    data.qpos[:] = qpos[lower]
+    mj.mj_differentiatePos(
+        model, velocity, times[upper] - times[lower], qpos[lower], qpos[upper]
+    )
+    mj.mj_integratePos(model, data.qpos, velocity, max(0.0, t - times[lower]))
+    mj.mj_forward(model, data)
+    return lower
+
+
+def follow_positions(qpos, ground):
+    return gaussian_filter1d(np.column_stack((qpos[:, :2], ground)), 25, axis=0, mode="nearest")
+
+
 def samples(model, trace, fps):
     times, qpos = trace["time"], trace["qpos"]
     if not (np.all(np.diff(times) > 0) and qpos.shape == (len(times), model.nq)):
@@ -195,24 +221,13 @@ def samples(model, trace, fps):
     velocity = np.empty(model.nv)
     frames = np.arange(0, times[-1], 1 / fps)
     ground = trace.get("ground_z", np.zeros(len(times)))
-    follow = gaussian_filter1d(
-        np.column_stack((qpos[:, :2], ground)), 25, axis=0, mode="nearest"
-    )
-    for t, upper in zip(frames, np.searchsorted(times, frames)):
-        upper = max(1, int(upper))
-        lower = upper - 1
-        data.qpos[:] = qpos[lower]
-        mj.mj_differentiatePos(
-            model, velocity, times[upper] - times[lower], qpos[lower], qpos[upper]
-        )
-        mj.mj_integratePos(model, data.qpos, velocity, max(0.0, t - times[lower]))
-        mj.mj_forward(model, data)
+    follow = follow_positions(qpos, ground)
+    for t in frames:
+        lower = pose_at(model, data, velocity, times, qpos, t)
         yield data, follow[lower]
 
 
-def video(model, trace, path, width, height, fps, azimuth, cover_time):
-    if width % 2 or height % 2 or fps <= 0:
-        raise ValueError("Use even dimensions and a positive frame rate")
+def setup_shot(model, width, height, azimuth=None):
     model.vis.global_.offwidth = width
     model.vis.global_.offheight = height
     model.vis.global_.fovy = 30
@@ -231,10 +246,45 @@ def video(model, trace, path, width, height, fps, azimuth, cover_time):
         model.vis.map.fogstart = 0.80
         model.vis.map.fogend = 2.20
         model.vis.map.shadowscale = 0.12
+    if azimuth is None:
+        azimuth = 110 if model.nq > 29 else (96 if ramps else 111)
     camera.distance, camera.elevation, camera.azimuth = 2.10, -5, azimuth
     opt = mj.MjvOption()
     opt.geomgroup[3:] = 0
     opt.sitegroup[:] = 0
+    return camera, opt, ramps, long_track, azimuth
+
+
+def aim_shot(model, data, shot, t, duration, position):
+    camera, _, ramps, long_track, azimuth = shot
+    camera.lookat[:] = position + [0, 0, 0.35]
+    if ramps:
+        wide = np.clip(max(2.2 - t, t - duration + 3.4) / 1.7, 0, 1)
+        wide = wide * wide * (3 - 2 * wide)
+        if long_track:
+            side = np.clip((position[0] - 10.6) / 1.2, 0, 1)
+            side = side * side * (3 - 2 * side)
+            near_angle = azimuth + (92 - azimuth) * side
+            camera.distance = 2.67 + 19.7 * wide
+            camera.azimuth = near_angle + (70 - near_angle) * wide
+            camera.elevation = (-12 + 5 * side) * (1 - wide) - 33 * wide
+            center = np.array([7.95, 0.0, 0.18])
+            camera.lookat[0] += 0.12
+        else:
+            camera.distance = 2.64 + 4.15 * wide
+            camera.azimuth = azimuth + (90 - azimuth) * wide
+            camera.elevation = -5 - 4 * wide
+            center = np.array([2.60, 0.0, 0.30])
+        camera.lookat[:] += wide * (center - camera.lookat)
+    model.light_pos[0, :2] = position[:2] + [1.4, -1.0]
+    mj.mj_camlight(model, data)
+
+
+def video(model, trace, path, width, height, fps, azimuth, cover_time):
+    if width % 2 or height % 2 or fps <= 0:
+        raise ValueError("Use even dimensions and a positive frame rate")
+    shot = setup_shot(model, width, height, azimuth)
+    camera, opt = shot[:2]
     cover = round(min(cover_time, trace["time"][-1] / 2) * fps)
     cmd = [
         "ffmpeg",
@@ -272,27 +322,7 @@ def video(model, trace, path, width, height, fps, azimuth, cover_time):
         subprocess.Popen(cmd, stdin=subprocess.PIPE) as proc,
     ):
         for frame, (data, position) in enumerate(samples(model, trace, fps)):
-            camera.lookat[:] = position + [0, 0, 0.35]
-            if ramps:
-                t = frame / fps
-                wide = np.clip(max(2.2 - t, t - trace["time"][-1] + 3.4) / 1.7, 0, 1)
-                wide = wide * wide * (3 - 2 * wide)
-                if long_track:
-                    side = np.clip((position[0] - 10.6) / 1.2, 0, 1)
-                    side = side * side * (3 - 2 * side)
-                    near_angle = azimuth + (92 - azimuth) * side
-                    camera.distance = 2.67 + 19.7 * wide
-                    camera.azimuth = near_angle + (70 - near_angle) * wide
-                    camera.elevation = (-12 + 5 * side) * (1 - wide) - 33 * wide
-                    center = np.array([7.95, 0.0, 0.18])
-                    camera.lookat[0] += 0.12
-                else:
-                    camera.distance = 2.64 + 4.15 * wide
-                    camera.azimuth = azimuth + (90 - azimuth) * wide
-                    camera.elevation = -5 - 4 * wide
-                    center = np.array([2.60, 0.0, 0.30])
-                camera.lookat[:] += wide * (center - camera.lookat)
-            model.light_pos[0, :2] = position[:2] + [1.4, -1.0]
+            aim_shot(model, data, shot, frame / fps, trace["time"][-1], position)
             renderer.update_scene(data, camera=camera, scene_option=opt)
             rgb = renderer.render()
             if "rgb" in trace and not trace.get("world_only"):
@@ -464,9 +494,6 @@ if __name__ == "__main__":
         raise SystemExit(0)
     poses["world_only"] = args.view == "world"
     scene = playback_model(args.run / "scene.xml")
-    if args.azimuth is None:
-        ramps = any(item["name"].startswith("floor_") for item in track(scene))
-        args.azimuth = 110 if scene.nq > 29 else (96 if ramps else 111)
     if args.output.suffix == ".html":
         recordings = [(poses, args.run / "gait.mp4")]
         if args.with_run:

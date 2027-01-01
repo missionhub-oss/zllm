@@ -2,7 +2,65 @@
 
 在 QEMU 的 AX650 主板上运行 Zephyr。CPU 0 以 250 Hz 控制 Berkeley Humanoid Lite 的 22 个关节，CPU 1 读取头部相机，结合 IMU 和测距数据估计道路方向及横向凸起。两条线程都执行 C17 代码。固件复用 zLLM 的 Shell 和 TLG1 遥测。实验会记录原始像素、传感器、关节命令以及结果。所有数据来自仿真。
 
-## 运行
+## 用 West 打开联仿窗口
+
+从仓库根目录初始化一次。需要 Python 3.12、uv、Git、CMake、Ninja、DTC、C 编译器、GLib、Pixman、pkg-config 和 Zephyr SDK 1.0.1 的 AArch64 工具链。
+
+```sh
+python3.12 demos/gait/demo.py --setup
+cd .walk-work
+source venv/bin/activate
+west gait
+```
+
+`west gait` 构建 AX650 固件并直接打开 MuJoCo 窗口。默认使用种子 104 的乱序道路、步行模式和每秒 50 帧的头部相机。主画面和导出录像共用镜头、模型、背景、材质、光照与阴影。左上角只显示 Zephyr 已读取的帧。空格暂停或继续显示，左右方向键移动两秒，R 从头回看，Esc 关闭。显示控制不会向机器人发送运动指令。结束后窗口保留最后一帧，按 R 可以重播。使用 `--once` 则在结束时关闭。
+
+```sh
+west gait --gait run --seed 104
+west gait --terrain track --gait walk --camera-hz 25
+west gait --build-only
+west build -d firmware -t run
+```
+
+修改控制器、板卡配置或协议后运行 `west gait`。输入指纹没有变化时会复用固件。`west build -d firmware -t run` 使用已经准备好的构建目录。窗口读取当前仿真的姿态和摄像头记录，跟拍平滑需要约 0.4 秒显示缓冲。图像处理和控制反馈不经过这个窗口。
+
+## 从核心算法开始
+
+[算法入口与调用顺序](policy/README.md) 说明各阶段如何使用传感器读数。控制算法不依赖 Zephyr 类型或外设寄存器。
+
+| 工作内容 | 代码 |
+| --- | --- |
+| 运动控制与视觉识别 | [control.c](policy/control.c)、[vision.c](policy/vision.c) |
+| 轨迹生成与伺服 | [preview.c](policy/preview.c)、[servo.c](policy/servo.c) |
+| 应用选择步态和反馈模式 | [app](app/gait.c) |
+| 固件启动、线程、时间戳与遥测 | [firmware](firmware/main.c) |
+| CAN 编码、传输与排队 | [communication](communication/frames.c) |
+| 电机和电池模型 | [electrical](electrical/README.md) |
+| 机器人和环境 | [simulation](simulation/robot.py) |
+| 公共驱动、Kconfig 和设备绑定 | [驱动](../../src/drivers/ax650x)、[配置](../../src/drivers/Kconfig)、[设备树绑定](../../dts/bindings) |
+| QEMU 扩展板、内存和串口 | [ax650x_sim](../../boards/shields/ax650x_sim) |
+
+## 源码依赖与离线恢复
+
+[west.yml](west.yml) 固定 Zephyr、QEMU、MuJoCo、Berkeley Humanoid Lite 及 QEMU 的四个子项目。工作区位于 `.walk-work`，不改动同一台机器上的其他 West 工作区。进入该目录并激活环境后可以查看提交、同步源码或导出压缩包。
+
+```sh
+west list zephyr qemu mujoco berkeley -f '{name} {sha}'
+west update
+west gait --pack-sources Gait-West-sources.tar.gz
+```
+
+在另一份 zLLM 检出目录中，使用下列命令从源码包恢复。压缩包是 West 的本地 Git 缓存，包括八个固定提交和冻结清单。还需准备 Python 依赖、SDK 及系统构建工具。使用新目录时先将压缩包复制到仓库根目录。
+
+```sh
+python3.12 demos/gait/demo.py --setup --sources Gait-West-sources.tar.gz
+cd .walk-work
+./venv/bin/west gait
+```
+
+QEMU 在单独的构建副本中按顺序应用两个补丁。West 管理的源码保持干净。轨迹生成器使用 West 检出的 MuJoCo 头文件，链接相同版本 Python 包提供的物理引擎动态库。构建时核对源码提交与运行库版本。Python 依赖见 [requirements.txt](requirements.txt)。
+
+## 导出录像与网页
 
 在 zLLM 根目录操作。需要 Python 3.12、uv、Git、C 编译器、CMake、Ninja、DTC、pkg-config、GLib、Pixman、Zephyr SDK 1.0.1 的 AArch64 工具链、FFmpeg、Node.js 和 npm。QEMU 需要其常规构建依赖。下列命令可直接在已装好 Zephyr SDK 的 macOS 环境执行。
 
@@ -12,7 +70,7 @@ export ZEPHYR_SDK_INSTALL_DIR="$HOME/.tools/zephyr-sdk-1.0.1"
 python3.12 demos/gait/demo.py --terrain field --seed 104 --gait both --out .walk-work/runs/gait
 ```
 
-[入口程序](demo.py) 创建 Python 环境，按 [版本配置](experiment.toml) 准备 Zephyr、QEMU 与 [主板补丁](patches/ax650x-clock.patch)，从 [机器人模型仓库](https://github.com/HybridRobotics/berkeley-humanoid-lite-assets/tree/fc90fedd008b1e56a22e3c5221548d6b24f49707) 获取固定版本的 MJCF 与网格。模型加载规则在 [robot.py](robot.py)。Python 依赖在 [requirements.txt](requirements.txt)，三维回放依赖在 [web/package-lock.json](web/package-lock.json)。工具将源码依赖、中间产物和实验输出放在 Git 忽略的 `.walk-work/` 下。
+[入口程序](demo.py) 按 [实验配置](experiment.toml) 构建和评测。模型加载规则在 [robot.py](simulation/robot.py)，三维回放依赖在 [web/package-lock.json](web/package-lock.json)。工具将依赖、中间产物和实验输出放在 Git 忽略的 `.walk-work/` 下。
 
 打开 `gait.html` 可以切换步行和跑步、旋转视角、暂停和拖动进度条。支持 WebGL 2 的浏览器还可以点「头部」查看相机录像。手机可以直接播放 `walk/gait.mp4` 和 `run/gait.mp4`。录像以每秒 60 帧跟拍全身，左上角同步显示 Zephyr 已收到的相机画面。青色短线标记固件检测的横向特征，琥珀色边框表示上次曝光距今超过 120 毫秒。已有实验目录会保留，再次运行时使用新的输出路径或省略 `--out`。
 
@@ -68,7 +126,7 @@ OUT="$PWD/.walk-work/runs/track_run"
 
 ### 路面与障碍物
 
-[跑道模型](track.py) 以米为单位，宽 1.84 米。表中是种子 0 的滑动摩擦系数。其他种子按同一个比例改变各路面的摩擦。地面接触优先级高于脚掌，每次接触均记录物理引擎实际使用的系数。
+[跑道模型](simulation/track.py) 以米为单位，宽 1.84 米。表中是种子 0 的滑动摩擦系数。其他种子按同一个比例改变各路面的摩擦。地面接触优先级高于脚掌，每次接触均记录物理引擎实际使用的系数。
 
 | 距起点 | 路面和障碍物 | 摩擦系数 |
 | --- | --- | --- |
@@ -85,7 +143,7 @@ OUT="$PWD/.walk-work/runs/track_run"
 | 14.00 至 15.60 | 下坡，最大坡角 8° | 0.96 |
 | 15.60 起 | 终点和减速区 | 0.88 |
 
-通过 `--start-m 11.15` 可将减速带到坡脚的间距从 70 厘米缩短到 25 厘米。坡角通过 `--slope-deg` 调整。所有石子、横杆、减速带和立柱都参与碰撞。松动石子有独立质量和六个运动自由度。泥地用带弹簧和阻尼的竖直滑动面近似承重、下陷和耗能。湿滑区使用低摩擦接触。[材质代码](surfaces.py) 只负责外观。模型未求解积水流动、泥浆飞溅、土壤塑性形变或含水量变化，摩擦和刚度参数未经现场标定。
+通过 `--start-m 11.15` 可将减速带到坡脚的间距从 70 厘米缩短到 25 厘米。坡角通过 `--slope-deg` 调整。所有石子、横杆、减速带和立柱都参与碰撞。松动石子有独立质量和六个运动自由度。泥地用带弹簧和阻尼的竖直滑动面近似承重、下陷和耗能。湿滑区使用低摩擦接触。[材质代码](simulation/surfaces.py) 只负责外观。模型未求解积水流动、泥浆飞溅、土壤塑性形变或含水量变化，摩擦和刚度参数未经现场标定。
 
 ### 传感与判定
 
@@ -128,7 +186,7 @@ python3.12 demos/gait/demo.py --terrain hill --slope-deg 5 --out .walk-work/runs
 | `hill` | 先上坡，经过平台，再下坡 |
 | `valley` | 先下坡，经过平台，再上坡 |
 
-坡角用度数表示，默认 5°。每段坡道的水平长度为 1.50 米，5° 时高差约 13.12 厘米。中间平台长 0.65 米。第一段坡道从前方 0.80 米开始，可用 `--start-m` 在 0.35 至 1.25 米之间调整。坡道宽 1.20 米。[地形生成程序](terrain.py) 根据端点构造 MuJoCo 碰撞体，重力始终朝下。每次都从水平地面起步。录像和交互回放使用实验记录的地形和关节位置，青色边缘表示坡道。
+坡角用度数表示，默认 5°。每段坡道的水平长度为 1.50 米，5° 时高差约 13.12 厘米。中间平台长 0.65 米。第一段坡道从前方 0.80 米开始，可用 `--start-m` 在 0.35 至 1.25 米之间调整。坡道宽 1.20 米。[地形生成程序](simulation/terrain.py) 根据端点构造 MuJoCo 碰撞体，重力始终朝下。每次都从水平地面起步。录像和交互回放使用实验记录的地形和关节位置，青色边缘表示坡道。
 
 更换坡度或起点无需重新编译固件。构建完成后，在仓库根目录执行以下命令。
 
@@ -177,19 +235,19 @@ flowchart LR
 
 * [预计算程序](policy/preview.c) 使用 MuJoCo 的 C 接口按足部轨迹求解双腿逆运动学。根据全身惯性力和地面反力矩修正骨盆轨迹，计算前馈力矩。构建时生成的参考轨迹随 [固件](CMakeLists.txt) 一起编译。它没有读取正式测试中的传感器记录。
 * [在线控制](policy/control.c) 在 Zephyr 中读取实际收到的姿态和角速度，按支撑状态修正左右腿。程序不会读取 MuJoCo 的全局位置、接触真值或评测得分。主控没有链接推理引擎、官方步态权重或 NPU 驱动。
-* [本地伺服回路](policy/servo.c) 每 0.5 毫秒使用关节测量值计算力矩请求。[驱动板模型](drive/README.md) 计算 10 kHz 电流环、20 kHz PWM、三相电流、电池压降、再生和温升。机械引擎接收减速器输出的实际力矩。初始位姿只在复位时写入。控制期间基座和足部均由物理引擎积分。
-* [传感器](sensors.py) 对陀螺仪和加速度计读数施加偏置、采样噪声与量化，用 VQF 估计姿态。每毫秒更新一次估计，每 5 毫秒发送一次姿态。姿态传感器器件内部算法、USB 控制器和轴承间隙未经真机标定。
-* [接触记录](contacts.py) 独立采集足底接触、受力、相对滑动和腾空事件。测距读数与足底接触记录相互独立，只有前者通过网关发给主控。网关在 IMU 报告之后的三个寄存器中保存四个 16 位距离码和一个 32 位采样时间。读数为零表示超出量程，超过 30 毫秒未更新会停止发出新指令。
+* [本地伺服回路](policy/servo.c) 每 0.5 毫秒使用关节测量值计算力矩请求。[驱动板模型](electrical/README.md) 计算 10 kHz 电流环、20 kHz PWM、三相电流、电池压降、再生和温升。机械引擎接收减速器输出的实际力矩。初始位姿只在复位时写入。控制期间基座和足部均由物理引擎积分。
+* [传感器](simulation/sensors.py) 对陀螺仪和加速度计读数施加偏置、采样噪声与量化，用 VQF 估计姿态。每毫秒更新一次估计，每 5 毫秒发送一次姿态。姿态传感器器件内部算法、USB 控制器和轴承间隙未经真机标定。
+* [接触记录](simulation/contacts.py) 独立采集足底接触、受力、相对滑动和腾空事件。测距读数与足底接触记录相互独立，只有前者通过网关发给主控。网关在 IMU 报告之后的三个寄存器中保存四个 16 位距离码和一个 32 位采样时间。读数为零表示超出量程，超过 30 毫秒未更新会停止发出新指令。
 
 ### 通信与时钟
 
 使用 `m5stack_ai_pyramid/ax8850/smp` 板级定义和 `ax650x-pyramid` 机型，固定 8 个 Cortex A55、2 GiB RAM、GICv2 和 24 MHz 通用定时器。运动与图像线程分别绑定逻辑 CPU 0 和 CPU 1。UART0 只承担 `zllm gait start`、`zllm gait status` 和启动日志。
 
-在 `0x2f000000` 上增加可选的仿真外设，使用 SPI 200 通知固件。该网关代表外接 CAN 和 IMU 适配器，四路总线分别连接左右腿和左右臂。帧经过 QEMU 的四个 `CanBusState`，Zephyr 从 MMIO 队列收发。[报文编码](src/frames.c) 参考 [Berkeley 底层协议](https://github.com/HybridRobotics/berkeley-humanoid-lite-lowlevel/tree/652777cc7c49884e7cd7ddfada758dc1979bf627) 和 [电机固件](https://github.com/T-K-233/recoil-motor-controller-besc/tree/3571ab60a05951561abbab2e27c816b67b315bb0)。PDO2 携带位置与速度，PDO3 携带位置与力矩，SDO 读取母线电压。左右腿沿用公开的电机方向，手臂采用模型坐标，真机需要校准。
+在 `0x2f000000` 上增加可选的仿真外设，使用 SPI 200 通知固件。该网关代表外接 CAN 和 IMU 适配器，四路总线分别连接左右腿和左右臂。帧经过 QEMU 的四个 `CanBusState`，Zephyr 从 MMIO 队列收发。[报文编码](communication/frames.c) 参考 [Berkeley 底层协议](https://github.com/HybridRobotics/berkeley-humanoid-lite-lowlevel/tree/652777cc7c49884e7cd7ddfada758dc1979bf627) 和 [电机固件](https://github.com/T-K-233/recoil-motor-controller-besc/tree/3571ab60a05951561abbab2e27c816b67b315bb0)。PDO2 携带位置与速度，PDO3 携带位置与力矩，SDO 读取母线电压。左右腿沿用公开的电机方向，手臂采用模型坐标，真机需要校准。
 
-宿主机通过共享内存交换外部设备报文、实验序号和测量记录。[总线时间模型](drive/network.c) 将四路 1 Mbit/s 经典 CAN 并行推进，每个端口按顺序收发，按每帧 135 μs 预留占用时间。该模型在帧级计算排队和到达时间，尚未逐位模拟物理收发器、动态位填充和传输错误重发。驱动板上的 ADC、编码器和电流环是 C 器件模型，尚未逐块运行真实电调固件。
+宿主机通过共享内存交换外部设备报文、实验序号和测量记录。[总线时间模型](communication/network.c) 将四路 1 Mbit/s 经典 CAN 并行推进，每个端口按顺序收发，按每帧 135 μs 预留占用时间。该模型在帧级计算排队和到达时间，尚未逐位模拟物理收发器、动态位填充和传输错误重发。驱动板上的 ADC、编码器和电流环是 C 器件模型，尚未逐块运行真实电调固件。
 
-[同步程序](bridge.py) 从 QMP 读取 `QEMU_CLOCK_VIRTUAL`。QEMU 用 `-S` 暂停启动。在第一条指令执行前设置虚拟定时器。虚拟时间达到 250 毫秒时检查 Shell，随后每 4 毫秒发送一个启动命令字节，给 UART 留出处理时间。500 毫秒时确认固件进入运行状态并开始正式采样。实际暂停时刻以 QMP 读数为准。
+[同步程序](communication/bridge.py) 从 QMP 读取 `QEMU_CLOCK_VIRTUAL`。QEMU 用 `-S` 暂停启动。在第一条指令执行前设置虚拟定时器。默认的 `icount` 模式在虚拟时间达到 250 毫秒时检查 Shell，随后每 4 毫秒发送一个启动命令字节。500 毫秒时确认固件进入运行状态并开始正式采样。实际暂停时刻以 QMP 读数为准。其他模式的启动、计时和复核方法见 [性能实验](timing/README.md)。
 
 每个控制窗口由主板虚拟定时器触发暂停，传感器和机械模型推进到该时刻，再继续运行 CPU。主机计算期间虚拟时间停止。未满一个 0.5 毫秒机械步的余量保留到下一个窗口。指令到达之前保持上一条目标。用单线程 TCG 和 `-icount shift=4,align=off,sleep=off` 复测。该指令计时模型不能预测 AX650 实板的最坏执行时间。详见 [QEMU 计时说明](https://www.qemu.org/docs/master/devel/tcg-icount.html)。
 

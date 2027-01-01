@@ -1,0 +1,8 @@
+name: zllm
+build:
+  cmake: src/drivers
+  kconfig: src/drivers/Kconfig
+  settings:
+    board_root: .
+    soc_root: .
+    dts_root: .

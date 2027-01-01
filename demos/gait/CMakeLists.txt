@@ -7,19 +7,28 @@ if(NOT DEFINED ZLLM_ROOT)
   list(APPEND SOC_ROOT "${ZLLM_ROOT}")
   list(APPEND DTS_ROOT "${ZLLM_ROOT}")
 endif()
+list(APPEND ZEPHYR_EXTRA_MODULES "${ZLLM_ROOT}")
+set(SHIELD ax650x_sim CACHE STRING "AX650X camera and sensor board")
+set(SUPPORTED_EMU_PLATFORMS custom)
 find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
 project(zllm_demo_gait LANGUAGES C ASM)
 
 if(NOT EXISTS "${WALK_REFERENCE}" OR NOT WALK_POLICY_ID)
   message(FATAL_ERROR "Run ${CMAKE_CURRENT_SOURCE_DIR}/build.py to generate the reference motion")
 endif()
-set_source_files_properties(src/reference.S PROPERTIES OBJECT_DEPENDS "${WALK_REFERENCE}")
+set_source_files_properties(firmware/reference.S PROPERTIES OBJECT_DEPENDS "${WALK_REFERENCE}")
 target_compile_definitions(app PRIVATE WALK_REFERENCE="${WALK_REFERENCE}" WALK_POLICY_ID="${WALK_POLICY_ID}")
-target_include_directories(app PRIVATE "${WALK_POLICY_DIR}" "${ZLLM_ROOT}/src/runtime")
-target_sources(app PRIVATE src/main.c src/reference.S src/frames.c "${WALK_POLICY_DIR}/control.c"
+target_include_directories(app PRIVATE "${WALK_POLICY_DIR}" "${ZLLM_ROOT}/src/runtime" app communication)
+target_sources(app PRIVATE app/gait.c firmware/main.c firmware/reference.S communication/frames.c "${WALK_POLICY_DIR}/control.c"
   "${ZLLM_ROOT}/src/shell/shell_root.c" "${ZLLM_ROOT}/src/runtime/zllm_tlog.c")
 target_compile_options(app PRIVATE -O3 -ffp-contract=off)
 if(EXISTS "${WALK_POLICY_DIR}/vision.c")
-  target_sources(app PRIVATE src/camera.c src/perception.c "${WALK_POLICY_DIR}/vision.c")
-  target_include_directories(app PRIVATE "${ZEPHYR_BASE}/drivers/video")
+  target_sources(app PRIVATE firmware/perception.c "${WALK_POLICY_DIR}/vision.c")
 endif()
+get_filename_component(GAIT_WORK "${WALK_REFERENCE}" DIRECTORY)
+add_custom_target(run_custom
+  COMMAND ${CMAKE_COMMAND} -E env "WALK_WORK=${GAIT_WORK}" "TMPDIR=${GAIT_WORK}"
+    "PYTHONDONTWRITEBYTECODE=1" "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/watch.py"
+  WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+  USES_TERMINAL)
+add_dependencies(run_custom zephyr_final)

@@ -7,10 +7,10 @@ from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
 
-from build import CONFIG, HERE, ROOT, WORK, digest
+from build import CONFIG, HERE, ROOT, WORK, digest, runner_sources
 from evaluate import criteria
 from run import course_for_seed, trial, write_json
-from track import Track
+from simulation.track import Track
 from verify import audit
 
 
@@ -30,6 +30,9 @@ def identity(binary):
     for name, fingerprint in build["firmware_sources"].items():
         if digest(HERE / name) != fingerprint:
             raise ValueError(f"Rebuild the modified firmware file {name}")
+    for name, fingerprint in build["platform_sources"].items():
+        if digest(ROOT / name) != fingerprint:
+            raise ValueError(f"Rebuild the modified platform file {name}")
     return {
         "git": subprocess.check_output(
             ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True
@@ -43,7 +46,7 @@ def identity(binary):
         "policy_id": build["policy_id"],
         "build": build,
         "protocol": protocol,
-        "runner": {file.name: digest(file) for file in sorted(HERE.glob("*.py"))},
+        "runner": runner_sources(),
     }
 
 
