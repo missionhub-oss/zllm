@@ -12,7 +12,7 @@ import mujoco as mj
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from build import CONFIG, HERE, ROOT, WORK, digest, reference_path, runner_sources
+from build import CONFIG, HERE, ROOT, WORK, Motion, digest, motion, runner_sources
 from communication.bridge import ENGINES, NAVIGATION_FIELDS, PERIOD_NS, Board, Native
 from evaluate import evaluate
 from simulation.camera import FIELDS, RATES, CameraStream, feedback_timing
@@ -61,12 +61,13 @@ def initialize(assets, params, ref, terrain=FLAT, *, camera=True):
     mj.mj_setConst(model, data)
     mj.mj_resetData(model, data)
     idx = np.array([model.actuator(name).id for name in JOINTS])
-    data.qpos[7 + idx] = ref[0, :22]
+    home = ref.home if isinstance(ref, Motion) else ref[0]
+    data.qpos[7 + idx] = home[:22]
     data.qpos[1] = params.get("initial_lateral_m", 0.0)
     initial = np.radians(
         [params["initial_roll_deg"], params["initial_pitch_deg"], params["initial_yaw_deg"]]
     )
-    initial[1] += ref[0, 67]
+    initial[1] += home[67]
     data.qpos[3:7] = Rotation.from_euler("xyz", initial).as_quat(scalar_first=True)
     mj.mj_forward(model, data)
     bottom = []
@@ -149,17 +150,10 @@ def trial(
     camera, impair_camera = camera_options(terrain, build, camera, impair_camera)
     if camera_hz not in RATES or (camera == "off" and (camera_hz != 25 or pipeline)):
         raise ValueError("Select an active camera and a supported frame rate")
-    path = reference_path(mode)
-    if path.name not in build["sources"]:
-        raise RuntimeError(
-            f"Firmware does not include {mode}. Rebuild with the current policy."
-        )
-    reference = np.fromfile(path, "<f4").reshape(-1, 70)
-    if digest(path) != build["sources"][path.name]:
-        raise RuntimeError("Reference was modified after the build")
     for name, checksum in build["binaries"].items():
         if digest(WORK / name) != checksum:
             raise RuntimeError(f"Rebuild the modified library {name}")
+    reference = motion(mode, build)
     if backend == "qemu" and build.get("elf") != digest(WORK / "firmware/zephyr/zephyr.elf"):
         raise RuntimeError("Rebuild the walking firmware first")
     mounted = "vision.c" in build["sources"]

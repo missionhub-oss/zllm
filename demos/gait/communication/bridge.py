@@ -12,16 +12,16 @@ from pathlib import Path
 
 import numpy as np
 
-from build import MOTIONS
+from build import MOTIONS, Motion
 
-ABI = 0x574C4B33
+ABI = 0x574C4B34
+LEGACY_ABI = 0x574C4B33
 PAGE_OFFSET = 0x10000000
 IO_SIZE = 1 << 20
 CAMERA_PORT = 0x102000
 CAMERA_DMA = 0x200000
 CAMERA_SLOT = 0x10000
-CAMERA_REPORT = 432
-NAVIGATION_REPORT = 520
+OBSERVATION = 108
 NAVIGATION_FIELDS = (
     "width_mm",
     "filtered_mm",
@@ -51,8 +51,16 @@ ENGINES = {
 class Native:
     def __init__(self, work, reference, mode="walk", *, timing=None, camera="off"):
         self.transport = work / "transport.so"
+        self.frames = ct.CDLL(str(self.transport))
+        self.frames.hw_sensors.argtypes = [ct.c_void_p] * 2
+        self.frames.hw_commands.argtypes = [ct.c_void_p] * 2
+        self.frames.hw_commands.restype = None
+        self.words = (
+            self.frames.hw_sensor_words() if hasattr(self.frames, "hw_sensor_words") else 81
+        )
         self.library = ct.CDLL(str(work / "control.so"))
-        self.library.hw_control.argtypes = [ct.c_void_p] * 4
+        self.online = isinstance(reference, Motion) and reference.recorded is None
+        self.library.hw_control.argtypes = [ct.c_void_p] * (3 if self.online else 4)
         self.library.hw_control.restype = None
         self.library.hw_state_size.restype = ct.c_size_t
         self.state = ct.create_string_buffer(self.library.hw_state_size())
@@ -71,12 +79,14 @@ class Native:
         self.compass = hasattr(self.library, "hw_use_compass") and bool(
             self.library.hw_use_compass(MOTIONS.index(mode))
         )
-        if mode != "walk":
+        if mode != "walk" or hasattr(self.library, "hw_initial"):
             self.library.hw_set_mode.argtypes = [ct.c_void_p, ct.c_uint32]
             self.library.hw_set_mode.restype = ct.c_uint32
             if self.library.hw_set_mode(self.state, MOTIONS.index(mode)) != len(reference):
                 raise ValueError("Unexpected motion length")
         self.reference = reference
+        source = reference.recorded if isinstance(reference, Motion) else reference
+        self.reference_data = source.ctypes.data if source is not None else None
         self.timing = timing
         self.clocks = {"source": "offline fixed step"}
         self.elapsed_ns = 0
@@ -89,7 +99,11 @@ class Native:
             self.library.hw_see.restype = None
 
     def see(self, sequence, captured_us, pixels, sample):
-        if sample.dtype != np.float32 or sample.shape != (81,) or not sample.flags.c_contiguous:
+        if (
+            sample.dtype != np.float32
+            or sample.shape != (self.words,)
+            or not sample.flags.c_contiguous
+        ):
             raise ValueError("Expected one complete device observation")
         self.view[:2] = sequence, captured_us
         self.library.hw_see(pixels.ctypes.data, sample.ctypes.data, self.view.ctypes.data)
@@ -104,11 +118,6 @@ class Native:
         self.library.hw_motion_report(self.state, row.ctypes.data)
 
     def exchange(self, index, report, tx, obs):
-        if not hasattr(self, "frames"):
-            self.frames = ct.CDLL(str(self.transport))
-            self.frames.hw_sensors.argtypes = [ct.c_void_p] * 2
-            self.frames.hw_commands.argtypes = [ct.c_void_p] * 2
-            self.frames.hw_commands.restype = None
         if int(report[0]) >> 31 != self.compass:
             raise RuntimeError("Unexpected IMU report mode")
         if self.compass:
@@ -132,9 +141,12 @@ class Native:
             self.library.hw_set_view(self.state, self.view.ctypes.data)
             if self.automatic:
                 self.library.hw_set_corridor(self.state, self.width_mm, self.bearing_mrad)
-        self.library.hw_control(
-            self.state, self.reference.ctypes.data, obs.ctypes.data, out.ctypes.data
-        )
+        if self.online:
+            self.library.hw_control(self.state, obs.ctypes.data, out.ctypes.data)
+        else:
+            self.library.hw_control(
+                self.state, self.reference_data, obs.ctypes.data, out.ctypes.data
+            )
 
 
 class Board:
@@ -153,6 +165,8 @@ class Board:
         probe=None,
     ):
         self.io = ct.CDLL(str(work / "transport.so"))
+        self.words = self.io.hw_sensor_words() if hasattr(self.io, "hw_sensor_words") else 81
+        self.camera_offset = OBSERVATION + self.words * 4
         common = [ct.c_void_p, ct.c_void_p, ct.c_uint32, ct.c_void_p]
         self.io.hw_submit.argtypes = common + [ct.c_uint32]
         self.io.hw_receive.argtypes = common + [ct.c_void_p]
@@ -242,7 +256,8 @@ class Board:
         self.clocks["shell_ready_ns"] = ready
         self._expect(1)
         abi, _, _, _, n, hz, _, _, identifier = HEADER.unpack_from(self.mapping)
-        if abi != ABI or not n or identifier.rstrip(b"\0").decode() != policy_id:
+        expected_abi = ABI if self.words == 85 else LEGACY_ABI
+        if abi != expected_abi or not n or identifier.rstrip(b"\0").decode() != policy_id:
             raise RuntimeError("Firmware and host builds differ")
         self.hz = hz
         # QEMU ARM gt_get_countervalue() divides by an integer nanosecond period.
@@ -285,10 +300,12 @@ class Board:
         struct.pack_into("<I", self.mapping, CAMERA_PORT, number)
 
     def navigation_report(self, row):
-        row[:] = np.frombuffer(self.mapping, "<i4", len(NAVIGATION_FIELDS), NAVIGATION_REPORT)
+        row[:] = np.frombuffer(
+            self.mapping, "<i4", len(NAVIGATION_FIELDS), self.camera_offset + 88
+        )
 
     def camera_report(self, log, previous, frames):
-        log[:] = np.frombuffer(self.mapping, "<i4", 20, CAMERA_REPORT)
+        log[:] = np.frombuffer(self.mapping, "<i4", 20, self.camera_offset)
         sequence, slot = int(log[0]), int(log[18])
         if sequence and sequence != previous:
             if not 1 <= sequence <= len(frames) or slot not in (0, 1):

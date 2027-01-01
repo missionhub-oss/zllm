@@ -1,6 +1,6 @@
-# 步行和跨栏轨迹的离线求解
+# 模型参数与历史轨迹求解
 
-日常运行 `west gait` 只需要已提交的 [stride.csv](../policy/stride.csv)。它记录角度、力矩、支撑比例和躯干姿态。构建时 [stride.c](../policy/stride.c) 连接起步、左右交替的周期运动和停步，生成 250 Hz 参考动作与坡道修正表。上板后 [control.c](../policy/control.c) 使用相机、IMU、测距和编码器反馈调节每个关节。求解器只在开发时运行。
+当前版本的 `west gait` 通过 [inertia.py](inertia.py) 从机器人模型提取质量、转轴和惯量。[控制器](../policy/README.md) 在 Zephyr 内计算步态。以下内容仅用于复测[第 19 轮](../iterations/19-actions.patch)的离线轨迹。
 
 ## 重算关键点
 
@@ -17,9 +17,10 @@ PY="$WALK_WORK/venv/bin/python"
 uv pip install --python "$PY" --target "$WALK_WORK/solver" --no-deps casadi==3.8.2
 cd demos/gait
 PYTHONPATH="$WALK_WORK/solver" "$PY" -m design.solve --out "$WALK_WORK/design" --jobs 4
-cmp policy/stride.csv "$WALK_WORK/design/stride.csv"
+"$PY" iterations/restore.py 19 "$WALK_WORK/round19"
+cmp "$WALK_WORK/round19/stride.csv" "$WALK_WORK/design/stride.csv"
 PYTHONPATH="$WALK_WORK/solver" "$PY" -m design.hurdle --out "$WALK_WORK/crossing"
-cmp policy/hurdle.csv "$WALK_WORK/crossing/hurdle.csv"
+cmp "$WALK_WORK/round19/hurdle.csv" "$WALK_WORK/crossing/hurdle.csv"
 ```
 
 求解器会检查基座的残余合力和力矩，保存五组解及一份新表，输出 SHA256 摘要。它不会覆盖策略。不同平台、线性代数库和 IPOPT 版本可能造成浮点差异。复测指定提交时请保留仓库中的原表。更换表中任意值后重新构建会产生新的策略标识。
@@ -28,7 +29,7 @@ cmp policy/hurdle.csv "$WALK_WORK/crossing/hurdle.csv"
 
 [hurdle.py](hurdle.py) 用 CasADi 和 IPOPT 求解 77 个节点，每两个节点相隔 9 个控制周期。右腿先跨，双脚短暂共同承重，然后左腿跟上。两脚站立间距与步行起步相同，均为 9.2 厘米。摆动时对脚底四角的最小离地高度施加约束，脚落地时限制接触力、力矩、关节速度与驱动电压。目标步长为 33.1 厘米，摆动脚目标高度为 8.5 厘米。实际最低间隙通过接触仿真重新测量。
 
-离线程序把解导出到 [hurdle.csv](../policy/hurdle.csv)。与步行相同，表中各列对应物理量。构建时 [stride.c](../policy/stride.c) 插值得到关节指令。是否执行跨栏由板端实时测距决定。跳跃与后滚翻的节点直接列在 [actions.c](../policy/actions.c)，重建固件无需 CasADi。
+第 19 轮的离线程序把解导出到 `hurdle.csv`，再由 `stride.c` 插值得到关节指令。该版本的跳跃与后滚翻节点保存在 `actions.c`，上述文件均可在恢复目录中查看。
 
 ## 数据流
 

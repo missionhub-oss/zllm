@@ -3,6 +3,9 @@
 #define ZLLM_GAIT_APP_H
 
 #include "walk.h"
+#ifdef HW_PLANNER_API
+#include "engine.h"
+#endif
 
 enum camera_mode { CAMERA_OFF, CAMERA_MONITOR, CAMERA_ASSIST };
 
@@ -12,12 +15,25 @@ struct gait_request {
 };
 
 struct gait_app {
+#ifdef HW_PLANNER_API
+    struct session session;
+#else
     struct hw_state state;
     const struct hw_reference *reference;
+#endif
     uint32_t frames;
     int compass;
     enum camera_mode camera;
 };
+
+static inline struct hw_state *gait_state(struct gait_app *app)
+{
+#ifdef HW_PLANNER_API
+    return &app->session.s;
+#else
+    return &app->state;
+#endif
+}
 
 struct hw_view;
 int gait_select(struct gait_request *request, const char *motion, const char *camera);

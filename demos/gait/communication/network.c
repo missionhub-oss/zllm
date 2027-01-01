@@ -21,6 +21,9 @@ struct line {
     struct event pending[QUEUE_SIZE];
     unsigned int head, count;
     float position, value;
+#ifdef HW_PRESSURE_API
+    uint16_t pressure[2];
+#endif
     uint64_t sample;
 };
 
@@ -33,7 +36,18 @@ struct network {
     uint64_t last[HW_AXES];
     uint32_t enabled;
     struct hw_capture prior;
+#ifdef HW_PRESSURE_API
+    uint16_t pressure[8];
+#endif
 };
+
+#ifdef HW_PRESSURE_API
+void hw_pressure_sample(void *state, const uint16_t readings[8])
+{
+    struct network *net = state;
+    memcpy(net->pressure,readings,sizeof(net->pressure));
+}
+#endif
 
 size_t hw_network_size(void) { return sizeof(struct network); }
 size_t hw_telemetry_size(void) { return sizeof(struct hw_telemetry); }
@@ -146,9 +160,15 @@ static void service(struct network *net, struct hw_telemetry *trace)
                 break;
             case REQUEST_BUS:
                 line->value = (float)s->bus[j];
+#ifdef HW_PRESSURE_API
+                memcpy(line->pressure,net->pressure + 2*b,sizeof(line->pressure));
+#endif
                 break;
             case REPORT_BUS:
                 net->volts[b] = line->value;
+#ifdef HW_PRESSURE_API
+                memcpy(net->feedback.pressure+2*b,line->pressure,sizeof(line->pressure));
+#endif
                 break;
             }
             --line->count;

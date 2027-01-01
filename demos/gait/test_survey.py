@@ -2,7 +2,7 @@ import unittest
 
 import numpy as np
 
-from build import WORK, reference_path
+from build import WORK, motion
 from communication.bridge import Native
 from run import conditions, initialize
 from simulation.observe import record
@@ -14,7 +14,7 @@ from simulation.terrain import FLAT, Hurdle
 class SurveyTest(unittest.TestCase):
     def test_physical_beam_sweep(self):
         assets = fetch(WORK / "src/berkeley")
-        plan = np.fromfile(reference_path("step"), "<f4").reshape(-1, 70)
+        plan = motion("step")
         for course, should_step in (
             (FLAT, False),
             (Hurdle(height=0.095), False),
@@ -24,8 +24,10 @@ class SurveyTest(unittest.TestCase):
                 seed = 104
                 params = conditions(seed)
                 model, data, axes = initialize(assets, params, plan, course)
-                plant = Instruments(params, model, data, axes, True, seed, plan)
                 controller = Native(WORK, plan, "step")
+                plant = Instruments(
+                    params, model, data, axes, True, seed, plan, controller.compass
+                )
                 trace, _ = record(controller, plant, len(plan), course)
                 height = getattr(course, "height", 0.0)
                 measured = trace["navigation"][-1, 10]

@@ -10,6 +10,7 @@ import sys
 import time
 import tomllib
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -29,6 +30,36 @@ FIXED = MOTIONS[:4]
 
 def reference_path(mode):
     return WORK / ("reference.bin" if mode == "walk" else mode + ".bin")
+
+
+@dataclass
+class Motion:
+    frames: int
+    home: np.ndarray
+    recorded: np.ndarray | None = None
+
+    def __len__(self):
+        return self.frames
+
+
+def motion(mode, manifest=None):
+    manifest = manifest or json.loads((WORK / "build.json").read_text())
+    if manifest.get("planner"):
+        lib = ct.CDLL(str(WORK / "control.so"))
+        lib.hw_state_size.restype = ct.c_size_t
+        lib.hw_initial.argtypes = [ct.c_void_p, ct.c_uint32, ct.c_void_p]
+        lib.hw_initial.restype = ct.c_uint32
+        state = ct.create_string_buffer(lib.hw_state_size())
+        neutral = np.empty(70, "<f4")
+        n = lib.hw_initial(state, MOTIONS.index(mode), neutral.ctypes.data)
+        if n < 1 or not np.isfinite(neutral).all():
+            raise ValueError("Invalid initial stance")
+        return Motion(n, neutral)
+    path = reference_path(mode)
+    if path.name not in manifest["sources"] or digest(path) != manifest["sources"][path.name]:
+        raise ValueError("Motion reference mismatch")
+    recorded = np.fromfile(path, "<f4").reshape(-1, 70)
+    return Motion(len(recorded), recorded[0], recorded)
 
 
 def make_knots(source_path, stages, target):
@@ -107,7 +138,9 @@ def can_reuse(policy, zephyr, with_qemu):
         files.extend((ROOT / name, sha) for name, sha in manifest["platform_sources"].items())
         files.extend((HERE / name, sha) for name, sha in manifest["generator"].items())
         for name, sha in manifest["sources"].items():
-            files.append(((WORK if name.endswith(".bin") else policy) / name, sha))
+            files.append(
+                ((WORK if name.endswith(".bin") or name == "inertia.h" else policy) / name, sha)
+            )
         if with_qemu:
             check("qemu")
             files.append((WORK / "build-qemu/qemu-system-aarch64", manifest["qemu_binary"]))
@@ -226,22 +259,33 @@ def build(policy, zephyr, with_qemu, native_only, reuse=False):
         "-I",
         str(ROOT / "src/drivers/ax650x"),
     ]
-    run(
-        *cc,
-        "-I",
-        headers,
-        policy / "preview.c",
-        library,
-        "-lm",
-        f"-Wl,-rpath,{mjdir}",
-        "-o",
-        WORK / "preview",
-    )
+    online = (policy / "engine.c").is_file()
+    if online:
+        from design.inertia import generate
+
+        generate(xml, WORK / "inertia.h")
+    else:
+        run(
+            *cc,
+            "-I",
+            headers,
+            policy / "preview.c",
+            library,
+            "-lm",
+            f"-Wl,-rpath,{mjdir}",
+            "-o",
+            WORK / "preview",
+        )
     shared = cc + ["-shared", "-fPIC"]
     vision = [policy / "vision.c"] if (policy / "vision.c").exists() else []
     navigation = [policy / "navigation.c"] if (policy / "navigation.c").exists() else []
     has_stride = (policy / "stride.c").is_file()
     grade_inputs = []
+    planning = (
+        ["engine.c", "body.c", "foothold.c", "maneuver.c", "athletics.c"] if online else []
+    )
+    if online:
+        grade_inputs = ["-I", WORK, *[policy / name for name in planning]]
     if has_stride:
         make_walk(cc, policy)
         grade_inputs = [f'-DWALK_GRADES="{WORK / "grades.bin"}"', HERE / "firmware/grades.S"]
@@ -255,8 +299,11 @@ def build(policy, zephyr, with_qemu, native_only, reuse=False):
         "-o",
         WORK / "control.so",
     )
-    reference, paths = make_references(xml, mjdir, has_stride)
-    if navigation:
+    if online:
+        reference, paths = WORK / "inertia.h", []
+    else:
+        reference, paths = make_references(xml, mjdir, has_stride)
+    if navigation and not online:
         library_path = reference_path("auto")
         with library_path.open("wb") as stream:
             for name in ("track_walk", "track_run"):
@@ -298,13 +345,19 @@ def build(policy, zephyr, with_qemu, native_only, reuse=False):
         "-o",
         WORK / "plant.so",
     )
-    inputs = {
-        name: digest(policy / name) for name in ("preview.c", "walk.h", "control.c", "servo.c")
-    }
+    inputs = {name: digest(policy / name) for name in ("walk.h", "control.c", "servo.c")}
+    if online:
+        inputs.update(
+            {name: digest(policy / name) for name in [*planning, "body.h", "engine.h"]}
+        )
+        inputs["inertia.h"] = digest(WORK / "inertia.h")
+    else:
+        inputs["preview.c"] = digest(policy / "preview.c")
     if vision:
         inputs.update({name: digest(policy / name) for name in ("vision.c", "vision.h")})
     if navigation:
         inputs["navigation.c"] = digest(policy / "navigation.c")
+    if navigation and not online:
         inputs["actions.c"] = digest(policy / "actions.c")
         inputs["hurdle.csv"] = digest(policy / "hurdle.csv")
     if has_stride:
@@ -320,7 +373,8 @@ def build(policy, zephyr, with_qemu, native_only, reuse=False):
         compass = [name for i, name in enumerate(MOTIONS) if lib.hw_use_compass(i)]
     manifest = {
         "policy_id": policy_id,
-        "range_enabled": len(paths) > 1,
+        "range_enabled": online or len(paths) > 1,
+        "planner": online,
         "compass_modes": compass,
         "sources": inputs,
         "model": REVISION,
@@ -330,6 +384,7 @@ def build(policy, zephyr, with_qemu, native_only, reuse=False):
             name: digest(HERE / name)
             for name in (
                 "build.py",
+                "design/inertia.py",
                 "workspace.py",
                 "simulation/robot.py",
                 "simulation/terrain.py",

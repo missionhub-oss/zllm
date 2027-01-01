@@ -13,6 +13,18 @@ static struct camera_log latest;
 static struct hw_input history[16];
 static uint32_t head;
 static int survey_corridor;
+static atomic_t processing;
+static atomic_t processed;
+
+bool perception_pending(void)
+{
+    return ax650x_camera_pending((uint32_t)atomic_get(&processed));
+}
+
+bool perception_busy(void)
+{
+    return atomic_get(&processing) != 0;
+}
 
 void perception_sample(const struct hw_input *input, struct camera_log *log)
 {
@@ -47,6 +59,7 @@ static void process_images(void *a, void *b, void *c)
         if (video_dequeue(camera, &buf, K_FOREVER)) {
             return;
         }
+        atomic_set(&processing, 1);
         uint64_t start = k_cycle_get_64();
         const struct ax650x_frame_info *note = ax650x_camera_info(buf);
         struct camera_log output = {
@@ -74,6 +87,8 @@ static void process_images(void *a, void *b, void *c)
         k_spinlock_key_t key = k_spin_lock(&lock);
         latest = output;
         k_spin_unlock(&lock, key);
+        atomic_set(&processed, note->sequence);
+        atomic_clear(&processing);
         if (video_enqueue(camera, buf)) {
             printk("Camera buffer rejected\n");
             return;

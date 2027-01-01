@@ -12,6 +12,7 @@ struct ax650x_frame_info {
 };
 
 int ax650x_camera_start(const struct device *dev);
+bool ax650x_camera_pending(uint32_t processed);
 const struct ax650x_frame_info *ax650x_camera_info(const struct video_buffer *buffer);
 
 #endif

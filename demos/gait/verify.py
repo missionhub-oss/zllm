@@ -5,7 +5,7 @@ from xml.etree import ElementTree as ET
 
 import numpy as np
 
-from build import CONFIG, HERE, WORK, digest, reference_path
+from build import CONFIG, HERE, WORK, digest, motion
 from communication.bridge import (
     ENGINES,
     NAVIGATION_FIELDS,
@@ -89,6 +89,13 @@ def check_measurements(directory, arrays, range_enabled, compass):
                 actual, np.broadcast_to(base | (func << 7), actual.shape)
             )
     np.testing.assert_array_equal(tx[:, 44:, 1], 0x010040)
+    if arrays["input"].shape[1] == 85:
+        np.testing.assert_array_equal((rx[:, 44:, 0] >> 16) & 15, 8)
+        np.testing.assert_array_equal(rx[:, 44:, 2], arrays["input"][:, 81:85].view("<u4"))
+        with np.load(directory / "samples.npz") as raw:
+            pads = raw["pressure_adc"]
+            if pads.shape != (len(raw["support"]) // 4, 8) or np.any(pads > 4095):
+                raise ValueError("Incomplete load cell samples")
     np.testing.assert_array_equal(rx[:, :44:2, 1].view("<f4") * sign, arrays["input"][:, :22])
     np.testing.assert_array_equal(rx[:, :44:2, 2].view("<f4") * sign, arrays["input"][:, 22:44])
     gain = np.array([0.0919] * 4 + [0.1176] * 2, dtype=np.float32)
@@ -322,6 +329,11 @@ def replay_physics(directory, result, arrays, terrain, plan, mode):
         np.testing.assert_array_equal(raw["motor"], plant.codes[: plant.steps])
         np.testing.assert_array_equal(raw["imu"], plant.imu.raw[: plant.steps // 2])
         np.testing.assert_array_equal(raw["range_mm"], plant.ranger.raw[: plant.ranger.count])
+        if plant.pads is not None:
+            np.testing.assert_array_equal(
+                raw["pressure_adc"], plant.pads.codes[: plant.pads.count]
+            )
+            np.testing.assert_array_equal(raw["pressure_gain"], plant.pads.gain)
         if "magnetometer" in raw:
             np.testing.assert_array_equal(
                 raw["magnetometer"], plant.imu.mag_raw[: plant.steps // 40]
@@ -418,10 +430,7 @@ def audit(directory, *, replay=True, physics=False, allow_host_timing=False):
             or digest(WORK / "control.so") != build["binaries"]["control.so"]
         ):
             raise ValueError("Rebuild the recorded policy before replay")
-        path = reference_path(mode)
-        if digest(path) != result["build"]["sources"][path.name]:
-            raise ValueError("Motion reference mismatch")
-        plan = np.fromfile(path, "<f4").reshape(-1, 70)
+        plan = motion(mode, result["build"])
         controller = Native(WORK, plan, mode, camera=camera)
         if camera != "off":
             views = check_camera(directory, result, arrays, controller)

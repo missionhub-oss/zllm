@@ -14,8 +14,13 @@
 #endif
 #include "zllm_tlog.h"
 
+#ifdef HW_PLANNER_API
+#include "planner.h"
+#define walk_reference NULL
+#else
 extern const struct hw_reference walk_reference[];
 extern const unsigned char walk_reference_end[];
+#endif
 #define GATEWAY DT_ALIAS(sensor_gateway)
 #define MAILBOX DT_PHANDLE(GATEWAY, memory_region)
 static const struct device *const gateway = DEVICE_DT_GET(GATEWAY);
@@ -25,9 +30,9 @@ static K_SEM_DEFINE(start_walk, 0, 1);
 static struct gait_request request;
 
 #ifdef HW_VISION_API
-BUILD_ASSERT(offsetof(struct hw_mailbox, camera) == 432);
+BUILD_ASSERT(offsetof(struct hw_mailbox, camera) == 108+sizeof(struct hw_input));
 #ifdef HW_AUTO_API
-BUILD_ASSERT(offsetof(struct hw_mailbox, navigation) == 520);
+BUILD_ASSERT(offsetof(struct hw_mailbox, navigation) == 108+sizeof(struct hw_input)+sizeof(struct camera_log));
 BUILD_ASSERT(sizeof(struct hw_motion_log) == 44);
 #else
 BUILD_ASSERT(sizeof(struct camera_log) == 80);
@@ -69,9 +74,9 @@ SHELL_SUBCMD_ADD((zllm), gait, &walk_cmds, "Humanoid gait simulation", NULL, 0, 
 
 static int control_loop(void)
 {
-    struct gait_app app;
+    static struct gait_app app;
 #ifdef HW_MOTION_API
-    uint32_t frames = hw_schedule(HW_WALK).frames;
+    uint32_t frames = HW_MAX_FRAMES;
     uint32_t capacity = HW_MAX_FRAMES;
 #else
     uint32_t frames = HW_FRAMES, capacity = HW_FRAMES;
@@ -80,8 +85,11 @@ static int control_loop(void)
     void *buf = (uint8_t *)link_io + HW_TRACE_OFFSET;
 
     BUILD_ASSERT(sizeof(struct hw_mailbox) <= HW_TRACE_OFFSET);
-    if ((uintptr_t)walk_reference_end - (uintptr_t)walk_reference !=
+    if (
+#ifndef HW_PLANNER_API
+        (uintptr_t)walk_reference_end - (uintptr_t)walk_reference !=
         gait_reference_count() * sizeof(*walk_reference) ||
+#endif
         !device_is_ready(gateway) || bytes + HW_TRACE_OFFSET > DT_REG_SIZE(MAILBOX) ||
         zllm_tlog_ring_bind(&trace, buf, bytes, false, false)) {
         hw_publish(&link_io->status, HW_ERROR);
@@ -101,11 +109,17 @@ static int control_loop(void)
     }
     frames = app.frames;
     link_io->frames = frames;
+#ifdef HW_PLANNER_API
+    if (planner_start(&app.session.engine)) {
+        hw_publish(&link_io->status, HW_ERROR);
+        return -EIO;
+    }
+#endif
 #ifdef HW_VISION_API
     if (app.camera != CAMERA_OFF) {
         int survey = 0;
 #ifdef HW_AUTO_API
-        survey = app.state.nav.enabled;
+        survey = gait_state(&app)->nav.enabled;
 #endif
         int ret = perception_start(survey);
         if (ret) {
@@ -145,8 +159,14 @@ static int control_loop(void)
         log.control_cpu = arch_curr_cpu()->id;
 #endif
 #ifdef HW_AUTO_API
-        if (app.state.nav.enabled && app.camera == CAMERA_ASSIST) {
-            hw_set_corridor(&app.state, log.width_mm, log.bearing_mrad);
+        if (gait_state(&app)->nav.enabled && app.camera == CAMERA_ASSIST) {
+            hw_set_corridor(gait_state(&app), log.width_mm, log.bearing_mrad);
+        }
+#endif
+#ifdef HW_PLANNER_API
+        if (planner_missed(&app.session.engine, input.elapsed_us / 4000)) {
+            hw_publish(&link_io->status, HW_ERROR);
+            return -ETIMEDOUT;
         }
 #endif
         gait_step(&app, &input, view, &output);
@@ -158,12 +178,12 @@ static int control_loop(void)
         uint64_t end = k_cycle_get_64();
         link_io->observed = input;
 #ifdef HW_VISION_API
-        log.steer_mrad = (int32_t)roundf(app.state.steer * 1000.0f);
-        log.lift_um = (int32_t)roundf(app.state.clearance * 1000000.0f);
+        log.steer_mrad = (int32_t)roundf(gait_state(&app)->steer * 1000.0f);
+        log.lift_um = (int32_t)roundf(gait_state(&app)->clearance * 1000000.0f);
         link_io->camera = log;
 #endif
 #ifdef HW_AUTO_API
-        hw_motion_report(&app.state, &link_io->navigation);
+        hw_motion_report(gait_state(&app), &link_io->navigation);
 #endif
         link_io->start_cycles = start;
         link_io->end_cycles = end;
@@ -172,7 +192,13 @@ static int control_loop(void)
                             input.elapsed_us, us > 1000000 / HW_HZ,
                             k_cyc_to_us_floor64(start));
         hw_publish(&link_io->response, seq);
+#ifdef HW_PLANNER_API
+        planner_wake(&app.session.engine);
+#endif
     }
+#ifdef HW_PLANNER_API
+    planner_report();
+#endif
     hw_publish(&link_io->status, HW_DONE);
     printk("zLLM gait complete  frames=%u\n", frames);
     return 0;

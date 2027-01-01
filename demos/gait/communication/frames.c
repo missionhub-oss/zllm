@@ -5,6 +5,11 @@
 #include "frames.h"
 
 enum { TPDO2 = 5, RPDO2 = 6, TPDO3 = 7, RPDO3 = 8, TSDO = 11, RSDO = 12 };
+#ifdef HW_PRESSURE_API
+enum { STATUS_DLC = 8 };
+#else
+enum { STATUS_DLC = 4 };
+#endif
 static const uint8_t first[] = {0, 6, 12, 17, HW_AXES};
 static const uint8_t nodes[] = {1, 3, 5, 7, 11, 13, 2, 4, 6, 8, 12, 14,
                                 1, 3, 5, 7, 9, 2, 4, 6, 8, 10};
@@ -59,8 +64,11 @@ void hw_report_sensors(const struct hw_input *sample, const float *pos3, const f
     }
     for (int port = 0; port < HW_PORTS; ++port) {
         struct ax650x_can_frame *f = &report->frames[2 * HW_AXES + port];
-        f->tag = tag(first[port], TSDO, 4);
+        f->tag = tag(first[port], TSDO, STATUS_DLC);
         f->words[0] = pack(voltage[port]);
+#ifdef HW_PRESSURE_API
+        memcpy(&f->words[1],sample->pressure+port*2,4);
+#endif
     }
 }
 
@@ -122,9 +130,15 @@ int hw_sensors(const struct hw_report *report, struct hw_input *input)
     input->voltage = 0;
     for (int port = 0; port < HW_PORTS; ++port) {
         const struct ax650x_can_frame *f = &report->frames[2 * HW_AXES + port];
-        if (f->tag != tag(first[port], TSDO, 4) || !isfinite(unpack(f->words[0]))) {
+        if (f->tag != tag(first[port], TSDO, STATUS_DLC) || !isfinite(unpack(f->words[0]))) {
             return -EBADMSG;
         }
+#ifdef HW_PRESSURE_API
+        if (f->words[1] & 0xf000f000U) {
+            return -ERANGE;
+        }
+        memcpy(input->pressure + port*2, &f->words[1],4);
+#endif
         input->voltage += 0.25f * unpack(f->words[0]);
     }
     return 0;

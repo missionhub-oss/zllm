@@ -7,7 +7,7 @@ from pathlib import Path
 
 import numpy as np
 
-from build import WORK, reference_path
+from build import WORK, motion
 from communication.bridge import HEADER, Board
 from simulation.camera import FIELDS
 from simulation.sensors import PORT_FRAMES
@@ -28,12 +28,12 @@ def exercise_camera(run, folder, qemu, build, frames, mode):
     if len(pixels) != 7 or len(reports) != 70:
         raise ValueError("Record at least 280 ms of video first")
     command = np.empty((PORT_FRAMES, 3), np.uint32)
-    observed = np.zeros(81, np.float32)
     logs = np.zeros((len(reports), len(FIELDS)), "<i4")
     with ExitStack() as stack:
         board = Board(
             stack, WORK, folder, qemu.resolve(), frames, build["policy_id"], mode, "assist"
         )
+        observed = np.zeros(board.words, np.float32)
         for tick, packet in enumerate(reports):
             if tick in (2, 12, 22, 32, 62):
                 i = tick // 10
@@ -63,7 +63,7 @@ def exercise(run, out, qemu):
     if result["policy_id"] != build["policy_id"]:
         raise RuntimeError("Select a recording of the current policy")
     mode = result.get("mode", "walk")
-    frames = reference_path(mode).stat().st_size // (70 * 4)
+    frames = len(motion(mode))
     if result.get("camera", "off") != "off":
         exercise_camera(run, out / "camera", qemu, build, frames, mode)
     faults = ["imu_frozen", "can_dropped"]
@@ -75,7 +75,7 @@ def exercise(run, out, qemu):
         with ExitStack() as stack:
             board = Board(stack, WORK, folder, qemu.resolve(), frames, build["policy_id"], mode)
             command = np.empty((PORT_FRAMES, 3), np.uint32)
-            observation = np.zeros(81, np.float32)
+            observation = np.zeros(board.words, np.float32)
             for i, sample in enumerate(captured):
                 report = sample.copy()
                 if fault == "imu_frozen" and i > 2:

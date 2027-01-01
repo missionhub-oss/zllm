@@ -11,6 +11,7 @@ static const char *const motions[HW_MOTIONS] = {
 #endif
 };
 
+#ifndef HW_PLANNER_API
 static uint32_t reference_offset(uint32_t motion)
 {
     uint32_t offset = 0;
@@ -37,6 +38,7 @@ static uint32_t reference_offset(uint32_t motion)
 #endif
     return offset;
 }
+#endif
 #else
 static const char *const motions[] = {"walk"};
 #endif
@@ -69,7 +71,9 @@ int gait_select(struct gait_request *request, const char *motion, const char *ca
 
 uint32_t gait_reference_count(void)
 {
-#ifdef HW_MOTION_API
+#ifdef HW_PLANNER_API
+    return 0;
+#elif defined(HW_MOTION_API)
     return reference_offset(HW_MOTIONS);
 #else
     return HW_FRAMES;
@@ -83,12 +87,21 @@ int gait_begin(struct gait_app *app, const struct gait_request *request,
         (unsigned int)request->camera > CAMERA_ASSIST) {
         return -EINVAL;
     }
+#ifdef HW_PLANNER_API
+    (void)references;
+    app->camera = request->camera;
+    app->frames = hw_set_mode(&app->session,request->motion);
+    hw_boot(&app->session);
+#else
     *app = (struct gait_app){.camera = request->camera, .reference = references};
+    struct hw_state *state = gait_state(app);
 #ifdef HW_MOTION_API
-    app->frames = hw_set_mode(&app->state, request->motion);
+    app->frames = hw_set_mode(state, request->motion);
     app->reference += reference_offset(request->motion);
 #else
+    (void)state;
     app->frames = HW_FRAMES;
+#endif
 #endif
 #ifdef HW_COMPASS_API
     app->compass = hw_use_compass(request->motion);
@@ -101,10 +114,14 @@ void gait_step(struct gait_app *app, const struct hw_input *sample,
 {
 #ifdef HW_VISION_API
     if (app->camera == CAMERA_ASSIST && view) {
-        hw_set_view(&app->state, view);
+        hw_set_view(gait_state(app), view);
     }
 #else
     (void)view;
 #endif
-    hw_control(&app->state, app->reference, sample, command);
+#ifdef HW_PLANNER_API
+    hw_control(&app->session, sample, command);
+#else
+    hw_control(gait_state(app), app->reference, sample, command);
+#endif
 }

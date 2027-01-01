@@ -17,7 +17,11 @@ struct camera_log {
 #endif
 
 enum {
+#ifdef HW_PRESSURE_API
+    HW_ABI = 0x574c4b34,
+#else
     HW_ABI = 0x574c4b33,
+#endif
     HW_IDLE = 1,
     HW_RUNNING = 2,
     HW_DONE = 3,

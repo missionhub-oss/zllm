@@ -8,7 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
-from build import CONFIG, WORK, digest, reference_path
+from build import CONFIG, WORK, digest, motion
 from communication.bridge import ENGINES, PERIOD_NS, Board
 from run import write_json
 from simulation.camera import FIELDS, HEIGHT, WIDTH
@@ -35,7 +35,7 @@ class Recording:
             raise ValueError("Rebuild the recorded policy before benchmarking")
         if digest(WORK / "transport.so") != build["binaries"]["transport.so"]:
             raise ValueError("The transport library has changed")
-        self.frames = reference_path(self.mode).stat().st_size // (70 * 4)
+        self.frames = len(motion(self.mode))
         self.policy_id = build["policy_id"]
         for name in ("trace.npz", "camera.npz"):
             if digest(folder / name) != result["evidence"][name]:

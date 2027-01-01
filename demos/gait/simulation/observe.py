@@ -37,7 +37,7 @@ def record(controller, plant, n, terrain=FLAT, camera=None, viewer=None):
         control_us=np.empty(n),
         response_ns=np.empty(n, np.uint64),
         wall_ns=np.empty(n, np.uint64),
-        input=np.zeros((n, 81), np.float32),
+        input=np.zeros((n, controller.words), np.float32),
         command=np.empty((n, 66), np.float32),
         ground_z=np.empty(n),
         report=np.empty((n, REPORT_WORDS), np.uint32),

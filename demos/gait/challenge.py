@@ -25,7 +25,11 @@ def identity(binary):
         if build[key] != digest(HERE / CONFIG["qemu"][kind]):
             raise ValueError("Rebuild QEMU for the current peripheral patches")
     for name, expected in build["sources"].items():
-        path = WORK / name if name.endswith(".bin") else HERE / "policy" / name
+        path = (
+            WORK / name
+            if name.endswith(".bin") or name == "inertia.h"
+            else HERE / "policy" / name
+        )
         if digest(path) != expected:
             raise ValueError(f"Rebuild the modified policy file {name}")
     for name, fingerprint in build["firmware_sources"].items():

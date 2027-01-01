@@ -21,6 +21,9 @@ struct hw_telemetry {
 };
 
 size_t hw_network_size(void);
+#ifdef HW_PRESSURE_API
+void hw_pressure_sample(void *state, const uint16_t readings[8]);
+#endif
 size_t hw_telemetry_size(void);
 void hw_network_init(void *state, void *drive, const double *position, const double *bias,
                      struct hw_telemetry *trace);

@@ -189,6 +189,19 @@ const struct ax650x_frame_info *ax650x_camera_info(const struct video_buffer *bu
     return &notes[buffer->index];
 }
 
+bool ax650x_camera_pending(uint32_t processed)
+{
+    mm_reg_t mmio = DEVICE_MMIO_TOPLEVEL_GET(receiver);
+
+    /* The receiver clears LENGTH on transfer and publishes it with DONE. */
+    if (!streaming) {
+        return false;
+    }
+    uint32_t size = sys_read32(mmio + LENGTH);
+    uint32_t sequence = sys_read32(mmio + SEQUENCE);
+    return sequence != processed || (!size && sequence != 0);
+}
+
 int ax650x_camera_start(const struct device *dev)
 {
     struct video_format format = {

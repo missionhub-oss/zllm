@@ -20,7 +20,7 @@ OFFSET = 0x20000000
 LAYOUT = np.dtype(
     [
         ("sequence", "<u4"),
-        ("input", "<f4", 81),
+        ("input", "<f4", 85),
         ("pixels", "u1", (HEIGHT, WIDTH, 3)),
         ("result", "<i4", 10),
     ]

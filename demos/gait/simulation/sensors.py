@@ -117,6 +117,57 @@ class Ranger:
             packet[15] = self.ready * 20000
 
 
+class LoadCells:
+    def __init__(self, model, data, seed, steps):
+        self.model, self.data = model, data
+        self.channels = {}
+        self.soles = []
+        for side, name in enumerate(("left", "right")):
+            self.soles.append(data.site(name + "_sole"))
+            self.channels[model.geom(name + "_foot").id] = side * 2
+            for j in range(model.ngeom):
+                body = model.body(model.geom_bodyid[j]).name
+                if body == f"arm_{name}_shoulder_yaw":
+                    self.channels[j] = 4 + side * 2
+                elif body == f"arm_{name}_elbow_roll":
+                    self.channels[j] = 5 + side * 2
+        rng = np.random.default_rng([seed, 650, 5])
+        self.analog = np.zeros(8)
+        self.force = np.empty(6)
+        self.codes = np.zeros((steps // 4 + 1, 8), np.uint16)
+        self.noise = rng.normal(0, 0.8, self.codes.shape)
+        self.gain = rng.uniform(0.987, 1.013, 8)
+        self.count = 0
+
+    def sample(self):
+        # A pair of cells balances the moment about each sole centre.
+        reading = np.zeros(8)
+        for j, contact in enumerate(self.data.contact):
+            a, b = contact.geom
+            if self.model.geom_bodyid[a] and self.model.geom_bodyid[b]:
+                continue
+            idx = self.channels.get(b if self.model.geom_bodyid[a] == 0 else a)
+            if idx is None:
+                continue
+            mj.mj_contactForce(self.model, self.data, j, self.force)
+            normal = max(0.0, self.force[0])
+            if idx < 4:
+                sole = self.soles[idx // 2]
+                forward = (contact.pos - sole.xpos) @ sole.xmat[::3]
+                toe = min(1.0, max(0.0, 0.5 + forward / 0.22))
+                reading[idx] += normal * (1.0 - toe)
+                reading[idx + 1] += normal * toe
+            else:
+                reading[idx] += normal
+        self.analog += 0.52 * (reading - self.analog)
+        row = self.codes[self.count]
+        row[:] = np.clip(
+            np.rint(4 * self.gain * self.analog + 32 + self.noise[self.count]), 0, 4095
+        )
+        self.count += 1
+        return row
+
+
 class Instruments:
     def __init__(self, params, model, data, idx, electric, seed, reference, compass=False):
         frames = len(reference)
@@ -139,7 +190,8 @@ class Instruments:
         self.drive = ct.create_string_buffer(lib.hw_drive_size())
         self.network = ct.create_string_buffer(lib.hw_network_size())
         lib.hw_drive_init(self.drive, params["voltage"], params["resistance_scale"])
-        lib.hw_drive_home(self.drive, reference[0, :22].ctypes.data)
+        home = reference.home if hasattr(reference, "home") else reference[0]
+        lib.hw_drive_home(self.drive, home[:22].ctypes.data)
         self.model, self.data, self.idx = model, data, idx
         self.qidx, self.vidx = 7 + idx, 6 + idx
         self.bias = np.radians(params["encoder_bias_deg"])
@@ -165,6 +217,11 @@ class Instruments:
         self.codes = np.empty((frames * 8 + 64, 22, 6), dtype=np.uint16)
         self.imu = Imu(data, seed, len(self.codes), compass)
         self.ranger = Ranger(model, data, seed, len(self.codes))
+        self.pads = None
+        if hasattr(lib, "hw_pressure_sample"):
+            lib.hw_pressure_sample.argtypes = [ptr, ptr]
+            lib.hw_pressure_sample.restype = None
+            self.pads = LoadCells(model, data, seed, len(self.codes))
 
     def measure(self, t, packet):
         if self.lib.hw_network_measure(
@@ -216,10 +273,17 @@ class Instruments:
             self.steps += 1
             self.imu.sample(self.steps)
             self.ranger.sample(self.steps)
+            if self.pads is not None and not self.steps % 4:
+                self.lib.hw_pressure_sample(self.network, self.pads.sample().ctypes.data)
 
     def save(self, out, support):
+        extra = {}
+        if self.pads is not None:
+            extra["pressure_adc"] = self.pads.codes[: self.pads.count]
+            extra["pressure_gain"] = self.pads.gain
         np.savez_compressed(
             out / "samples.npz",
+            **extra,
             motor=self.codes[: self.steps],
             imu=self.imu.raw[: self.steps // 2],
             imu_bias=self.imu.bias,
