@@ -145,7 +145,7 @@ static void adapt_step(struct hw_state *s, const struct hw_reference *ref,
             /* A low hip and a tilted sole both reduce clearance at the outside toe. */
             float toward = side ? s->body_roll : -s->body_roll;
             float u = side == stance ? phase - 1.0f : phase;
-            float tilt = clampf(toward - 0.060f, 0.0f, 0.11f) * fade *
+            float tilt = clampf(toward - 0.050f, 0.0f, 0.11f) * fade *
                          smooth((u + 0.10f) / 0.24f) * smooth((0.76f - u) / 0.30f);
             rise += 0.19f * tilt;
             delta[2] -= 0.45f * tilt;
@@ -270,7 +270,10 @@ static void lateral_recovery(struct hw_state *s, const struct hw_reference *ref,
     float predicted = run ? s->body_roll : s->body_roll + 0.12f * s->roll_rate;
     float band = run ? 0.037f : 0.060f;
     float excursion = predicted - clampf(predicted, -band, band);
-    float target = clampf((run ? -1.55f : -0.65f) * excursion, -0.16f, 0.16f);
+    /* Widen the recovery step progressively as sustained lean grows. */
+    float gain = run ? 1.55f + (2.0f - 1.55f) * smooth((fabsf(predicted) - 0.062f) / 0.036f)
+                     : 0.65f;
+    float target = clampf(-gain * excursion, -0.16f, 0.16f);
     s->lateral_step += 0.16f * (target - s->lateral_step);
     for (int side = 0; side < 2; ++side) {
         float load = side ? 1.0f - ref->left_load : ref->left_load;
