@@ -33,7 +33,9 @@ west build -d firmware -t run
 | 工作内容 | 代码 |
 | --- | --- |
 | 运动控制与视觉识别 | [control.c](policy/control.c)、[vision.c](policy/vision.c) |
-| 轨迹生成与伺服 | [preview.c](policy/preview.c)、[servo.c](policy/servo.c) |
+| 步行和跑步参考轨迹 | [stride.c](policy/stride.c)、[preview.c](policy/preview.c) |
+| 关节伺服 | [servo.c](policy/servo.c) |
+| 步行关键点与离线求解 | [stride.csv](policy/stride.csv)、[求解说明](design/README.md) |
 | 应用选择步态和反馈模式 | [app](app/gait.c) |
 | 固件启动、线程、时间戳与遥测 | [firmware](firmware/main.c) |
 | CAN 编码、传输与排队 | [communication](communication/frames.c) |
@@ -84,7 +86,7 @@ python3.12 demos/gait/demo.py --terrain field --seed 104 --gait both --out .walk
 
 `field` 把山坡、泥地、碎石、湿滑路面、木地板、橡胶、土路和障碍物重新排列。每个坡道保留连续的上坡、坡顶和下坡。仿真还会随机改变路宽、路肩、标线、立柱间距、横杆材质和斜放角度、照明、磁场方向、摩擦与初始姿态。摄像头不接收地图、随机种子和材质编号。`trail` 保留路段顺序，改变各段参数。`track` 使用下表的固定布局。这三种场景默认开启视觉反馈。
 
-完成上面的构建后，运行以下命令进行十次连续独立测试。使用 `--draw` 可以在新目录按原顺序重新执行同一组试验。
+完成上面的构建后，在仓库根目录运行以下命令。第一条评测命令重放[最初抽取的十个场景](iterations/field10.json)。这些场景已经用于算法开发，应当按回归测试解读。第二条评测命令从系统随机源重新抽取十个场景。两组记录分别保存。
 
 ```sh
 export TMPDIR="$PWD/.walk-work"
@@ -92,8 +94,8 @@ export PYTHONDONTWRITEBYTECODE=1
 PY="$PWD/.walk-work/venv/bin/python"
 DEMO="$PWD/demos/gait"
 OUT="$PWD/.walk-work/runs/field10"
-"$PY" "$DEMO/challenge.py" --out "$OUT"
-"$PY" "$DEMO/challenge.py" --draw "$OUT/draw.json" --out "$OUT-repeat"
+"$PY" "$DEMO/challenge.py" --draw "$DEMO/iterations/field10.json" --out "$OUT-repeat"
+"$PY" "$DEMO/challenge.py" --out "$OUT-new"
 ```
 
 [测试程序](challenge.py) 先记录 Git 提交、固件、QEMU、策略、配置和评分规则，再从系统随机源抽取十个互异种子。步行和跑步交替各五次，每次重新启动 QEMU、传感器、电气模型和 MuJoCo。每次都独立复算所有像素与物理过程。失败和执行错误保留在 `trials.jsonl`，不补测。
@@ -122,7 +124,7 @@ OUT="$PWD/.walk-work/runs/track_run"
 "$PY" "$DEMO/render.py" "$OUT" --output "$OUT/gait.html"
 ```
 
-固件包含短程步行、短程跑步、长程步行和长程跑步四份参考轨迹。Zephyr Shell 分别接受 `zllm gait start`、`zllm gait start run`、`zllm gait start track_walk` 和 `zllm gait start track_run`。程序启动后不再接收人工步态指令。长程步行计划 96 步，每步 404 毫秒。长程跑步计划 100 步，每步 268 毫秒。路面类型、碰撞结果、全局位置和评测结果均不传入控制器。终点线只供评测，机器人根据选定的步数减速，停止位置会随摩擦和滑动距离变化。
+固件包含短程步行、短程跑步、长程步行和长程跑步四份参考轨迹。Zephyr Shell 分别接受 `zllm gait start`、`zllm gait start run`、`zllm gait start track_walk` 和 `zllm gait start track_run`。程序启动后不再接收人工步态指令。长程步行计划 86 步，每步 440 毫秒。长程跑步计划 100 步，每步 268 毫秒。路面类型、碰撞结果、全局位置和评测结果均不传入控制器。终点线只供评测，机器人根据选定的步数减速，停止位置会随摩擦和滑动距离变化。
 
 可用 `ffprobe -v error -show_entries format_tags=comment .walk-work/runs/track/run/gait.mp4` 查看录像绑定的提交、固件、策略、种子、地形、场景和原始轨迹摘要。用 `verify.py` 核验对应的实验目录。摘要可检查文件是否对应，无法证明真机执行。
 
@@ -235,7 +237,7 @@ flowchart LR
     M --> V["独立评测与回放"]
 ```
 
-* [预计算程序](policy/preview.c) 使用 MuJoCo 的 C 接口按足部轨迹求解双腿逆运动学。根据全身惯性力和地面反力矩修正骨盆轨迹，计算前馈力矩。构建时生成的参考轨迹随 [固件](CMakeLists.txt) 一起编译。它没有读取正式测试中的传感器记录。
+* [步行规划器](policy/stride.c) 从 155 个物理关键点插值生成两种步行参考和一对坡道修正表。[跑步规划器](policy/preview.c) 使用 MuJoCo 的 C 接口求解双腿逆运动学，修正骨盆轨迹并计算前馈力矩。两者都在构建时执行。[固件](CMakeLists.txt) 和主机复算程序使用相同的轨迹与坡道修正表。常规构建直接使用已提交的关键点，重算关键点的方法见[离线设计](design/README.md)。
 * [在线控制](policy/control.c) 在 Zephyr 中读取实际收到的姿态和角速度，按支撑状态修正左右腿。程序不会读取 MuJoCo 的全局位置、接触真值或评测得分。主控没有链接推理引擎、官方步态权重或 NPU 驱动。
 * [本地伺服回路](policy/servo.c) 每 0.5 毫秒使用关节测量值计算力矩请求。[驱动板模型](electrical/README.md) 计算 10 kHz 电流环、20 kHz PWM、三相电流、电池压降、再生和温升。机械引擎接收减速器输出的实际力矩。初始位姿只在复位时写入。控制期间基座和足部均由物理引擎积分。
 * [传感器](simulation/sensors.py) 对陀螺仪和加速度计读数施加偏置、采样噪声与量化，用 VQF 估计姿态。每毫秒更新一次估计，每 5 毫秒发送一次姿态。姿态传感器器件内部算法、USB 控制器和轴承间隙未经真机标定。

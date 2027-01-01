@@ -1,0 +1,47 @@
+diff --git v17/control.c v18/control.c
+index 0e37cae..5d12d57 100644
+--- v17/control.c
++++ v18/control.c
+@@ -216,6 +216,19 @@ static float outside_band(float value, float width)
+     return value - clampf(value, -width, width);
+ }
+
++/* Measured yaw and the stored departure heading may straddle the half turn. */
++static float wrap_heading(float error)
++{
++    const float pi = 3.141592653589793f;
++    if (error > pi) {
++        return error - 2.0f * pi;
++    }
++    if (error < -pi) {
++        return error + 2.0f * pi;
++    }
++    return error;
++}
++
+ /* The supporting sole is reliable only between heel strike and toe off. */
+ static float walking_grade(struct hw_state *s, const struct hw_input *in,
+                            const struct hw_reference *previous, float pitch,
+@@ -287,7 +300,7 @@ static void walking_feedback(struct hw_state *s, const struct hw_reference *plan
+
+     /* Subtract planned rotation at the previous sensor sample, including body axis coupling. */
+     float p = pitch - body[1].pitch, r = roll - body[1].roll;
+-    float h = yaw - s->heading - body[1].yaw;
++    float h = wrap_heading(yaw - s->heading - body[1].yaw);
+     float dr = 0.5f * HW_HZ * (body[0].roll - body[2].roll);
+     float dp = 0.5f * HW_HZ * (body[0].pitch - body[2].pitch);
+     float dh = 0.5f * HW_HZ * (body[0].yaw - body[2].yaw);
+@@ -479,12 +492,7 @@ void hw_control(struct hw_state *state, const struct hw_reference *plan,
+     }
+     float e_roll = target->roll - roll;
+     float e_pitch = target->pitch - pitch;
+-    float e_yaw = state->heading + target->yaw - yaw;
+-    if (e_yaw > 3.1415926f) {
+-        e_yaw -= 6.2831853f;
+-    } else if (e_yaw < -3.1415926f) {
+-        e_yaw += 6.2831853f;
+-    }
++    float e_yaw = wrap_heading(state->heading + target->yaw - yaw);
+     if (idx >= HW_STAND && idx < timing.end) {
+         visual_feedback(state, input, e_yaw);
+         e_yaw += state->steer * smooth((idx - HW_STAND) / 120.0f) *
