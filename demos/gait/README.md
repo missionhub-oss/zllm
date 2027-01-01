@@ -22,6 +22,8 @@ west gait --build-only
 west build -d firmware -t run
 ```
 
+终端里的 `Verified` 表示记录和控制器复算一致。步行能否通过人体曲线检查要看输出目录 `result.json` 中的 `gait_pass`，具体未通过的指标见 `gait.json` 中的 `failed_checks`。相同场景下，`--camera off` 关闭相机，`--camera monitor` 只做识别，`--camera assist` 将识别结果用于控制。
+
 修改控制器、板卡配置或协议后运行 `west gait`。输入指纹没有变化时会复用固件。`west build -d firmware -t run` 使用已经准备好的构建目录。窗口读取当前仿真的姿态和摄像头记录，跟拍平滑需要约 0.4 秒显示缓冲。图像处理和控制反馈不经过这个窗口。
 
 ## 从核心算法开始
@@ -38,7 +40,7 @@ west build -d firmware -t run
 | 电机和电池模型 | [electrical](electrical/README.md) |
 | 机器人和环境 | [simulation](simulation/robot.py) |
 | 公共驱动、Kconfig 和设备绑定 | [驱动](../../src/drivers/ax650x)、[配置](../../src/drivers/Kconfig)、[设备树绑定](../../dts/bindings) |
-| QEMU 扩展板、内存和串口 | [ax650x_sim](../../boards/shields/ax650x_sim) |
+| QEMU 扩展板、内存和串口 | [ax650x_sim](../../boards/shields/ax650x_sim)、[独立构建与设备接口](../../boards/shields/ax650x_sim/doc/index.rst) |
 
 ## 源码依赖与离线恢复
 

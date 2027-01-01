@@ -36,6 +36,13 @@ python "$DEMO/run.py" --terrain field --gait run --seed 936665959 --engine mttcg
 python "$DEMO/verify.py" "$OUT/multi" --allow-host-timing --physics
 ```
 
+要比较 West 窗口默认的 50 Hz 相机配置，保留并行渲染并关闭跟拍窗口。将上面的 `parallel` 和下面的 `multi50` 作为一组。重复时换用新的输出目录，并交替改变两种引擎的运行顺序。
+
+```sh
+python "$DEMO/run.py" --terrain field --gait run --seed 936665959 --engine mttcg --camera-hz 50 --pipeline --out "$OUT/multi50"
+python "$DEMO/verify.py" "$OUT/multi50" --allow-host-timing --physics
+```
+
 `loop_wall_s` 记录从第一次采样至最后一次物理步的宿主机耗时。`simulation_s` 是物理引擎时间。比较时应同时检查控制周期数、到达时间和完成状态。提前失稳的短记录不能当成同样长度的性能样本。
 
 `feedback_timing.age_at_command_ms_p50` 按每条控制命令完成时刻减去所用图像的曝光时间，统计已有有效帧号的所有周期。中断期间保留旧帧的时间也计入。`first_command_ms_p50` 只在帧号首次出现时统计，反映一帧从曝光到首次输出命令的延迟。提高相机更新率主要减少重复使用旧帧的时间。
