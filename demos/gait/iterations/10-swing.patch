@@ -1,0 +1,15 @@
+diff --git precision/preview.c v10/preview.c
+index 81cfc8d..26c346c 100644
+--- precision/preview.c
++++ v10/preview.c
+@@ -233,7 +233,9 @@ static void flight_foot(struct pose *p, int step, double time)
+     double x1 = fmin(timing.steps, step + 1) * spacing;
+     double amp = step == 0 || step == timing.steps ? 0.55 : 1.0;
+     double angle = amp * arch * (0.25 * sin(2 * pi * u) + 0.20);
+-    double ax = x0 + (x1 - x0) * smooth(u);
++    /* Unload the rear foot before accelerating the ankle forward. */
++    double progress = u - 0.135 * u * (1 - u) * (1 - u);
++    double ax = x0 + (x1 - x0) * smooth(progress);
+     double az = 0.100 + amp * (0.037 * arch + 0.021 * 4 * arch * (1 - arch));
+     az = fmax(az, min_ankle_z(angle, 0.0) + 0.008 * amp * arch);
+     double sole_xz[2];

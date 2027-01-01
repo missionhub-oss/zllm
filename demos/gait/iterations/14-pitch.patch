@@ -1,0 +1,23 @@
+diff --git v13/control.c v14/control.c
+index 724e526..5c9bc75 100644
+--- v13/control.c
++++ v14/control.c
+@@ -123,6 +123,10 @@ static void adapt_step(struct hw_state *s, const struct hw_reference *ref,
+     float excursion = predicted - clampf(predicted, -0.025f, 0.025f);
+     float placement = fade * clampf(-0.60f * excursion, -0.15f, 0.15f);
+     float lean = 0.20f * fmaxf(grade, 0.0f);
++    /* Arrest backward rotation with a shorter step and a supporting hip correction. */
++    float backward = running(s->mode) ?
++        fade * clampf(-s->body_pitch - 0.04f, 0.0f, 0.14f) : 0.0f;
++    placement += 0.40f * backward;
+     for (int side = 0; side < 2; ++side) {
+         int j = side * 6 + 2;
+         float support = side ? 1.0f - ref->left_load : ref->left_load;
+@@ -156,6 +160,7 @@ static void adapt_step(struct hw_state *s, const struct hw_reference *ref,
+                                         : smooth((phase - 0.70f) / 0.30f);
+         float shift = (1.0f - support + 0.30f * support * transfer) * placement;
+         out->q[j] += shift - lean;
++        out->q[j] -= 0.40f * load * backward;
+         out->q[j + 2] -= shift;
+     }
+ }

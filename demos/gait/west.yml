@@ -1,0 +1,48 @@
+manifest:
+  self:
+    path: gait
+    west-commands: west-commands.yml
+  projects:
+    - name: zephyr
+      url: https://github.com/zephyrproject-rtos/zephyr.git
+      revision: c136c73d7be3305d2c07ee5726d4c6d0d985068b
+      path: zephyr-ws/zephyr
+      clone-depth: 1
+      west-commands: scripts/west-commands.yml
+    - name: qemu
+      url: https://github.com/processmission/qemu.git
+      revision: 2011cb7c9eb33f5d8b19e52688a5bdd7f4f91738
+      path: sources/qemu
+      clone-depth: 1
+    - name: mujoco
+      url: https://github.com/google-deepmind/mujoco.git
+      revision: 800a109a4bdd02cb60404d565db4ae16fb04a53b
+      path: sources/mujoco
+      clone-depth: 1
+      userdata:
+        version: "3.17.0"
+    - name: berkeley
+      url: https://github.com/HybridRobotics/berkeley-humanoid-lite-assets.git
+      revision: fc90fedd008b1e56a22e3c5221548d6b24f49707
+      path: src/berkeley
+      clone-depth: 1
+    - name: dtc
+      url: https://gitlab.com/qemu-project/dtc.git
+      revision: b6910bec11614980a21e46fbccc35934b671bd81
+      path: sources/dtc
+      clone-depth: 1
+    - name: keycodemapdb
+      url: https://gitlab.com/qemu-project/keycodemapdb.git
+      revision: f5772a62ec52591ff6870b7e8ef32482371f22c6
+      path: sources/keycodemapdb
+      clone-depth: 1
+    - name: berkeley-softfloat-3
+      url: https://gitlab.com/qemu-project/berkeley-softfloat-3.git
+      revision: b64af41c3276f97f0e181920400ee056b9c88037
+      path: sources/berkeley-softfloat-3
+      clone-depth: 1
+    - name: berkeley-testfloat-3
+      url: https://gitlab.com/qemu-project/berkeley-testfloat-3.git
+      revision: e7af9751d9f9fd3b47911f51a5cfd08af256a9ab
+      path: sources/berkeley-testfloat-3
+      clone-depth: 1

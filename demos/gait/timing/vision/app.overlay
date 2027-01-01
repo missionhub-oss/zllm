@@ -1,0 +1,11 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+#include <zephyr/dt-bindings/memory-attr/memory-attr-arm64.h>
+
+/ {
+	captured: memory@120000000 {
+		compatible = "zephyr,memory-region";
+		reg = <0x1 0x20000000 0x0 DT_SIZE_M(256)>;
+		zephyr,memory-region = "CAPTURED";
+		zephyr,memory-attr = <DT_MEM_ARM64_MMU_NORMAL>;
+	};
+};

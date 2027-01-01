@@ -1,0 +1,27 @@
+diff --git v4/control.c v5/control.c
+index 6a9c0ed..592d5ab 100644
+--- v4/control.c
++++ v5/control.c
+@@ -59,7 +59,13 @@ static void adapt_step(struct hw_state *s, const struct hw_reference *ref,
+     float grade = s->grade * fade;
+     float error = s->body_pitch - ref->pitch;
++    /* Move the swing ankle under the predicted fall while keeping the foot parallel. */
++    float predicted = error + 0.10f * s->pitch_rate;
++    float excursion = predicted - clampf(predicted, -0.025f, 0.025f);
++    float placement = fade * clampf(-0.38f * excursion, -0.09f, 0.09f);
++    float lean = 0.20f * fmaxf(grade, 0.0f);
+     for (int side = 0; side < 2; ++side) {
+         int j = side * 6 + 2;
+-        float load = (side ? 1.0f - ref->left_load : ref->left_load) * fade * smooth(frame / 40.0f);
++        float support = side ? 1.0f - ref->left_load : ref->left_load;
++        float load = support * fade * smooth(frame / 40.0f);
+         float delta[3] = {0, 0, -0.50f * grade};
+         float envelope;
+@@ -82,4 +88,7 @@ static void adapt_step(struct hw_state *s, const struct hw_reference *ref,
+         out->q[j + 2] += load * clampf(0.55f * error + 0.075f * s->pitch_rate, -0.15f, 0.15f);
+         out->q[j] += load * clampf(0.25f * error + 0.018f * s->pitch_rate, -0.12f, 0.12f);
++        float shift = (1.0f - support) * placement;
++        out->q[j] += shift - lean;
++        out->q[j + 2] -= shift;
+     }
+ }

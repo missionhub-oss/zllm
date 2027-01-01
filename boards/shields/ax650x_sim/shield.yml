@@ -1,0 +1,7 @@
+shield:
+  name: ax650x_sim
+  full_name: AX650X simulated camera and sensor gateway
+  vendor: zllm
+  supported_features:
+    - video
+    - can

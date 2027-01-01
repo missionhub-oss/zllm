@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: Apache-2.0
+
+description: External CAN and sensor gateway for the AX650X simulator
+compatible: "zllm,ax650x-gateway"
+include: base.yaml
+properties:
+  reg:
+    required: true
+  interrupts:
+    required: true
+  memory-region:
+    type: phandle
+    required: true
+    description: Control and telemetry mailbox

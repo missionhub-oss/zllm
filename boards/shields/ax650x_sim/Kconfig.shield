@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
+
+config SHIELD_AX650X_SIM
+	def_bool $(shields_list_contains,ax650x_sim)

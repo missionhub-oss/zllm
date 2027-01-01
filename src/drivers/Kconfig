@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: Apache-2.0
+
+menu "zLLM device drivers"
+
+config ZLLM_AX650X_GATEWAY
+	bool "AX650X simulation CAN and sensor gateway"
+	default y
+	depends on DT_HAS_ZLLM_AX650X_GATEWAY_ENABLED
+
+config VIDEO_ZLLM_AX650X
+	bool "AX650X simulation camera receiver"
+	default y
+	depends on VIDEO && DT_HAS_ZLLM_AX650X_CAMERA_ENABLED
+
+endmenu

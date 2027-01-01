@@ -1,0 +1,893 @@
+diff --git v16/control.c v17/control.c
+index fdae49d..0e37cae 100644
+--- v16/control.c
++++ v17/control.c
+@@ -124,8 +124,7 @@ static void adapt_step(struct hw_state *s, const struct hw_reference *ref,
+     float placement = fade * clampf(-0.60f * excursion, -0.15f, 0.15f);
+     float lean = 0.20f * fmaxf(grade, 0.0f);
+     /* Arrest backward rotation with a shorter step and a supporting hip correction. */
+-    float backward = running(s->mode) ?
+-        fade * clampf(-s->body_pitch - 0.04f, 0.0f, 0.14f) : 0.0f;
++    float backward = fade * clampf(-s->body_pitch - 0.04f, 0.0f, 0.14f);
+     placement += 0.40f * backward;
+     for (int side = 0; side < 2; ++side) {
+         int j = side * 6 + 2;
+@@ -141,16 +140,14 @@ static void adapt_step(struct hw_state *s, const struct hw_reference *ref,
+                                       : smooth(1.0f - phase / 0.62f);
+         }
+         float rise = 0.125f * fabsf(grade) * envelope;
+-        if (running(s->mode)) {
+-            /* A low hip and a tilted sole both reduce clearance at the outside toe. */
+-            float toward = side ? s->body_roll : -s->body_roll;
+-            float u = side == stance ? phase - 1.0f : phase;
+-            float tilt = clampf(toward - 0.050f, 0.0f, 0.11f) * fade *
+-                         smooth((u + 0.10f) / 0.24f) * smooth((0.76f - u) / 0.30f);
+-            rise += 0.19f * tilt;
+-            delta[2] -= 0.45f * tilt;
+-            out->q[j + 3] += (side ? -0.60f : 0.60f) * tilt;
+-        }
++        /* A low hip and a tilted sole both reduce clearance at the outside toe. */
++        float toward = side ? s->body_roll : -s->body_roll;
++        float u = side == stance ? phase - 1.0f : phase;
++        float tilt = clampf(toward - 0.050f, 0.0f, 0.11f) * fade *
++                     smooth((u + 0.10f) / 0.24f) * smooth((0.76f - u) / 0.30f);
++        rise += 0.19f * tilt;
++        delta[2] -= 0.45f * tilt;
++        out->q[j + 3] += (side ? -0.60f : 0.60f) * tilt;
+         if (side != stance && s->clearance > 0.00001f) {
+             rise += fade * s->clearance * smooth((phase - 0.10f) / 0.35f) *
+                     smooth((0.90f - phase) / 0.32f);
+@@ -207,6 +204,156 @@ static float look_ahead(struct hw_state *s, const struct hw_input *in, float pit
+     return s->preview_grade < 0.0f ? 0.5f * s->preview_grade : s->preview_grade;
+ }
+
++enum { WALK_PERIOD = 2 * HW_WALK_TICKS };
++extern const struct hw_reference walk_grades[2][WALK_PERIOD];
++
++struct attitude {
++    float pitch, roll, yaw;
++};
++
++static float outside_band(float value, float width)
++{
++    return value - clampf(value, -width, width);
++}
++
++/* The supporting sole is reliable only between heel strike and toe off. */
++static float walking_grade(struct hw_state *s, const struct hw_input *in,
++                           const struct hw_reference *previous, float pitch,
++                           int stance, float phase)
++{
++    if (phase > 0.205f && phase < 0.70f) {
++        int j = 6 * stance + 2;
++        float angle = pitch - previous->pitch + in->q[j] + in->q[j + 1] + in->q[j + 2]
++                      - previous->q[j] - previous->q[j + 1] - previous->q[j + 2];
++        s->sole_grade += 0.062f * (clampf(-angle, -0.17f, 0.17f) - s->sole_grade);
++    }
++    float ahead = look_ahead(s, in, pitch);
++    float target = 0.25f * outside_band(s->sole_grade, 0.021f) + 0.75f * ahead;
++    s->grade += clampf(0.12f * (target - s->grade), -0.003f, 0.003f);
++    return s->grade;
++}
++
++/* Retain some level ground posture while the feet straddle a change in grade. */
++static float blend_grade(const struct hw_reference *ref, struct hw_output *out,
++                         struct attitude body[3], float *left, float grade, int frame)
++{
++    for (int i = 0; i < 3; ++i) {
++        body[i] = (struct attitude){ref[-i].pitch, ref[-i].roll, ref[-i].yaw};
++    }
++    float scale = grade > 0 ? 1.0f / 0.107f : 1.0f / 0.072f;
++    float amount = clampf(fabsf(grade) * scale, 0.0f, 1.10f) * 0.75f;
++    if (frame < 2 || !amount) {
++        return grade;
++    }
++    const struct hw_reference *profile = walk_grades[grade < 0];
++    for (int i = 0; i < 3; ++i) {
++        const struct hw_reference *delta = &profile[(frame - i) % WALK_PERIOD];
++        body[i].pitch += 0.4f * amount * delta->pitch;
++        body[i].roll += 0.4f * amount * delta->roll;
++        body[i].yaw += 0.4f * amount * delta->yaw;
++    }
++    const struct hw_reference *delta = &profile[frame % WALK_PERIOD];
++    *left = clampf(*left + amount * delta->left_load, 0.0f, 1.0f);
++    for (int j = 0; j < HW_AXES; ++j) {
++        out->q[j] += amount * delta->q[j];
++        out->dq[j] += amount * delta->dq[j];
++        out->feedforward[j] += amount * delta->feedforward[j];
++    }
++    return 0.25f * grade;
++}
++
++static void walking_feedback(struct hw_state *s, const struct hw_reference *plan,
++                             const struct hw_input *in, struct hw_output *out,
++                             struct hw_schedule timing, uint32_t idx,
++                             float roll, float pitch, float yaw)
++{
++    if (idx < HW_STAND - 3 * HW_HZ / 5) {
++        s->heading = yaw;
++    }
++    if (idx < 65) {
++        return;
++    }
++    const struct hw_reference *ref = plan + idx;
++    int frame = (int)idx - HW_STAND - HW_TRANSFER;
++    float t = (float)frame / timing.ticks;
++    int step = (int)floorf(t);
++    float phase = t - step;
++    int stance = step & 1;
++    float fade = smooth((t + 0.44f) / 1.18f) * smooth((timing.steps + 1.45f - t) / 1.16f);
++    float grade = walking_grade(s, in, ref - 1, pitch, stance, phase) * fade;
++    float left = ref->left_load;
++    struct attitude body[3];
++    grade = blend_grade(ref, out, body, &left, grade, step < timing.steps ? frame : 0);
++
++    /* Subtract planned rotation at the previous sensor sample, including body axis coupling. */
++    float p = pitch - body[1].pitch, r = roll - body[1].roll;
++    float h = yaw - s->heading - body[1].yaw;
++    float dr = 0.5f * HW_HZ * (body[0].roll - body[2].roll);
++    float dp = 0.5f * HW_HZ * (body[0].pitch - body[2].pitch);
++    float dh = 0.5f * HW_HZ * (body[0].yaw - body[2].yaw);
++    float wr = in->gyro[0] - dr + dh * body[1].pitch;
++    float wp = in->gyro[1] - dp - dh * body[1].roll;
++    float wh = in->gyro[2] - dh + dp * body[1].roll;
++    s->body_pitch += 0.17f * (p - s->body_pitch);
++    s->pitch_rate += 0.18f * (wp - s->pitch_rate);
++    s->body_roll += 0.17f * (r - s->body_roll);
++    s->roll_rate += 0.18f * (wr - s->roll_rate);
++    if (idx >= HW_STAND && idx < timing.end) {
++        uint32_t exposure = s->view.captured_us / (1000000 / HW_HZ);
++        float heading = exposure <= idx ? plan[exposure].yaw : body[1].yaw;
++        visual_feedback(s, in, -h - heading);
++        h -= 0.5f * s->steer * fade;
++    }
++
++    float x = outside_band(s->body_pitch + 0.10f * s->pitch_rate, 0.032f);
++    float y = outside_band(s->body_roll + 0.10f * s->roll_rate, 0.032f);
++    s->stance_error += 0.15f * (clampf(-0.74f * x, -0.18f, 0.18f) - s->stance_error);
++    s->lateral_step += 0.15f * (clampf(-0.75f * y, -0.17f, 0.17f) - s->lateral_step);
++    for (int side = 0; side < 2; ++side) {
++        int k = 6 * side, j = k + 2;
++        int swing = side != stance;
++        float w = side ? 1.0f - left : left;
++        float transfer = swing ? smooth((phase - 0.70f) / 0.30f) : smooth(1 - phase / 0.60f);
++        float shift = fade * (1.0f - w + 0.30f * w * transfer) * s->stance_error;
++        s->held_roll[side] = w < 0.25f ? s->lateral_step : 0.97f * s->held_roll[side];
++        float lateral = s->held_roll[side] * fade;
++        float hip_roll = w * clampf(0.12f * r + 0.010f * wr, -0.065f, 0.065f) + lateral;
++        float hip_yaw = 1.2f * clampf(w * (0.15f * h + 0.015f * wh) -
++                                      (1.0f - w) * 0.35f * h, -0.085f, 0.085f);
++        out->q[k] += 0.70710678f * (hip_roll + hip_yaw);
++        out->q[k + 1] += 0.70710678f * (hip_roll - hip_yaw);
++        float ankle = 0.25f * r + 0.065f * s->roll_rate + 0.022f * wr;
++        out->q[k + 5] += w * clampf(ankle, -0.145f, 0.145f) - lateral;
++
++        /* Keep the outer toe above the ground as the swing hip dips. */
++        float envelope = grade > 0 ?
++            (swing ? smooth((phase - 0.33f) / 0.57f) : smooth(1 - phase / 0.52f)) :
++            (swing ? smooth(1 - phase / 0.62f) : smooth((phase - 0.47f) / 0.52f));
++        float rise = 0.145f * fabsf(grade) * envelope;
++        float toward = side ? s->body_roll : -s->body_roll;
++        float span = swing ? phase : phase - 1;
++        rise += 0.11f * clampf(toward - 0.023f, 0, 0.12f) * fade *
++                smooth((span + 0.03f) / 0.23f) * smooth((0.91f - span) / 0.26f);
++        if (swing) {
++            rise += s->clearance * fade * smooth((phase - 0.10f) / 0.30f) *
++                    smooth((0.935f - phase) / 0.20f);
++        }
++        float a[3] = {0, 0, -0.55f * grade};
++        if (rise > 0.000001f) {
++            raise_ankle(ref->q[j] + body[0].pitch, ref->q[j + 1], rise, a);
++        }
++        for (int m = 0; m < 3; ++m) {
++            out->q[j + m] += a[m];
++            out->dq[j + m] += 0.5f * HW_HZ * (a[m] - s->leg_offset[side][m]);
++            s->leg_offset[side][m] = a[m];
++        }
++        float hip = 0.43f * p + 0.018f * wp + 0.018f * s->pitch_rate;
++        float sole = 0.79f * p + 0.090f * s->pitch_rate + 0.022f * wp;
++        out->q[j] += 0.82f * w * clampf(hip, -0.135f, 0.135f) + shift - 0.21f * fmaxf(grade, 0);
++        out->q[j + 2] += 0.82f * w * clampf(sole, -0.15f, 0.15f) - shift;
++    }
++}
++
+ static void running_feedback(struct hw_state *s, const struct hw_reference *ref,
+                              const struct hw_input *in, struct hw_output *out,
+                              struct hw_schedule timing, float pitch)
+@@ -265,23 +412,17 @@ static void lateral_recovery(struct hw_state *s, const struct hw_reference *ref,
+     float t = ((int)s->tick - HW_STAND - HW_TRANSFER) / (float)timing.ticks;
+     float fade = smooth((t + 0.5f) / 0.68f) * smooth((timing.steps + 1.5f - t) / 0.68f);
+     /* During flight respond to sustained lean, ignoring brief impact rates. */
+-    int run = running(s->mode);
+-    s->body_roll += (run ? 0.052f : 0.15f) * (roll - s->body_roll);
+-    float predicted = run ? s->body_roll : s->body_roll + 0.12f * s->roll_rate;
+-    float band = run ? 0.037f : 0.060f;
+-    float excursion = predicted - clampf(predicted, -band, band);
++    s->body_roll += 0.052f * (roll - s->body_roll);
++    float excursion = outside_band(s->body_roll, 0.037f);
+     /* Widen the recovery step progressively as sustained lean grows. */
+-    float gain = run ? 1.55f + (2.0f - 1.55f) * smooth((fabsf(predicted) - 0.062f) / 0.036f)
+-                     : 0.65f;
++    float gain = 1.55f + (2.0f - 1.55f) * smooth((fabsf(s->body_roll) - 0.062f) / 0.036f);
+     float target = clampf(-gain * excursion, -0.16f, 0.16f);
+     s->lateral_step += 0.16f * (target - s->lateral_step);
+     for (int side = 0; side < 2; ++side) {
+         float load = side ? 1.0f - ref->left_load : ref->left_load;
+         float placement = s->lateral_step;
+-        if (run) {
+-            /* The feet pass close together. Limit inward travel on either side. */
+-            placement = side ? fminf(placement, 0.018f) : fmaxf(placement, -0.018f);
+-        }
++        /* The feet pass close together. Limit inward travel on either side. */
++        placement = side ? fminf(placement, 0.018f) : fmaxf(placement, -0.018f);
+         s->held_roll[side] = load < 0.25f ? placement : 0.95f * s->held_roll[side];
+         float shift = fade * s->held_roll[side];
+         out->q[6 * side] += 0.70710678f * shift;
+@@ -290,6 +431,18 @@ static void lateral_recovery(struct hw_state *s, const struct hw_reference *ref,
+     }
+ }
+
++/* Leave room for servo tracking error inside the mechanical ankle limits. */
++static void protect_ankles(struct hw_output *output)
++{
++    for (int j = 4; j < 12; j += 6) {
++        float angle = clampf(output->q[j], -0.765f, 0.765f);
++        if (angle != output->q[j] && angle * output->dq[j] > 0) {
++            output->dq[j] = 0;
++        }
++        output->q[j] = angle;
++    }
++}
++
+ void hw_control(struct hw_state *state, const struct hw_reference *plan,
+                 const struct hw_input *input, struct hw_output *output)
+ {
+@@ -311,6 +464,11 @@ void hw_control(struct hw_state *state, const struct hw_reference *plan,
+     float roll = (float)atan2(2.0f * (w * x + y * z), 1.0f - 2.0f * (x * x + y * y));
+     float pitch = (float)asin(clampf(2.0f * (w * y - z * x), -1.0f, 1.0f));
+     float yaw = (float)atan2(2.0f * (w * z + x * y), 1.0f - 2.0f * (y * y + z * z));
++    if (!running(state->mode)) {
++        walking_feedback(state, plan, input, output, timing, idx, roll, pitch, yaw);
++        protect_ankles(output);
++        return;
++    }
+
+     /* Establish a local heading independently of the course azimuth. */
+     if (idx < HW_STAND - HW_HZ / 2) {
+@@ -377,17 +535,8 @@ void hw_control(struct hw_state *state, const struct hw_reference *plan,
+     }
+     adapt_step(state, target, input, output, pitch);
+     if (idx >= HW_STAND && idx < timing.end) {
+-        if (running(state->mode)) {
+-            running_feedback(state, target, input, output, timing, pitch);
+-        }
++        running_feedback(state, target, input, output, timing, pitch);
+         lateral_recovery(state, target, output, timing, roll);
+     }
+-    /* Leave room for servo tracking error inside the mechanical ankle limits. */
+-    for (int j = 4; j < 12; j += 6) {
+-        float angle = clampf(output->q[j], -0.765f, 0.765f);
+-        if (angle != output->q[j] && angle * output->dq[j] > 0) {
+-            output->dq[j] = 0;
+-        }
+-        output->q[j] = angle;
+-    }
++    protect_ankles(output);
+ }
+diff --git v16/preview.c v17/preview.c
+index c01b7ee..ade229e 100644
+--- v16/preview.c
++++ v17/preview.c
+@@ -10,12 +10,7 @@ enum { NQ = 29, NV = 28 };
+ static struct hw_schedule timing;
+ static int last;
+ static const double dt = 1.0 / HW_HZ;
+-static const double stride = 0.192;
+-static const double half_width = 0.057;
+-static const double cop_y_amp = 0.050;
+-static const double foot_half_len = 0.11;
+ static const double pi = 3.141592653589793;
+-static const double deg2rad = 3.141592653589793 / 180.0;
+
+ struct pose {
+     double q[NQ];
+@@ -39,22 +34,6 @@ static double smooth(double u)
+     return u * u * u * (10 + u * (6 * u - 15));
+ }
+
+-static void place_rocker(double x_flat, double pitch, double out_xz[2])
+-{
+-    if (pitch < 0.0) {
+-        double x_heel = x_flat - foot_half_len;
+-        out_xz[0] = x_heel + foot_half_len * cos(pitch);
+-        out_xz[1] = foot_half_len * sin(-pitch);
+-    } else if (pitch > 0.0) {
+-        double x_toe = x_flat + foot_half_len;
+-        out_xz[0] = x_toe - foot_half_len * cos(pitch);
+-        out_xz[1] = foot_half_len * sin(pitch);
+-    } else {
+-        out_xz[0] = x_flat;
+-        out_xz[1] = 0.0;
+-    }
+-}
+-
+ static void ankle_from_sole(double sx, double sz, double th, double out_axz[2])
+ {
+     double c = cos(th), s = sin(th);
+@@ -77,148 +56,6 @@ static double min_ankle_z(double th, double rounding)
+     return 0.5 * (hypot(z_heel - z_toe, rounding) - z_heel - z_toe);
+ }
+
+-static void targets(int i)
+-{
+-    struct pose *p = path + i;
+-    struct hw_reference *ref = reference + i;
+-    double t = (i - HW_STAND - HW_TRANSFER) / (double)timing.ticks;
+-    int k = (int)clip(floor(t), 0, timing.steps);
+-    double phase = clip(t - k, 0, 1);
+-    int stance = k % 2;
+-    int sw = 1 - stance;
+-    double envelope = smooth(t + 1) * smooth(timing.steps + 2 - t);
+-    double walk_env = smooth((t + 0.7) / 0.7) * smooth((timing.steps + 1.7 - t) / 0.7);
+-    const double ds = 0.040;
+-    double u = clip((phase - ds) / (1.0 - 2.0 * ds), 0, 1);
+-    double before = k ? (k - 1) * stride : 0;
+-    double after = k < timing.steps ? (k + 1) * stride : k * stride;
+-
+-    /* Extend weight transfer beyond the geometric contact crossover. */
+-    const double transfer = 0.092;
+-    double left = smooth(0.5 + phase / (2 * transfer)) * smooth(0.5 + (1 - phase) / (2 * transfer));
+-    if (k == 0 && phase < transfer) {
+-        left = 0.5 + 0.5 * smooth((t + 0.6) / (0.6 + transfer));
+-    }
+-    if (k == timing.steps && phase > 1 - transfer) {
+-        left = 0.5 + 0.5 * smooth((timing.steps + 1.6 - t) / (0.6 + transfer));
+-    }
+-    p->load = stance ? 1 - left : left;
+-
+-    /* Carry a finite angular velocity through toe off. */
+-    const double hs_angle = -5.0 * deg2rad;
+-    const double to_angle = 10.0 * deg2rad;
+-    const double hs_tail = ds + 0.08;
+-    const double hs_span = ds + hs_tail;
+-    const double to_start = 0.725;
+-    const double to_span = (1.0 - to_start) + ds;
+-    const double liftoff = 0.83;
+-    const double gain = to_angle / smooth(liftoff);
+-
+-    double st_pitch = 0.0;
+-    if (k > 0 && phase < hs_tail) {
+-        st_pitch = hs_angle * (1.0 - smooth((ds + phase) / hs_span));
+-    } else if (k < timing.steps && phase > to_start) {
+-        st_pitch = gain * smooth(liftoff * (phase - to_start) / to_span);
+-    }
+-
+-    double st_xz[2];
+-    place_rocker(k * stride + 0.036, st_pitch, st_xz);
+-
+-    double sw_pitch = 0.0;
+-    double sw_xz[2] = {before + 0.036, 0.0};
+-    if (t < 0.0) {
+-        place_rocker(before + 0.036, 0.0, sw_xz);
+-    } else if (t > timing.steps + 1.0) {
+-        place_rocker(after + 0.036, 0.0, sw_xz);
+-    } else if (phase <= ds) {
+-        if (k > 0) {
+-            sw_pitch = gain * smooth(liftoff * ((1.0 - to_start) + phase) / to_span);
+-            place_rocker(before + 0.036, sw_pitch, sw_xz);
+-        } else {
+-            place_rocker(before + 0.036, 0.0, sw_xz);
+-        }
+-    } else if (phase >= 1.0 - ds) {
+-        if (k < timing.steps) {
+-            sw_pitch = hs_angle * (1.0 - smooth((phase - (1.0 - ds)) / hs_span));
+-            place_rocker(after + 0.036, sw_pitch, sw_xz);
+-        } else {
+-            place_rocker(after + 0.036, 0.0, sw_xz);
+-        }
+-    } else {
+-        double th0 = (k > 0) ? to_angle : 0.0;
+-        double th1 = (k < timing.steps) ? hs_angle : 0.0;
+-        double s0[2], s1[2], a0[2], a1[2];
+-        place_rocker(before + 0.036, th0, s0);
+-        place_rocker(after + 0.036, th1, s1);
+-        ankle_from_sole(s0[0], s0[1], th0, a0);
+-        ankle_from_sole(s1[0], s1[1], th1, a1);
+-
+-        double full = k > 0 && k < timing.steps ? 1.0 : 0.32;
+-        double v = 1.0 - u;
+-        double slope = k > 0 ? gain * 30 * pow(liftoff, 3) * pow(1 - liftoff, 2) *
+-                                  (1 - 2 * ds) / to_span : 0;
+-        double tangent = slope * u * v * v * v;
+-        double early = u * u * pow(v, 7) / (pow(2.0 / 9, 2) * pow(7.0 / 9, 7));
+-        double middle = pow(4 * u * v, 3);
+-        sw_pitch = th0 + (th1 - th0) * smooth(u * (1.5 - 0.5 * u)) + tangent +
+-                   full * deg2rad * (20 * early - 3 * middle);
+-
+-        /* Accelerate the ankle over the second half so the knee extends before landing. */
+-        double ux = u + (-0.18 + (0.22 + 0.18) * u) * u * (1 - u);
+-        double ax = a0[0] + (a1[0] - a0[0]) * smooth(ux) + a0[1] * tangent;
+-        double arch = pow(sin(pi * u), 2);
+-        ax -= arch * full * 0.004 * (1 - u);
+-        double az = min_ankle_z(sw_pitch, 0.015 * arch) + 0.022 * pow(arch, 0.65);
+-        sole_from_ankle(ax, az, sw_pitch, sw_xz);
+-    }
+-
+-    p->foot[stance][0] = st_xz[0];
+-    p->foot[stance][2] = st_xz[1];
+-    p->foot_pitch[stance] = st_pitch;
+-    p->foot[sw][0] = sw_xz[0];
+-    p->foot[sw][2] = sw_xz[1];
+-    p->foot_pitch[sw] = sw_pitch;
+-    p->foot[0][1] = half_width;
+-    p->foot[1][1] = -half_width;
+-
+-    /* Forward CoP progression along stance foot for natural late-stance hip extension. */
+-    double cop_st = k * stride + 0.010 + (-0.010 + 0.053 * smooth(phase)) * walk_env;
+-    double cop_sw = phase < 0.5 ? (before + 0.010 + (0.053 - 0.010) * walk_env)
+-                                : (after + 0.010 - 0.010 * walk_env);
+-    p->cop[0] = left * cop_st + (1.0 - left) * cop_sw;
+-    p->cop[1] = (2.0 * p->load - 1.0) * cop_y_amp;
+-
+-    /* Allow the pelvis to rise during single support without locking the knees. */
+-    double z_stand = 0.4096;
+-    double s_ph = sin(pi * phase);
+-    double s2 = s_ph * s_ph;
+-    double z_walk = 0.400 + (0.410 - 0.400) * (s2 * (2.0 - s2));
+-    p->q[2] = z_stand + (z_walk - z_stand) * walk_env;
+-
+-    double pitch = 0.035;
+-    p->q[3] = cos(0.5 * pitch);
+-    p->q[4] = 0.0;
+-    p->q[5] = sin(0.5 * pitch);
+-    p->q[6] = 0.0;
+-
+-    ref->left_load = (float)p->load;
+-    ref->pitch = (float)pitch;
+-    ref->roll = 0.0f;
+-    ref->yaw = 0.0f;
+-
+-    for (int side = 0; side < 2; ++side) {
+-        double sign = side ? -1 : 1;
+-        double *arm = p->q + 7 + 5 * side;
+-        double *leg = p->q + 17 + 6 * side;
+-        arm[0] = sign * 0.035 + 0.205 * cos(pi * t) * envelope;
+-        arm[1] = -sign * 0.155;
+-        arm[3] = sign * 0.29;
+-        leg[2] = -0.15;
+-        leg[3] = 0.30;
+-        leg[4] = -0.17;
+-    }
+-}
+-
+ /* Overlapping swings leave time for both feet to clear the ground. */
+ static void flight_foot(struct pose *p, int step, double time)
+ {
+@@ -418,7 +255,7 @@ static void inverse_dynamics(const mjModel *m, mjData *d, int i)
+     }
+ }
+
+-/* Invert the linear pendulum operator for an entire finite walk, including stops. */
++/* Invert the linear pendulum operator over the full motion, including stops. */
+ static void correct_pelvis(int axis_index)
+ {
+     double diagonal[HW_MAX_FRAMES], delta[HW_MAX_FRAMES];
+@@ -441,7 +278,7 @@ static void correct_pelvis(int axis_index)
+     }
+ }
+
+-/* Cap walking pelvis height along the straight-leg compass arc while keeping standing straight. */
++/* Limit pelvis height to the reach of the extended leg. */
+ static void adjust_pelvis_z(const double z_nominal[HW_MAX_FRAMES])
+ {
+     const double eps = 0.00048;
+@@ -496,7 +333,10 @@ int main(int argc, char **argv)
+         return 2;
+     }
+     int mode = argv[3][0] - '0';
+-    int running = mode == HW_RUN || mode == HW_TRACK_RUN;
++    if (mode != HW_RUN && mode != HW_TRACK_RUN) {
++        fprintf(stderr, "Use stride for the walking modes\n");
++        return 2;
++    }
+     timing = hw_schedule(mode);
+     last = (int)timing.frames - 1;
+     char error[1024];
+@@ -517,11 +357,7 @@ int main(int argc, char **argv)
+     }
+     static double z_nominal[HW_MAX_FRAMES];
+     for (int i = 0; i <= last; ++i) {
+-        if (running) {
+-            running_targets(i);
+-        } else {
+-            targets(i);
+-        }
++        running_targets(i);
+         z_nominal[i] = path[i].q[2];
+         path[i].error[1] = path[i].cop[1];
+         path[i].error[0] = path[i].cop[0] / 0.65;
+@@ -529,7 +365,7 @@ int main(int argc, char **argv)
+     correct_pelvis(0);
+     correct_pelvis(1);
+     adjust_pelvis_z(z_nominal);
+-    int passes = running ? 9 : 16;
++    const int passes = 9;
+     for (int pass = 0; pass < passes; ++pass) {
+         double ik = 0, zmp = 0;
+         int bad = 0;
+diff --git v17/stride.c v17/stride.c
+new file mode 100644
+index 0000000..a855474
+--- /dev/null
++++ v17/stride.c
+@@ -0,0 +1,192 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++#include <math.h>
++#include <stdio.h>
++#include <string.h>
++#include "walk.h"
++
++/* Joint angles, joint moments, left load fraction and torso pitch, roll, yaw. */
++enum {
++    AXES = 14, CHANNELS = 2 * AXES + 4, KNOTS = 25, EDGE = 40, PERIOD = 2 * HW_WALK_TICKS,
++    CAPACITY = 2 * EDGE + HW_TRACK_STEPS * KNOTS,
++};
++typedef double knot[CHANNELS];
++static knot cycle[3][KNOTS], launch[EDGE], brake[EDGE];
++static knot path[CAPACITY], rate[CAPACITY];
++static struct hw_reference plan[HW_MAX_FRAMES];
++
++static void mirror(knot out, const knot in)
++{
++    static const int sign[] = {-1, -1, 1, 1, 1, -1};
++    for (int b = 0; b < AXES * 2; b += AXES) {
++        for (int i = 0; i < 12; i++) {
++            out[b + i] = sign[i % 6] * in[b + (i + 6) % 12];
++        }
++        out[b + 12] = in[b + 13];
++        out[b + 13] = in[b + 12];
++    }
++    out[28] = 1.0 - in[28];
++    out[29] = in[29];
++    out[30] = -in[30];
++    out[31] = -in[31];
++}
++
++static void append(int first, int steps, int initial, int surface)
++{
++    for (int k = 0; k < steps; ++k) {
++        for (int j = 0; j < KNOTS; ++j) {
++            double *dest = path[first + k * KNOTS + j];
++            if ((k + initial) % 2) {
++                mirror(dest, cycle[surface][j]);
++            } else {
++                memcpy(dest, cycle[surface][j], sizeof(knot));
++            }
++        }
++    }
++}
++
++/* Solve the clamped cubic spline equations on a uniform phase grid. */
++static void derivatives(int n)
++{
++    double upper[CAPACITY] = {0};
++    memset(rate, 0, n * sizeof(knot));
++    for (int i = 1; i < n - 1; ++i) {
++        double diagonal = 4.0 - upper[i - 1];
++        upper[i] = 1.0 / diagonal;
++        for (int j = 0; j < CHANNELS; ++j) {
++            double rhs = 3.0 * (path[i + 1][j] - path[i - 1][j]);
++            rate[i][j] = (rhs - rate[i - 1][j]) / diagonal;
++        }
++    }
++    for (int i = n - 2; i > 0; --i) {
++        for (int j = 0; j < CHANNELS; ++j) {
++            rate[i][j] -= upper[i] * rate[i + 1][j];
++        }
++    }
++}
++
++static void sample(double t, int n, double *value, double *velocity)
++{
++    if (t <= 0.0 || t >= n - 1) {
++        memcpy(value, path[t <= 0.0 ? 0 : n - 1], sizeof(knot));
++        memset(velocity, 0, AXES * sizeof(double));
++        return;
++    }
++    int k = (int)t;
++    double f = t - k;
++    for (int j = 0; j < CHANNELS; ++j) {
++        double delta = path[k + 1][j] - path[k][j];
++        double a = rate[k][j], b = rate[k + 1][j];
++        double c = a + b - 2.0 * delta, d = delta - a - c;
++        value[j] = path[k][j] + f * (a + f * (d + f * c));
++        if (j < AXES) {
++            velocity[j] = (a + f * (2.0 * d + f * 3.0 * c)) * KNOTS * HW_HZ / HW_WALK_TICKS;
++        }
++    }
++}
++
++static void decode(struct hw_reference *r, const knot value, const double *velocity, int offset)
++{
++    *r = (struct hw_reference){0};
++    for (int i = 0; i < AXES; i++) {
++        int j = i == 13 ? 17 : i;
++        int sign = i == 12 ? -1 : 1;
++        r->q[j] = (float)(sign * value[i]);
++        r->dq[j] = (float)(sign * velocity[i]);
++        r->feedforward[j] = (float)(sign * value[AXES + i]);
++    }
++    if (!offset) {
++        r->q[13] = -0.155f;
++        r->q[18] = 0.155f;
++        r->q[15] = 0.29f;
++        r->q[20] = -0.29f;
++    }
++    r->left_load = (float)(offset ? value[28] : fmin(1.0, fmax(0.0, value[28])));
++    r->pitch = (float)value[29];
++    r->roll = (float)value[30];
++    r->yaw = (float)value[31];
++}
++
++static int save(const char *file, int n)
++{
++    FILE *f = fopen(file, "wb");
++    if (!f) {
++        return 1;
++    }
++    size_t count = fwrite(plan, sizeof(*plan), n, f);
++    return fclose(f) != 0 || count != (size_t)n;
++}
++
++static int walk(const char *file, unsigned int mode)
++{
++    struct hw_schedule schedule = hw_schedule(mode);
++    int n = EDGE - 1 + (schedule.steps - 1) * KNOTS;
++    if (schedule.steps % 2 || n + EDGE > CAPACITY || schedule.frames > HW_MAX_FRAMES) {
++        return 1;
++    }
++    memcpy(path, launch, (EDGE - 1) * sizeof(knot));
++    append(EDGE - 1, schedule.steps - 1, 1, 0);
++    memcpy(path + n, brake, sizeof(brake));
++    n += EDGE;
++    derivatives(n);
++    for (uint32_t i = 0; i < schedule.frames; ++i) {
++        int tick = (int)i - HW_STAND - HW_TRANSFER;
++        double phase = (double)tick * KNOTS / schedule.ticks + EDGE - 1 - KNOTS;
++        knot value;
++        double velocity[AXES];
++        sample(phase, n, value, velocity);
++        decode(plan + i, value, velocity, 0);
++    }
++    return save(file, schedule.frames);
++}
++
++static int grades(const char *file)
++{
++    /* Use the middle cycle, separated from both clamped ends by two periods. */
++    enum { N = KNOTS * 10 };
++    knot flat[PERIOD];
++    double speed[PERIOD][AXES];
++    for (int surface = 0; surface < 3; ++surface) {
++        append(0, 10, 0, surface);
++        derivatives(N);
++        for (int i = 0; i < PERIOD; ++i) {
++            double phase = 4 * KNOTS + (double)i * KNOTS / HW_WALK_TICKS;
++            knot value;
++            double velocity[AXES];
++            sample(phase, N, value, velocity);
++            if (!surface) {
++                memcpy(flat[i], value, sizeof(knot));
++                memcpy(speed[i], velocity, sizeof(velocity));
++                continue;
++            }
++            for (int j = 0; j < CHANNELS; ++j) {
++                value[j] -= flat[i][j];
++            }
++            for (int j = 0; j < AXES; ++j) {
++                velocity[j] -= speed[i][j];
++            }
++            decode(plan + (surface - 1) * PERIOD + i, value, velocity, 1);
++        }
++    }
++    return save(file, 2 * PERIOD);
++}
++
++int main(int argc, char **argv)
++{
++    if (argc != 5) {
++        fprintf(stderr, "Usage: stride knots.bin short.bin long.bin grades.bin\n");
++        return 2;
++    }
++    FILE *fp = fopen(argv[1], "rb");
++    if (!fp) {
++        perror(argv[1]);
++        return 1;
++    }
++    int ok = fread(cycle, sizeof(cycle), 1, fp) == 1 &&
++             fread(launch, sizeof(launch), 1, fp) == 1 &&
++             fread(brake, sizeof(brake), 1, fp) == 1 && fgetc(fp) == EOF && !ferror(fp);
++    if (fclose(fp) || !ok) {
++        fprintf(stderr, "Invalid walk profile\n");
++        return 1;
++    }
++    return walk(argv[2], HW_WALK) || walk(argv[3], HW_TRACK_WALK) || grades(argv[4]);
++}
+diff --git v17/stride.csv v17/stride.csv
+new file mode 100644
+index 0000000..08eb44a
+--- /dev/null
++++ v17/stride.csv
+@@ -0,0 +1,156 @@
++stage,knot,rad_left_hip_roll,rad_left_hip_yaw,rad_left_hip_pitch,rad_left_knee,rad_left_ankle_pitch,rad_left_ankle_roll,rad_right_hip_roll,rad_right_hip_yaw,rad_right_hip_pitch,rad_right_knee,rad_right_ankle_pitch,rad_right_ankle_roll,rad_left_shoulder,rad_right_shoulder,Nm_left_hip_roll,Nm_left_hip_yaw,Nm_left_hip_pitch,Nm_left_knee,Nm_left_ankle_pitch,Nm_left_ankle_roll,Nm_right_hip_roll,Nm_right_hip_yaw,Nm_right_hip_pitch,Nm_right_knee,Nm_right_ankle_pitch,Nm_right_ankle_roll,Nm_left_shoulder,Nm_right_shoulder,left_load,pitch_rad,roll_rad,yaw_rad
++level,0,0.08053457330692616,-0.09369328640163076,-0.4943751566883039,0.19329892582416355,0.05795850047669639,0.00012124131508554457,0.11708958893569772,-0.05801088354724148,0.16507293580993945,0.09999999001798421,-0.2738633678236967,-0.0508887044818214,-0.15321443675417099,0.40140667885733017,16.750255715429756,0.3892396844356216,-5.127443742754689,5.8683088494062545,2.2072735116788227,0.9295099440535304,-15.352055124082849,-6.1014034155881,8.027397912809942,12.390846429914353,18.20000018135488,2.576002265934053,-2.0300040723164696,-12.156788887564174,2.5451278531316963e-26,0.08439417237558189,-0.0009961697683524787,-0.12357217870798151
++level,1,0.11211641654167552,-0.006558983047221574,-0.4707904206878424,0.18725029201587462,0.12417183691601691,-0.021021795834499264,0.14336379532843035,0.03730951132392822,0.20449292246948486,0.09999999000974637,-0.22938756760971657,-0.07407647535857897,-0.18976333643747278,0.29533459125339623,-2.5194232852767326,0.8987009621968808,9.567587441187136,1.3081409872673737,-5.22847079701699,2.217183320032989,-10.002837697472495,-3.5153992323177286,-3.310284637360147,12.525794622654217,18.200000177046178,3.7472206162668007,-0.926216788146919,-2.4904833554290438,0.3895423047585656,0.0746644277115027,-0.060011389984130394,-0.08077587244981152
++level,2,0.12877762177003432,0.07896339657886257,-0.42751576484550186,0.17276522238226522,0.15176655424211818,-0.039395508772931846,0.15069548927558352,0.1313264654533992,0.1749543857509684,0.22822254940276274,-0.21568421479498742,-0.09327849586959905,-0.22480815947492575,0.1715030315582623,-4.269418676621118,-4.0819694757867175,-0.5052708875970223,-7.025810967590494,-7.14818842674681,1.546165888010498,-8.436217045524131,-7.778150702806103,3.8403279644524084,-1.5053327501616605,10.230956816819983,1.683514582187879,1.6043526284331877,3.963633931174381,0.45422086335503625,0.06314386852551616,-0.1096429792704022,-0.031040800851720944
++level,3,0.12345180880786848,0.14870352931080089,-0.3415192156226038,0.0999999900724072,0.18124905647745168,-0.05049932137087783,0.1349997146188677,0.20747315979334527,0.23038347126044098,0.20773126009451576,-0.14422791997515022,-0.1045186701391532,-0.2505985175054737,0.062133164824296816,-8.3242355217654,-7.634035265816477,-8.962051270955026,-5.714086706798258,-5.91026174588425,4.419938782826901,10.085229283619627,6.3731820541955315,18.200000181661263,18.20000018145998,3.3598409446944384,0.14582915571753038,2.7221875899451824,5.776511391897744,1.0,0.051840301610261985,-0.14054029712272476,0.021323936987227524
++level,4,0.09460980587585177,0.2060983714250592,-0.2827846246341526,0.09999999000963274,0.13714395605062427,-0.05596168139435869,0.08769370914785077,0.28855441003550647,0.23038347124167988,0.3818426862582559,-0.10703348027252924,-0.12507606128462523,-0.2502190665223811,-0.022144348970485245,2.8817201125401235,-0.990082786248902,-1.9587242932181292,2.02182756888213,6.0366242657242815,2.067122016367839,-3.465566981796028,-7.413986462400083,9.702477721266236,8.645892702827847,3.823483065755734,-0.1922629702967594,8.806817714135052,13.540728812521568,1.0,0.03966657413405167,-0.153000009999536,0.08181954807236656
++level,5,0.060193925730878964,0.2392000817824761,-0.24216603338031115,0.11502412827343285,0.09536512564272179,-0.05474036010154812,0.002913742473989231,0.34445723276579576,0.2018788080976666,0.6055343284267882,0.06896652148578192,-0.13974299853403532,-0.20923833314256554,-0.027897436126633687,15.790661771578819,3.373205531054028,18.200000170041278,17.502636382248554,15.473666551144934,4.191720816242549,-10.194991642930422,-2.337813508271747,-14.647315458518877,-6.475826805212094,-2.825994652881218,-0.055776031875735606,1.037106296872947,2.679296752091627,1.0,0.030761046874811182,-0.15300000999942837,0.12849334704121254
++level,6,0.036781073451870226,0.252856433455935,-0.2349779527425976,0.16255194321557886,0.04602068283506061,-0.04999547187628104,-0.09659909894657538,0.3809841144223825,0.1336957109213909,0.8308143305684239,0.24496652324260396,-0.15424256919365775,-0.16579061811113116,0.003885580227903664,15.862083677174434,3.4322270493735143,18.199999836112095,15.473220479352856,16.711467323133895,4.5887083685386205,-7.748312126354082,-1.8692677663315087,-15.99808856621395,-11.540842831601482,-4.394691563600586,0.12915293262234823,-1.9606469626966148,-2.7000787174074956,1.0,0.02942808721113496,-0.15076301120732935,0.15405892810967803
++level,7,0.02279056941538675,0.25533056604671894,-0.22797531024510923,0.19576621653890028,0.005814971120636522,-0.04355609845817273,-0.17557599098549698,0.39295616974053993,0.05196016143573017,0.9970331718832414,0.3665191529108338,-0.1415232124002013,-0.13439437356434886,0.03927793853283953,16.0485107926611,3.7855363893435072,17.194590355534697,14.187786808613813,16.91803129975219,4.728297851962416,-6.891794862300081,-1.7555497743793542,-14.998454397931823,-12.868144647081968,-5.502719424703925,0.0012182697138350181,-1.8486513732580627,-4.846987008723056,1.0,0.0321045487919655,-0.14862656214723877,0.1653904586492689
++level,8,0.015599682078264412,0.2520529487580328,-0.20997128403347973,0.2028928753809557,-0.02206178454532848,-0.036308794328687354,-0.23738359494112554,0.39290764943852785,-0.029115637233569667,1.1041198654640847,0.36651915290340165,-0.11487780654375317,-0.11437499529967537,0.06185529200627731,15.709030288680882,3.6763723612621484,15.027206684180827,13.487586948596691,17.669858082321845,4.992133424657727,-5.984546258891385,1.4157425073247458,-9.360073477158188,-7.93824410145,-2.9079863868757077,0.2799645574029115,-1.0051886011440363,-4.630084947370449,1.0,0.036483865427154975,-0.1478265513898103,0.1680000099902554
++level,9,0.011001890260142328,0.24729905865356372,-0.1837494906881887,0.1915201782850962,-0.04026533489237401,-0.028775297958041776,-0.30995988781411066,0.4063646726304138,-0.10000522017143533,1.1589598710905606,0.3285859701793775,-0.06649814853406964,-0.09831714930959884,0.06817080729264142,14.719424057282657,3.1414942817627165,11.877753275079199,12.548197393452337,18.080050427082753,5.138805412972275,-3.368235521622706,1.9094539774209556,-4.241669374713027,-3.091737199318152,-1.7863926599600553,0.15390474591259706,-0.5422626317975725,-3.6964442352974376,1.0,0.04109441190300155,-0.14809141532770198,0.1677243326451573
++level,10,0.007872655092065903,0.24145868873503873,-0.1551949825880295,0.1734055891849774,-0.05387912972190784,-0.02122215062468953,-0.38965240383917993,0.43840718031880743,-0.16081000963702208,1.1885669613898895,0.24441985782492434,-0.010831216285263626,-0.08324938352287418,0.06196866510316919,9.986301630848535,0.39364303172281917,9.91758311163407,11.880043437777084,17.93318564472869,4.591729028711615,2.041042338495551,3.238176837456336,-0.5664244096454226,0.37642273311062313,-0.15610660166856266,-0.013424113339479352,0.29063504818221414,-3.49520063601843,1.0,0.045247398404252105,-0.14875996180300816,0.16559889218380053
++level,11,0.005903432902922699,0.23486130041299894,-0.12756081925245583,0.15413286136993093,-0.06502386531128468,-0.014235645854660209,-0.45062960698474136,0.4816981348741185,-0.2258643129948784,1.201252903614317,0.16406052216791048,0.035680905652941276,-0.06492895627106242,0.04467859331973614,4.634404855340623,-0.6181504140110056,7.984838563102197,10.667621275361759,16.504024968499763,3.9787883472613843,5.919349309713529,4.211438545866394,1.9910912197422141,1.565322751636338,0.29190199915765075,-0.140900487798718,-0.13265879732338104,-2.1023107350801458,1.0,0.04869166868788475,-0.14930110247506048,0.16209899529910965
++level,12,0.00481131556172011,0.22832354005776995,-0.10350042533527158,0.13857075049446455,-0.07593200762907867,-0.008276564551257392,-0.48000717956314115,0.5303355609885473,-0.29480802371214204,1.1939080750020052,0.09194640818032519,0.05448954629762988,-0.04454353482136253,0.021517304460087473,0.9603230127570909,-0.27504315416115777,5.847453645168188,8.162110659833145,13.7694231650863,3.3698678625409877,7.931963656566657,0.7443307685099415,1.7902855375001188,-0.6035595305330124,-0.032194609974313726,-0.33147914617721314,0.37160951684580157,-1.6832952775143544,1.0,0.051481662937226655,-0.14960290380132624,0.15803278477038027
++level,13,0.004736666593710194,0.22232100566871643,-0.0786584047172289,0.11833022338484339,-0.08279020473205223,-0.0036014030534366583,-0.451645978343039,0.5500000099344644,-0.37534485053097255,1.143627304692777,0.03194516912335822,0.04709730799327475,-0.02037405576586835,-0.006176151952754829,0.2657748171501443,-1.2995905278601032,1.4140844502437468,4.549589551429911,9.930858597995877,3.217723541295073,7.4094851645606505,1.1697489076045064,5.427990460389694,-0.2196847831664746,0.5176696244134275,-0.15595879941645752,-0.04136496134745666,-0.20942315856871171,1.0,0.053839855169478125,-0.14979856646330045,0.15366644430897416
++level,14,0.004700790116639698,0.21749546697866823,-0.055869129202465596,0.10000194669046032,-0.08950363148029518,5.5534661049219244e-05,-0.3973831521331818,0.5500000099456259,-0.4280570967995933,1.0218472244627634,0.001463165497038932,0.01762732198190839,0.005343338665200143,-0.03434659695339715,-0.06103038508284388,-0.49666889972640255,-3.372507314289549,1.3548094426362138,6.77751827109086,3.6964921400289756,8.769483843620188,1.5580661008729437,9.599321880720298,5.58910445114701,1.5906810865176628,0.14022570146877691,-1.010465737511993,0.8692016002314977,1.0,0.05613673981635013,-0.1498245364223781,0.15013291277339433
++level,15,0.003413385003533588,0.2138777376148604,-0.04353799335522389,0.0999999900815384,-0.1043522355904222,0.0028377269885549333,-0.33208614820729515,0.5324673365916552,-0.4587535695672,0.8774574960798384,-0.006776181001669322,-0.00758663404127327,0.028480584800735884,-0.05982326388556265,2.4782384426725153,1.547243029392241,-4.551388061086226,-1.5358277976333279,4.006846061019413,3.9492728571426574,6.696765204362239,0.419744445136977,8.235507156410012,6.168517555091128,1.1766480172355929,0.2290421848066274,-0.5500352553176759,0.8683137091426165,1.0,0.058811218972941816,-0.1488305554193193,0.14835820678799808
++level,16,0.00029802528487939936,0.21064330930807068,-0.031784258329465916,0.09999999005537723,-0.11918646841430175,0.005112318224613154,-0.2600267279227026,0.4893229245286026,-0.47903882476096155,0.7381387011501175,-0.015275384334064933,-0.013100397853454845,0.049530721279538586,-0.08313751108803996,7.268040814309312,5.794378757018837,-2.4798764236713424,-2.9875884493281837,-1.1898812183992724,4.20300897626157,0.1325454546719574,0.45214313754045965,2.6118374275226226,2.9268540864497563,0.40963941643758445,0.0456435886644698,0.1481190743619901,1.1828121983925062,1.0,0.06218745394302923,-0.14614357960007884,0.1481529423407158
++level,17,-0.005076507869959126,0.20734671807263588,-0.019687381638856912,0.09999999003866074,-0.13497554355129623,0.007449154244709584,-0.2005422814124657,0.44307204755616875,-0.4860537599594522,0.6010851671030321,-0.015042607532846386,-0.02055824537306383,0.06980901762071949,-0.10399067401237722,10.572216121300007,8.333674241671186,-0.7156391184849551,-4.034724378609852,-5.2782644592187085,3.2794651728083504,-5.291688159818233,0.2390903314505458,-1.7277610384709772,0.02734648416231072,-0.33975544839604854,-0.10820648086281319,0.7354992824530662,1.5983742928504532,1.0,0.06638818089794427,-0.14168573366014162,0.14947450276017762
++level,18,-0.013148644714941237,0.20343300635690656,-0.006407319216670106,0.09999999003559401,-0.15247675875729552,0.010242324794472712,-0.16493929497448637,0.4158956675098331,-0.477073110724004,0.4594476006276679,-0.007556418960618506,-0.0405791581177345,0.09047384450134438,-0.12128260996613177,10.13961934815332,7.151067887947445,-2.697182874968259,-5.789366456785695,-6.863974827342006,1.253753815823377,-5.810345126323067,0.4441390002118708,-0.22654838571624616,0.9031652957448331,-0.11137706148438481,-0.20669460803425785,1.0218158550852852,2.195866579888907,1.0,0.07135137483720466,-0.1351415371447177,0.15221472175425121
++level,19,-0.02427097401647184,0.19848344751442862,0.008455197615078288,0.09999999002675285,-0.17192211670576277,0.01357527901079774,-0.15748537967272008,0.4294939264088747,-0.4513015237243005,0.321829940052643,0.003402622037017889,-0.07813119465116465,0.11218126356736423,-0.13257047551347353,8.575964269359284,4.735772977172611,-3.7390827785731098,-6.488313987194105,-7.271973068334017,-1.0543499493648922,-4.502512111052118,-0.09403073838188541,0.9774610557741517,2.1586337734287793,0.21154448025684092,-0.16612260404288967,2.149571373432565,2.1143910503901986,1.0,0.07686828879422473,-0.12605171159780137,0.15632012545771462
++level,20,-0.038354663631555395,0.19162577580094195,0.025295286893049815,0.09999999001629874,-0.1933845826987046,0.017391514599544983,-0.1694870077045236,0.47258041574411397,-0.42096824759696977,0.20817027379726272,0.013585611787953849,-0.12068537905480707,0.13886694145577858,-0.1372422095214203,6.154318348186979,1.4267518875412115,-3.7101133266175808,-6.173083071715839,-6.74377790609814,-2.9015811633499955,-1.7882296976543248,-0.6399698034134604,1.9234544949568297,2.656137318628243,0.48761676017354655,-0.02658714247537272,4.004930258876152,1.538581084238433,1.0,0.08243385483755646,-0.11388655695719496,0.1611231115601689
++level,21,-0.0548792743946506,0.1817706960023981,0.04472983731063645,0.09999999003577556,-0.21699438038653068,0.021679917995254334,-0.1890435859420614,0.5189714326878015,-0.3941017346269035,0.12297782671213309,0.02605938954480128,-0.15297169287372414,0.17707764826213235,-0.13624576784258585,1.9903827610018456,-1.6364674314540568,-4.438246311722521,-2.6870238613387296,-5.098688072187829,-3.327074131447436,4.569609719355133,-3.0505265666887675,4.941616094641478,6.676791447533854,1.787621044294048,0.41771046915687204,6.133343080176752,0.8888386670019816,1.0,0.08729378411523235,-0.09840262349783559,0.1655019795323986
++level,22,-0.07070690905384194,0.1699045759081272,0.033797039291369076,0.16219317616886325,-0.27178611307826595,0.025711139481374032,-0.1828971090255636,0.48814013043078563,-0.4169406203544311,0.11549368854012251,0.05600628799352425,-0.1332228207813912,0.23673750619962713,-0.1288802425541729,-0.6508758645584175,-4.511459916425788,-1.9371926243551014,-3.8088366706295975,-4.716233887801859,-4.281684138084952,10.514834333067403,-0.5119244303293167,4.949936382200037,3.9276874227428724,0.5544038288709868,0.20753220299527256,9.742297217525385,0.06555508135329205,1.0,0.09095646043580968,-0.08198284555265976,0.1680000099906848
++level,23,-0.08229735567469595,0.15726880924240938,0.015797277293930972,0.24513744815291988,-0.3394372606096654,0.028375720514643113,-0.1466400790334671,0.3951196163196294,-0.45760299030134516,0.1380196235834069,0.07008783720073425,-0.10727751648182918,0.33027641773815625,-0.11814040667567532,4.194075993279254,-1.8267600956073744,5.463879673826397,-15.339354761859486,-4.800461962185891,-8.633026202461553,8.72707390487619,1.619418980302002,-5.450319128717461,6.718612969590795,0.621803408284054,0.15826445651005147,10.221426954396016,-3.9523268350358007,1.0,0.09305241818769373,-0.0671228136021321,0.1670840867272707
++level,24,-0.09163688106816999,0.12966961585446546,0.1256736935159775,0.09999999000314855,-0.30552000982258726,0.03307356414295902,-0.09107962561655325,0.2514409513619682,-0.5933059381542637,0.34971572221448044,0.04957430630400716,-0.08416078380438106,0.4400000098646662,-0.11995724356443876,6.630080657066918,-3.2917059709171657,-18.200000164671252,-5.692954922035063,-4.239631334078466,-8.326449543821377,-9.494783408724448,-3.2596495684201843,9.372182823543374,-13.207833390657655,-2.089733853748521,0.16357434888921024,-23.525264823063377,-6.5276948331594,1.0,0.09200557964921764,-0.04669555628889241,0.15389711631734157
++uphill,0,0.04590746613506862,-0.12090215027547643,-0.567555215115082,0.18520289208223692,0.10512749851576841,0.009389211351048988,0.0864642651462805,-0.09097201069534337,0.11538416966168873,0.09999999036489124,-0.3309590642606279,-0.04092621093433568,-0.1882493969968422,0.4046621103151988,16.782147635816276,0.7409199927637231,2.733866311713217,10.484944669071993,2.1229192552150082,0.8681230668487395,-13.804435658084708,-3.6630559785952634,0.9211645605873187,8.681578453234108,18.2000001676496,3.1032966565878737,2.055029364883757,-11.38924712122036,1.1408411077912702e-25,0.05444161998053323,0.037791708738983125,-0.12056568127387128
++uphill,1,0.07974675916090125,-0.03554779919861563,-0.5451188557563088,0.17433274523878767,0.15726442807663604,-0.011312507970472166,0.11718542928732414,0.002074439503365077,0.1470731706212713,0.09999999033973328,-0.2820879729776712,-0.0641671211128336,-0.2058108684805304,0.3061491976003736,0.782801867419088,4.407839088810339,14.10133010179876,1.0782515966798978,-9.044991117862546,4.379633965823757,-6.574377522292368,-0.6613962178486656,-4.6996278823826705,9.594874594047965,18.200000138322938,4.228298219200097,1.1200762431265447,0.44175808642284425,0.5120294832100692,0.04977671080280386,-0.02413164800358381,-0.0792098366483415
++uphill,2,0.10396140710394818,0.04984585391466321,-0.5019593624521118,0.15254942319806747,0.16187651533406455,-0.030627139143084157,0.13365145768438147,0.09651514643066822,0.1285360836407951,0.18090407647030318,-0.23565497702065066,-0.08425753039925783,-0.21087321861006633,0.2020466864531817,-4.186551376043724,-3.0902007544452954,-1.2891890849945506,-4.39096980400712,-7.17236931145157,1.7013669970318772,-8.11300656656282,-5.827984735668549,7.193544454090113,3.178987513636413,13.798647970584842,2.4227652412493956,1.043167797149913,5.590987391019057,0.4329169803717761,0.043499223186074625,-0.08009533603545249,-0.03251068457122415
++uphill,3,0.11078184790962299,0.12225710425444905,-0.44916139163701824,0.13534111589195102,0.13098827450388364,-0.044038953448855424,0.1300916240518416,0.17781296229994875,0.17841320968811203,0.13505654667083442,-0.1329881269166294,-0.09769311910687854,-0.20776909430644747,0.11980278687477985,-9.13961892019103,-5.638234578678327,-13.512311936335957,-13.994733914121685,-10.940136060705461,2.1526627605282784,7.543694892122427,2.8850420647895105,18.200000162487033,18.20000016004611,3.197869207890086,0.08144968945074861,-2.185177005340485,4.295579303134288,1.0,0.036583783526102524,-0.12061503785529785,0.016386816391747123
++uphill,4,0.10201159695610677,0.18329655163098657,-0.38178659508648083,0.0999999907381837,0.10736334759304365,-0.0529291082682661,0.10425848200853347,0.2579604719428862,0.17582128084080637,0.2880322766039083,-0.08872144429177559,-0.11445678626655176,-0.2103251479182272,0.05636084746868374,-4.6089212048135595,-3.468406292123467,-10.747840768049695,-6.764575826430231,-5.41407607759413,0.8584018905880428,-5.173818317580202,-8.202769231218323,14.042053014970035,12.003399459155982,4.7111914463991,-0.07587998788226567,4.849718561936697,9.73267989393851,1.0,0.027954011009255344,-0.14723174031338707,0.06706175177085152
++uphill,5,0.07434737077385,0.21910820409254636,-0.33649260491381744,0.0999999914742567,0.0725155073761635,-0.052575987032143494,0.014680132479218452,0.321278022667496,0.15642067462996667,0.5133122762508047,0.08727855737275532,-0.10723790259835687,-0.18920939530648456,0.04655760298628044,11.310434741963421,0.7974529520321352,18.19999978065955,14.97739825211032,9.781468577618474,3.555809153118624,-7.950251252801014,0.7415825143843552,-13.617561345990053,-5.981578259703338,-2.7053605211736893,-0.37942893343483786,2.7430913450367385,1.4395095457096072,1.0,0.021165359613729177,-0.15300000997992827,0.11120424285343719
++uphill,6,0.049173209208671534,0.23873223886973843,-0.3201204353524643,0.13238082159306588,0.029532715016932495,-0.048602718082921145,-0.09800282720684958,0.3720749748937577,0.10974841505839822,0.73859227787424,0.2632785589526583,-0.15293694979909822,-0.15587048261036765,0.062099701188981164,14.696588512530422,2.283420274754393,18.199999874060325,13.875032803063437,10.89568788709391,4.425512068961439,-5.692556825622812,-1.9883068181973296,-15.217805635495377,-7.709904153303342,-3.8616497178775426,0.29295151518678475,-0.1197460852926743,-4.424558775560972,1.0,0.01956592991286398,-0.15300000985412715,0.14174081614375314
++uphill,7,0.030954481214713784,0.24671955137717688,-0.3121004459157992,0.16890156285876395,-0.012926393819114793,-0.0428596966651884,-0.16903846595691593,0.378539197958342,0.02007587220881765,0.9596375645542911,0.36651915256497847,-0.14096843841733284,-0.1266331271032308,0.0736698160470938,15.369457930718747,2.9300212148420552,18.199999356296967,12.733630223903639,11.94135519118964,4.450793203585984,-8.337438378349958,0.2304138625961739,-15.8267005263531,-15.433639663067733,-5.817361354343776,0.15502616924595822,-1.4066448334238244,-2.708522841268342,1.0,0.02085196233416566,-0.15131251503967857,0.159091802946764
++uphill,8,0.01936899580851136,0.24802158873238137,-0.29171920939727775,0.17932248132242395,-0.04356302513354318,-0.035963328947336975,-0.2437553539144424,0.3826054743820398,-0.04078985281697028,1.0811049894318017,0.36651915228561843,-0.11593494809782587,-0.10804559072384484,0.08080750176799827,15.149573706086297,3.1798175431525064,17.725450959058854,13.367398107961327,13.823707270489894,4.57589796778937,-6.10622738371383,0.38566772534323945,-13.388026199446974,-10.813129758433883,-3.5698866129408926,0.2010311634763014,-0.17169839630929506,-4.45631256180149,1.0,0.023135205048963478,-0.1506087525657779,0.16699281477456598
++uphill,9,0.012937913632475631,0.244776899644632,-0.26095626288585894,0.16768900408634876,-0.06340510071428873,-0.028358557229489195,-0.3110568280533318,0.38578453535879825,-0.10617095347888729,1.1429053300414833,0.33751037143190443,-0.06671441055607429,-0.09299371534551834,0.07528001273289714,14.42751514645336,3.2971953734220483,15.915745477582213,13.484248510398473,15.098468381071834,4.896517163518754,-5.18126958028896,4.665898964844897,-7.997971320850275,-6.097438508689474,-2.7892695331808834,0.30410981845728174,0.02169086283703156,-3.242218909850481,1.0,0.02548388877424858,-0.15102520783752452,0.1680000097994915
++uphill,10,0.007794805735202499,0.24139277207670604,-0.2268282411284909,0.14659000217667018,-0.07688109468486715,-0.020857538931167863,-0.400589900732954,0.4213537764220508,-0.15402140492414562,1.1678569677894786,0.24927918998575285,-0.01271688605409601,-0.07603161425435134,0.058387140657372286,10.907150984202001,1.933211147973958,13.645806576013241,12.453505838524602,14.770119839469672,4.737569220512805,0.7662510232365319,3.489196423136628,-4.620055754315601,-0.5290375733188696,-0.5782333598554137,-0.012992594884124747,1.024817007767545,-4.399016996674371,1.0,0.027389306981648934,-0.15221606306851843,0.16800000923481037
++uphill,11,0.004217654553437077,0.23624925565040322,-0.19244886473991035,0.1207300334668456,-0.08560534739128109,-0.013744726169542799,-0.4649368081214916,0.464590624486979,-0.22615000858135287,1.1916237987867677,0.16489399622208145,0.034652788646648135,-0.05314175666898028,0.02809537044526931,6.570532001401795,1.8801092203400087,11.236428845728856,10.974211602732499,12.573599201095941,4.382832824164193,2.599403993132396,6.580943937996765,-1.5126312630658538,0.5927903073703595,-0.21668425753262222,0.06200231254368528,-0.6796682350251091,-1.6350088699272007,1.0,0.02862338684152531,-0.15299542762152682,0.16572017009177845
++uphill,12,0.0013323937490071786,0.22995248981915586,-0.16416934189988724,0.10231552598730176,-0.09558105059597119,-0.007149829236027189,-0.5169259633582654,0.5326988290967494,-0.3005992353759346,1.2008093124212005,0.08607798003956625,0.05792349784752748,-0.030928225388438764,-0.005473557310534786,1.085749554708435,1.7605165927734103,6.4229581530926065,6.950413145288948,7.792176135698324,3.4453505737748387,8.507389161169758,-0.6720000205148046,-0.9164892737923304,-0.22319335581868224,-0.7448814814651795,-0.2851425254227503,0.6368064166164351,-2.5394178074332037,1.0,0.029448327070212412,-0.153000009870657,0.1622290737418428
++uphill,13,0.0012419449376620888,0.22287444595584135,-0.14666416744073685,0.09999999394445386,-0.11144955872935175,-0.0020070426330620174,-0.48058006733325576,0.550000009082784,-0.4213725260222588,1.1956245554932352,-0.01587172926327351,0.07724258615095737,-0.005172407478970774,-0.04498500100649232,-2.9503750751051823,-1.0907295996783644,0.48881962652413985,0.2040334649371242,1.1298733615302439,2.5783435183507217,7.3578367263715805,1.8160017234743773,3.9412661715307102,-4.106198188413426,-0.14375909974295953,-0.24349924347893592,-0.19840505733861996,0.8179956237949652,1.0,0.030182768138156395,-0.15299990647705514,0.15648282209664496
++uphill,14,0.0019209908963884342,0.21628883183643313,-0.13141415259187206,0.09999999077013534,-0.12802554491491105,0.0023065024966853484,-0.4192956318142956,0.5500000093108846,-0.49478144318779377,1.0721741819148451,-0.07916285081281649,0.05733135872651724,0.01978019359976067,-0.0808598440887347,-5.355615470293856,-1.227620418336276,-9.673246330628066,-8.822672292081897,-6.040815946761265,3.1138166700460785,11.683253016561721,2.553835728438916,14.476117874328729,6.066146980448817,2.551101753200372,0.06068571606311018,-1.2506325245307852,3.3559548476201777,1.0,0.03137400477208065,-0.15300000983414136,0.15067769519030416
++uphill,15,0.0016843888488310649,0.21252872410050017,-0.1158572752702895,0.09999999067605396,-0.14515864632971964,0.005350058846704004,-0.35870485057534324,0.5500000075038854,-0.5079325228044437,0.8828442318237533,-0.08166657466234958,0.02060147008785609,0.03992465452892,-0.10648240374274226,-2.530181446598647,0.7582048912543145,-13.76931425765633,-12.998478040818098,-10.085144520171129,3.5164332845093806,11.006729406287535,-1.9353048903700143,15.008455504083551,10.881845026681884,2.642573956689075,0.0914492161018075,-0.27551331023711295,2.68996006513194,1.0,0.03300754664227007,-0.15300000977090192,0.1476950326525466
++uphill,16,-0.0007452391727532034,0.21094150130162148,-0.09884645230414353,0.09999999062283893,-0.16361329422516085,0.0072122560021181245,-0.2806170514303526,0.499685705989969,-0.513184176052295,0.7141754808655904,-0.0646301349987334,0.0012309698776189202,0.05823646773156015,-0.1254168010105223,6.663409300446871,5.93180822663636,-4.897725743041664,-7.559642872036723,-8.165507027906049,4.149415394612393,0.6766650511025172,0.07035383764368662,4.340308101614667,5.1885687003815395,0.9918579722560925,0.03229120884458946,0.8502958669651448,1.7862587368253544,1.0,0.034798176788588674,-0.15175068413891044,0.14796127184767272
++uphill,17,-0.0061698457339841506,0.2099651385790421,-0.07999611999072491,0.09999999073110444,-0.18353717278274692,0.009006403721820993,-0.21662703317406296,0.44435179942613773,-0.5117928185806004,0.5719773395800435,-0.03174527190028999,-0.019430854858540958,0.07823485251554112,-0.14068778674067414,11.204159641328062,8.259133915507467,-2.1508655096956644,-5.6060117240618546,-7.092972808664821,3.5649218541659295,-5.097654295606553,0.129419354441202,0.12067321108243631,1.5572673305232585,-0.4092867841248489,-0.026878131099080785,0.46048708588954484,2.21741571640632,1.0,0.03659135829268033,-0.14871042719479546,0.1507584097718151
++uphill,18,-0.013872296287031096,0.20891811978025338,-0.059711494273353385,0.09999999058596526,-0.2049834429162463,0.011085175271687425,-0.17796701755693067,0.4130043990878706,-0.49424660655939767,0.4435316494497893,-0.019272633685867242,-0.04117294675614452,0.09750598856800805,-0.14964424670298834,12.083539867454329,7.395180283950626,-1.0369638892043205,-4.652321523638483,-6.359542620593144,1.734499097100261,-6.742593322315954,0.5667975628848069,-1.1354251401055222,0.7855186785652238,-0.1411419731243029,-0.19724774208269066,0.8705163148698281,1.8472852569378377,1.0,0.03872909304109964,-0.1442054914336108,0.15504820229558927
++uphill,19,-0.023517332691988805,0.206756727333358,-0.03835273633993954,0.09999999051925282,-0.22781758080812015,0.013651565838268027,-0.16717079455325629,0.42724110848347685,-0.46538843294410553,0.32741958107117525,-0.004265764521234708,-0.07824654170836326,0.11708497332886117,-0.152595331774105,11.445366957836276,5.405077516309697,-0.32337530494867955,-4.019159972131226,-5.817790931018938,-0.465941714948248,-6.113112035933573,0.7275871152943347,-1.6533129729477647,1.9609664387184995,0.5035085039011269,-0.007671757659389436,1.8900395804248018,0.8197778833895709,1.0,0.04128823362245636,-0.13792537015281764,0.15983114891808434
++uphill,20,-0.03487425252309326,0.20232303754385908,-0.01612447865428657,0.09999999043548914,-0.2519050338824739,0.016789738076522488,-0.1800487876846924,0.48614735499050243,-0.44537648516227374,0.25335382210786633,0.030323852049763785,-0.10600023152644299,0.14046304210787375,-0.15244044206948879,9.68771555116566,2.523559465193432,0.688689947722553,-3.0849167123489356,-5.053989621046859,-2.310953156740771,-4.188783459319467,-0.3031352372564646,-2.536692939770753,0.11317824753100164,-0.04634526417744474,0.06823484784918316,3.6374661791941163,-0.2425044545466783,1.0,0.04414751836951103,-0.12931865970645032,0.1641230635537276
++uphill,21,-0.047614841529959595,0.19489118629443627,0.00701257760472367,0.09999999036111773,-0.2773710325670852,0.020339232461026903,-0.1999104734319381,0.5500000086120184,-0.43278721439402235,0.1993749835409732,0.07311669666190877,-0.11583968080610091,0.17390125184587868,-0.15273749492251223,6.466703207251805,0.21435408494965102,1.1286596824521693,-1.418935546808879,-4.166253616453009,-2.8923462114082126,0.6701465534350247,-3.3655872104866873,-2.464572536134056,0.12548727164715331,-0.13537295523480897,0.30629255115997694,5.779120063078318,-1.1416969351225643,1.0,0.04718225246115754,-0.11796699406184666,0.16721691015768586
++uphill,22,-0.05986445386378744,0.18458913503495908,0.01990962312760805,0.120583992760118,-0.31388580403925187,0.02364788199283843,-0.18547868443162582,0.5173674298061485,-0.4600631262827623,0.16711942573031266,0.1205020007115316,-0.07933249351582111,0.22585998260166115,-0.1553157563521395,1.6092561645097199,-2.7558891080950767,0.8587024917256072,0.786140358718501,-3.448381477270901,-4.033121033833043,11.074661713468972,0.38453309474061226,2.3195002108073184,1.9774270472602342,-0.2555421486442209,0.007515287774922552,9.658661251180522,-0.33140962580573213,1.0,0.05032199826119243,-0.10467945526451598,0.1680000095565211
++uphill,23,-0.06465019660426806,0.17629245057094303,-0.0033327497260336606,0.2093252601595842,-0.3839724453422172,0.024153072387556925,-0.1359735782947446,0.42801180423632046,-0.506203791823777,0.1540920455217015,0.1353927650981799,-0.06593727463131231,0.31398298332924535,-0.15426150607271327,4.444966689527183,-2.078205569752565,0.46460399999038565,-18.19883193098501,-9.615129618774617,-8.303544343012629,15.037663336996571,0.9096951303318348,0.045387265900680374,11.033499436905473,0.3543823909687683,0.05467228094856495,14.246401781991015,-2.4375783778956004,1.0,0.054165049887624675,-0.09528286232758658,0.16542523449033222
++uphill,24,-0.06109304628249733,0.15983509592024717,0.08085842009264288,0.09999999007750861,-0.36458107044601357,0.02364463847343651,-0.053604981054356945,0.2652604381111464,-0.6600000093854368,0.3777977512063045,0.03441209035823164,-0.08007463587410744,0.44000000814914497,-0.1568870722511377,2.4012309679882815,-6.663054152898256,-18.20000013357076,-9.853067233590522,-9.192495465987985,-9.010233309355089,-16.413415781931718,-2.3620045261460567,8.46223180631277,-14.841144896068547,0.10498018320975269,0.287996840162656,-25.520632598874172,-5.944584614409781,1.0,0.05744637662457785,-0.0855406271784376,0.1514394583318906
++downhill,0,0.10168647861121917,-0.06257036588054034,-0.41581951726431415,0.23358356241252284,0.03192246607353082,-0.008339681729643162,0.1330794159047365,-0.020113514163855064,0.2303834708726165,0.154128317490238,-0.2752166952100316,-0.06080499968363457,-0.18225579353505772,0.3765668157249038,15.02098690742683,2.1156161548842776,-3.722009253877292,6.774979213947341,2.611228541946552,0.9622587659100996,-16.73917464529621,-9.009384674526347,6.685494046713006,11.612859643934158,18.200000155081746,2.4417606538808667,-1.265330356716263,-10.828904762968785,-6.493755101976398e-29,0.09723806437139627,-0.03056755210090888,-0.11539642454074918
++downhill,1,0.12713730911995666,0.02526410177474471,-0.40686714644185135,0.24062789121032813,0.10004410682960785,-0.02927685103915332,0.15185054061091038,0.07500819986454645,0.2303834711317082,0.21778675235836517,-0.258645768699276,-0.08334235389117917,-0.20274024623674247,0.2987771592209045,-2.2735147763447188,-0.9584184601777453,4.855159870140931,0.3608664981355343,-3.50772105736571,1.1681906297965876,-12.650806954543427,-8.932640314495938,-1.5833862583535048,8.415737224246422,17.19645911575738,2.8931666778255316,-1.3317880395143429,-5.65207811385858,0.27630892048422534,0.08820509639075336,-0.08488688967139468,-0.0702955058461176
++downhill,2,0.1351318076200776,0.10911372252872217,-0.38007656580947036,0.2457208761985405,0.1332723172514513,-0.046493495374240044,0.14982405701960258,0.1657869869036648,0.20666825366312902,0.33468159032471134,-0.245314323787182,-0.10130234249906815,-0.22605209931941106,0.18939350243276368,-4.059387770850525,-4.687586368180167,3.1480597220740716,-9.436452678938702,-6.426853341146607,1.3446472884157101,-9.569319466807906,-8.675200471882366,-3.199957657954717,-3.187985592140052,8.133969235482144,1.4863869637761409,0.9671469523860539,-0.1749651887397246,0.45145593502119713,0.07719789255153735,-0.12747578081903668,-0.018093619789096762
++downhill,3,0.120864089717,0.17499867039035594,-0.2648492148071464,0.09999999046789737,0.22825961801246747,-0.05587544893868659,0.12549506393887402,0.23606834918551736,0.23038347111560958,0.37517189072960727,-0.204039372943446,-0.11101985220433172,-0.24474868727511365,0.07736864823923988,-1.1161863972412902,-6.041011284941897,-4.486700581365865,3.8735953048404683,3.023873820720445,6.158546486332571,7.6490773769744695,4.071638377918411,18.200000166827735,18.200000168021774,3.498854175731214,0.06561312177578514,6.725674279202076,7.13331118866785,1.0,0.06758780277158562,-0.15057992536028886,0.03528622316918312
++downhill,4,0.08353196012050391,0.2231021716069553,-0.21650138133270144,0.10625643127768401,0.18811881954406015,-0.058210401675223865,0.06497126871561425,0.3036475088812955,0.19676384295467952,0.6004518927773975,-0.1675550520371411,-0.12641349610008476,-0.2167724354791779,0.0021549181834059935,7.724644553374695,1.8018025962918875,-1.6554774989534058,5.589322671264686,7.992820101930844,3.179219866499019,-1.0019138415870021,-4.094810536858029,7.791953157011006,4.003466155489022,2.7728672339286287,-0.13957269001052733,4.05089683598537,12.946779877450576,1.0,0.057286388897896216,-0.15300000999335217,0.09462342639460108
++downhill,5,0.05462691567077625,0.2524142758549166,-0.2185354669640809,0.18459484888017433,0.12141345287015698,-0.05737312566165856,-0.010199450959222587,0.3531595130256694,0.15907839576833507,0.8000030753409912,0.008444949695929935,-0.14719248167394572,-0.17209117087691528,0.005302624786378288,15.328578396365423,4.4564892753339,14.755499924261615,11.958422735704191,13.610960949916885,4.252921139998275,-10.150971877826795,-4.765583563052539,-13.573155687064272,-10.468629169033642,-3.317622949795572,-0.0004087184291141101,-0.5891057349409736,2.138322389061023,1.0,0.05213555245862959,-0.15300000997217542,0.13508686769827458
++downhill,6,0.03665244115833304,0.2645457468312572,-0.22175936958965567,0.2450142808687014,0.06676084628813747,-0.053250694778149435,-0.09642313639439472,0.38114872210182954,0.1220400205451725,0.9262049510950955,0.18444495141168818,-0.15350214566230772,-0.13503489079138675,0.037259668539360816,16.00681140169553,4.602368480794479,15.745212831718897,12.41645658017343,15.778363802488633,4.79592759058002,-8.03570107039945,-3.6116358587194153,-13.810180613898023,-8.348050073574564,-2.7347082260464806,0.005742331189139996,-2.2502923887536346,-4.486326304922873,1.0,0.05290658232668668,-0.1521830123431732,0.15643385850300395
++downhill,7,0.025668500243126082,0.2655557941051593,-0.21709700340773305,0.2812119550060166,0.024458538330402364,-0.04672916869922215,-0.17306290167458144,0.38739570691065256,0.05894767215696173,1.0187211884113756,0.36044495299811374,-0.14186183542509684,-0.11176225830184433,0.06235523083775647,15.495686490399878,4.391788246601281,15.10110166750518,12.131367103089973,16.695489009788524,4.974399031498804,-6.340226377873443,-1.4730336381202225,-11.956254068661623,-8.416317253368357,-5.12972369244193,0.044002764608739704,-1.5645912555579493,-4.938097166920469,1.0,0.05661063359573945,-0.15081332926375016,0.16547754683088226
++downhill,8,0.018480137249837738,0.2608530305282383,-0.20279088860283284,0.296222225941855,-0.007957857687166994,-0.03896249340202685,-0.24268489453320183,0.3855776005556625,-0.010710613464313457,1.1019345091683967,0.36651915265576207,-0.11463348519877678,-0.09762528500103007,0.07238690223642767,14.008178967168226,3.5704078419142653,13.43390276274125,11.353426019202685,17.184337274349158,4.983366800578007,-4.502012565190844,1.9167400797874066,-7.550475227465652,-5.323629431688655,-2.156077916292364,0.26970167195507,-0.7172890272722915,-4.05667830052491,1.0,0.06130383657198556,-0.14936857750654714,0.16799978829821646
++downhill,9,0.012734488237028486,0.25401243212020985,-0.18044191717436955,0.29444931589768397,-0.03181032694946334,-0.030730612477181056,-0.31935337791167767,0.3956041225636663,-0.08022276478554993,1.1533722111856537,0.3416052209328416,-0.06685761828860123,-0.0862745049126486,0.0681655235764476,11.663443936831863,2.2286138139050324,11.231725308191558,10.532346724599826,17.295574197489795,4.815051336235656,-1.2432380591255285,3.9990438499830763,-3.424687265114244,-2.4546271573897407,-1.918361645984215,0.21974801814349657,0.12359305357504358,-3.0919651213331503,1.0,0.06588356159060815,-0.14800802984172942,0.16800000976738683
++downhill,10,0.0072694523217747544,0.2476048707014028,-0.15401660727184185,0.28374704801474776,-0.05033893624347249,-0.022999163055864056,-0.3981752628947364,0.42634219135891727,-0.13989989352087104,1.1865374046670274,0.24916357838956854,-0.01170093621417037,-0.0723955001926946,0.052112960707294015,8.04168885812636,-0.07575339959289255,9.101043770466921,9.644194863830322,16.844788537726153,4.314824382897592,3.4061344933932007,4.549209620008087,-0.020790510071379446,0.6037963947050374,-0.1193716630397254,0.053489098080248224,0.7577007118281567,-3.0189547296215684,1.0,0.06989266084915313,-0.14674395430359743,0.1680000077315967
++downhill,11,0.002936861730364751,0.24120573620220673,-0.12699107360412473,0.27019050322416927,-0.06620905255485429,-0.01616666785429543,-0.4549886172463906,0.468957976742627,-0.2029995252084492,1.203007505778943,0.15677695938395056,0.03681878395450534,-0.05363198976830047,0.026123777814438472,4.380474768102873,-1.1540430582014285,7.265057749246728,8.083144594792614,15.504012091071456,3.7021852775971893,5.757105977825216,3.377818057037821,1.056659239714095,-1.4039567763104686,-0.13489883029007868,-0.235587352286448,0.8792845654008038,-1.8940464275256381,1.0,0.07320648658580567,-0.14554001746322995,0.16709435451967722
++downhill,12,0.0005435508687177338,0.23457889571767482,-0.0952511274225195,0.24649127384641947,-0.07635275452995775,-0.01034960383252417,-0.4754783756606872,0.5115663028157537,-0.2594065900321502,1.167475908032544,0.08430087206024761,0.05204565487732154,-0.030515281811780384,-0.004879258343289906,2.089525418810257,0.004992639076177111,5.644792100388564,7.986015045304301,15.24553986078004,3.6000977771785325,7.622856452268484,2.874609039599939,2.960468066486832,1.6024211725992346,0.49265335326712745,-0.1518010724644831,-0.17000824764121217,-1.1182453677600501,1.0,0.07580915343743899,-0.14472837303444633,0.16456163445381708
++downhill,13,-5.099219038955319e-05,0.2281815765501063,-0.0661087106457949,0.2260594795819316,-0.08693494848980923,-0.005801238205959721,-0.45252679422648556,0.5397485507428206,-0.3236122234628375,1.1057407045568786,0.028605201968611695,0.04553625607558786,-0.006773994010282317,-0.037375869110470764,3.5257547106343514,0.18890355652230012,4.4606337369994655,7.469538235286537,14.925400128018865,3.6618824149166778,5.802946731238145,1.467400448446849,2.9475838445749054,0.43128038195956336,0.2483336646055751,-0.15106717061207128,0.2810783513917208,-0.8150205712988576,1.0,0.0777959219285594,-0.14424851365822122,0.16081839778198606
++downhill,14,0.0003758082844158502,0.22160493860575675,-0.03949719227807079,0.2091886998043425,-0.09834469452414557,-0.002095304341004854,-0.3994856558907307,0.547705638923932,-0.3807658240248819,1.000114876316322,-0.008762106138804803,0.01768221322139156,0.01892516065797839,-0.07046787048446716,4.230890967327186,1.4899335183041715,1.8710337712858,5.4167414803285805,13.294616312922425,4.107620291689943,5.120534732673889,1.1341203546530043,4.435309112229489,2.604254918901263,0.566155202411567,0.09607485453524005,-0.10922420397007519,0.11498542523381083,1.0,0.07931370562405404,-0.1436556641801213,0.15615995840537616
++downhill,15,0.0005112222590590527,0.21482780423147113,-0.016337363523190134,0.19771217935325877,-0.11170924639641464,0.0010240375171549968,-0.3309211607332959,0.5335988558112764,-0.42736546123101277,0.8681909237886872,-0.03089672872172992,-0.006305904046370766,0.04483738507144307,-0.10146764751966658,5.581075922452645,2.9857470156274575,-0.9496721841454605,2.6564977614521745,10.8090208102202,4.393491589822924,3.66578782495517,0.1486511323604398,5.1932459799407535,4.0499621662090695,0.7192886127202175,0.18804849656501801,-0.1682545532115139,0.7945682156817082,1.0,0.08075526631113762,-0.14215106332780195,0.1515167686637615
++downhill,16,-0.0008675486810432142,0.20777252558480241,0.004641383048998367,0.1894152815983924,-0.12634630886427298,0.00388438876440834,-0.2588495376194058,0.49581102492729073,-0.46315864746810315,0.7290620604136071,-0.041813113092575974,-0.012841849142853953,0.07023847065989412,-0.12885748566520985,6.797564080857123,5.277525290028869,-4.922042644861627,-1.9566689017285752,5.4582405426084115,4.239840116273912,0.4494052607796005,-0.8924853259195024,5.945035825892719,4.477639003559004,0.836475052063379,-0.024251797502683324,-0.7042955921577906,2.2472128929251154,1.0,0.08254724516732255,-0.13903097867643815,0.14771728836950956
++downhill,17,-0.005133202887339726,0.20081651888631896,0.02509091568308492,0.18212379780799207,-0.14188585873876866,0.006878884955105453,-0.2008414715860984,0.4490825129197923,-0.4784589508123825,0.5896042803797514,-0.04180207486781874,-0.02047608181026712,0.09239896642537987,-0.14884059475296266,8.41740220747483,6.806460209681767,-5.464465744386482,-4.2680819787314155,0.9830441577243233,3.14494656189153,-3.228269135688603,-0.5852763390471911,4.167722468457405,3.4933723417529903,0.5899584573929204,-0.15065119834664056,-0.3047629485775658,2.774375152346954,1.0,0.08505785656235768,-0.13384996696354814,0.14601560667669064
++downhill,18,-0.013012384336451011,0.19387430863455735,0.04551812151301652,0.17587789479420884,-0.1589167794135109,0.010320880547388582,-0.16911822196877416,0.4210165331568378,-0.4720292887594952,0.4557247505682311,-0.03316195245201535,-0.04048241171093347,0.11218744988947582,-0.16032745121877365,7.93618513001605,5.177920389182332,-6.749127551300835,-5.913453586666177,-1.0055340540332427,0.8858511842375586,-3.7306992845578377,-0.15198365147707318,4.82186037174233,3.5155258112916266,0.6320927791726236,-0.2370123283523154,0.44432047454342233,2.6476331106981057,1.0,0.08839825607143086,-0.12628276145150236,0.1468808414574544
++downhill,19,-0.024833515540802917,0.18642617278577805,0.06819660082823899,0.16699823273098705,-0.1759700103487785,0.01430887177726733,-0.16610621369959985,0.4319112125358816,-0.4424781848721045,0.3290732818738602,-0.020494618578458162,-0.07839165847421882,0.13189830926151114,-0.16390302652029043,6.215828583882682,2.24707628737744,-8.471199245396141,-6.730807091229567,-2.0982695030371987,-1.6061352491972805,-2.0284482431216895,-0.7739982582567136,6.548906666721462,5.026681196021543,1.0401861297549249,-0.17468346296842163,1.4037113562226624,1.9145823493783125,1.0,0.09243546203365337,-0.11582205949444123,0.15018532237870194
++downhill,20,-0.04035224938574228,0.17772590680244846,0.0895850374919527,0.16320005616184818,-0.19701613209786492,0.018766409027733376,-0.18323576078913237,0.46808995597022424,-0.4015091220142369,0.22902160257340998,-0.007609735516710349,-0.12078494394169263,0.15475115555701627,-0.16180017534381763,3.544520098768138,-1.1738383502865244,-8.727939586727329,-5.998520160844757,-1.6841510788681513,-3.2878447047788573,1.6136552817353769,-1.8645579376750276,7.749294323629895,5.09201608312166,1.0885996402929117,-0.017095530980137264,3.008881290751001,0.9204851800716327,1.0,0.09676614881923579,-0.10210421145168902,0.15523265878753795
++downhill,21,-0.058411284214029434,0.16729386327967252,0.10493928147225495,0.1746939835099363,-0.2272393187119483,0.023400584126431593,-0.20236251899221255,0.48790495567252545,-0.3552859483015145,0.1494553789124051,0.0027384611420926096,-0.15094792113665437,0.18652480220805587,-0.15668075738898204,0.7430475682475919,-3.9368672407327647,-5.622019593339502,-2.3654640484503884,1.5776479232320002,-3.661896869207507,6.290606482274662,-2.7912882418687914,6.84568516027524,7.353027535042433,1.6858028016006776,0.37040134137350483,5.091868249957029,-0.7411881737779636,1.0,0.10081538447982517,-0.08545936144975484,0.16086254073189973
++downhill,22,-0.07715087552479594,0.15365466676398426,0.10906205630009498,0.21162706321165828,-0.2712692316749791,0.028235355624877667,-0.19454422974608726,0.4333339143435324,-0.3538301009567531,0.14612508108003058,0.014399912221713081,-0.13613163877982215,0.2349830553915272,-0.15204672977618774,-0.8140106417300826,-7.4778012279581425,1.7281344738211175,1.1291595629063274,5.533332245530128,-4.99960502498236,9.643790072804784,0.9546992433763464,1.7175008408591546,1.7399463225976168,0.1714769997095692,0.2950552737019875,7.971661771174262,-2.078796488526934,1.0,0.10388114721838107,-0.06648297900628335,0.16472988426384058
++downhill,23,-0.09436485185088488,0.13311230511356464,0.1204619070220028,0.24127218978399298,-0.3148108520803405,0.03366590510042227,-0.15826563322263432,0.3288129884526312,-0.3700021199226021,0.1597676523741077,0.022940923760449216,-0.10872026818359597,0.3070436746021141,-0.1508055557233412,6.524224322792499,-2.2875131901969477,11.952982894164748,-2.4577962731297194,7.676767671675041,-7.6639521997027815,2.2812805226959876,2.1746134571543934,-11.525763734977781,4.6483692987894685,0.6787720926364518,0.06810839493958605,8.81937906218471,-4.602860502228823,1.0,0.10533649449284418,-0.0450064069206433,0.1626825302892697
++downhill,24,-0.11113287328642363,0.09476740464687365,0.2269170365771536,0.09999999018466675,-0.2816397056788449,0.042489095922778074,-0.11291316982746373,0.19702579851408217,-0.5016130848598476,0.3763221780031322,0.03623501455152718,-0.08176906656174014,0.3933866949564113,-0.16168812458718712,12.83159168168361,-0.3533600337962145,-6.452992360283104,10.77064397968865,12.927522531337264,-8.072121115615348,-8.952963142952074,-2.6050580357042215,2.843720763149618,-16.59341615490973,-3.925688549278542,0.2709249297141425,-15.00209221004007,-2.719776241628594,1.0,0.10392082548673068,-0.01618572157598446,0.14789761961700226
++start,0,-0.019289962449909697,-0.01798174455475001,-0.0812210440831136,0.08915720865843274,-0.04310960821514128,0.026370545710678175,0.019289962449885224,0.01798174455471606,-0.08122104408228617,0.0891572086570357,-0.043109608214571285,-0.026370545710635504,-0.035,-0.035,1.6047776095707738,1.439565397667253,0.29474797782682927,-0.08030446215163839,0.3873187694323903,-0.013214120586425479,-1.623637939151323,-1.4575615327554095,0.2938218220469913,-0.07974781115408247,0.38727554662090935,-0.013214120586016415,0.04532457343773394,0.04461971019318613,0.5000037404581458,0.035,0.0,0.0
++start,1,-0.019312003730921033,-0.018014251424167356,-0.08126033836603908,0.08921943904327195,-0.04296794972258592,0.02643551208837452,0.01926284752066553,0.0179564163511816,-0.08126489878115566,0.08922644041418373,-0.042969274869907634,-0.026306763519619268,-0.035019581763182456,-0.03501382827499744,1.0927646891559677,1.164715596682255,0.7788710162758905,0.8279680370921301,1.4818570056801719,0.7188553857963953,-1.185210436133069,-0.7526621103629736,0.5516528279993183,0.962737680421089,1.6968037180796993,1.0093370453681085,-0.10082661321827682,0.027698343420279884,0.4988582338385263,0.03483483512593216,-2.6696828668682542e-05,-5.324640351610087e-06
++start,2,-0.019481478891108142,-0.018316243598394313,-0.0833541185480655,0.09224679016356259,-0.04374423017400475,0.026746199155477535,0.019091375093964,0.017664318390347968,-0.08505962227099967,0.09547424008455975,-0.04525359946996341,-0.026001362153535306,-0.035076307964927396,-0.03440442940975281,0.7431698451573094,1.0098498135337601,0.9622002028669783,1.092294735266313,1.7879943850062507,1.1964295101061744,-0.8755657731270244,-0.3043917287648328,0.6012046926397219,1.2797105840547718,2.224216624864783,1.5635025929884854,-0.2117418363985541,-0.0047245233142067565,0.499212150167028,0.034671724103456966,-7.481607715005045e-06,-0.00010566418364705765
++start,3,-0.0198986986973305,-0.01901830836214902,-0.08812101798624926,0.09906830916295746,-0.045674062622433835,0.027441649210159288,0.018677287553438237,0.01697513258130431,-0.09355746269169607,0.10935890993757076,-0.05048879866664913,-0.025316973669685182,-0.03544166384114787,-0.0330963614180493,0.5124653571146609,0.9480649591474124,0.9717300203772357,0.9413386207018006,1.5656537395123467,1.4338103056262388,-0.6762748783861202,-0.050149646913567617,0.5353140094619372,1.138232235370993,2.2408529189756896,1.7144672820044617,-0.2488351715169387,0.032896418102814316,0.5021934817760272,0.03453301664312582,8.106765390733506e-05,-0.0003277973637472099
++start,4,-0.020633149799964126,-0.020182696689192366,-0.09534642943218644,0.10935607808143034,-0.04864567518953987,0.02858059071592082,0.017951723566796873,0.01582713497118906,-0.10608864288891391,0.12967567122137352,-0.05813900148982534,-0.024195658494619472,-0.03631427187198968,-0.031011632106189197,0.3518031289586316,0.9451198255326185,0.8824164922929246,0.5353361237798746,1.0194168981937062,1.4424607636979276,-0.49399556655453847,0.14020851823474767,0.3928057570233066,0.7464360246600164,1.9649600266388842,1.7174427643911623,-0.2410773203130155,0.11533257077304038,0.5090645501607618,0.03441819801302635,0.000273528387845726,-0.0006685631423168043
++start,5,-0.021716222881599724,-0.02181279218693915,-0.10440664443876758,0.12219011169017571,-0.05236816324955373,0.03016529262295791,0.01688331796126014,0.014216526977358417,-0.12133251214334878,0.15416985567776034,-0.06727539170964479,-0.02263483721229177,-0.03782485212881293,-0.028044352728793766,0.3043750450136405,1.06847623668196,0.7428530179753448,-0.021015725540139196,0.28586164796087404,1.4770978101712338,-0.30617032231815894,0.3147735055987265,0.20618121387201999,0.2578967178660181,1.5515163003517578,1.700278892546866,-0.21073093585461622,0.2139499236697778,0.5212160354735595,0.03433113495706696,0.0005928847991980219,-0.0011083379142717501
++start,6,-0.02314382474849114,-0.02386191399349105,-0.11450772242674352,0.13639489843298802,-0.056475254237173304,0.032176295343109486,0.015475633034096752,0.012188252843929132,-0.13790202552079794,0.18054008865216803,-0.07700066276081752,-0.020652339742419767,-0.040058784007569265,-0.024104860695899663,0.3812108090528337,1.324586257347796,0.5775801697543966,-0.6607120086658086,-0.5425143380122837,1.5501009617196897,-0.10019369293187728,0.4841072398373091,0.014215095919438151,-0.20721677152992224,1.1242791647769885,1.662309835457898,-0.171326881874262,0.30817077912103896,0.5402000941545304,0.03428617227058976,0.0010236732779502732,-0.0016168782613904323
++start,7,-0.02488330127857888,-0.026245284352120046,-0.12484443652179723,0.15078185891192547,-0.06060562097272723,0.03457506380221932,0.013760305138673603,0.009824359559108556,-0.15462264334014747,0.2069115119377844,-0.08663969776688392,-0.018284040592487002,-0.04306723141546606,-0.01915478590030147,0.596266804578191,1.7195819631169784,0.3883173941645102,-1.3427607156756969,-1.3990822819037048,1.665711748954114,0.13128197989833024,0.6483168410065974,-0.12734440767305275,-0.5346818116488682,0.805664165138799,1.5963108377714015,-0.13244647534452084,0.3820517730809361,0.5676830036701102,0.03430507291065016,0.0015225470465855047,-0.002157013685006679
++start,8,-0.026889622863484525,-0.028859014794649616,-0.13472877057077737,0.16435904000194096,-0.06447606189827239,0.03730810903138072,0.011781050056246368,0.007225811331826556,-0.17063185971932848,0.23198913363315618,-0.09578466904065487,-0.015580437273377407,-0.04687111615970765,-0.013233066936150213,0.9710679249795987,2.266411800501748,0.15190307410647808,-2.0488305098807458,-2.2325304605409695,1.828398424939723,0.38672225949061123,0.7985684866374727,-0.13158071712192543,-0.5870718979763198,0.7471479979529434,1.4937719783344319,-0.10382506578421455,0.42202727590857486,0.6052510352977065,0.03440904396295434,0.002038971812243862,-0.002686604852069
++start,9,-0.029121459551516994,-0.03159796836702318,-0.14368937467829715,0.17649313530315286,-0.06793153585071188,0.0403109181474594,0.009577724878144638,0.004495699336834146,-0.18541095277452024,0.25508842638801565,-0.10428069616747679,-0.012603560387891663,-0.05146466015776202,-0.0064715484633470505,1.5312875496494707,2.9848977176855356,-0.18096117707717918,-2.7838868128239733,-2.995916820493939,2.04214307222189,0.6481026497149429,0.9159024213085256,0.13786658184404751,-0.18154475677848506,1.1633185127328205,1.3480570132953131,-0.09640421095966725,0.42001620547319674,0.6538448817073536,0.03460615890801012,0.0025353240391437016,-0.0031594509560075564
++start,10,-0.031553135407781985,-0.03436972405408628,-0.15148458287071198,0.18690411111492997,-0.07090680827447896,0.043511385493251765,0.007174049922169819,0.0017264441348683291,-0.19875735929631316,0.27605027150256994,-0.1121479471609425,-0.009424101179164155,-0.056813921350712615,0.0009215726731711836,2.351504464464206,3.966050082658415,-0.5883617333195128,-3.5096001588161925,-3.604422734599309,2.324621613435287,0.9206984791257542,1.0385058951840582,0.789878811504399,1.0466616805747724,2.3836845581381647,1.1793719623848828,-0.1357596534320899,0.3221160706235322,0.710999078834317,0.034871237465495156,0.0030018870499824877,-0.00352572982842994
++start,11,-0.03404542316293112,-0.03696953504152435,-0.15807664708893016,0.1955204310895312,-0.07328001563937576,0.046783877222470016,0.0047044796440377755,-0.0008695937488460161,-0.21265061653258732,0.29830208139864806,-0.12006086804714437,-0.006169500284664839,-0.06286346802860868,0.008529308209477266,3.303467686834512,5.057358517975024,-1.1429175907009925,-4.2331639270112795,-4.1188243681348515,2.6264565565869415,1.082863278459643,1.0163369983051744,1.8567026344847464,2.8344345008894836,4.321257684205323,0.974985580223621,-0.175254871952979,0.18097085380013142,0.7735548281702683,0.035122938162822484,0.0033231778919913676,-0.003731456415799212
++start,12,-0.03654991896774103,-0.0392850441459587,-0.16395974170675146,0.20313953372258028,-0.07522123804029303,0.05003221080129445,0.0022163352304895435,-0.0031787697663269447,-0.22855810808914237,0.3242566787520157,-0.12836983252995776,-0.002936134478603607,-0.0693962009104675,0.01592500568975623,4.2152766203055885,5.893147323905315,-0.965028383821165,-4.469568775867301,-4.359335623253854,2.8828132778091016,1.2507271716844677,0.965037692811245,1.319941302650238,2.3032984724830805,3.350055384355333,0.8064371820104279,-0.09798386910602977,0.21123210046962285,0.823568503401083,0.03523363350641118,0.003484058545186155,-0.0037212749868022208
++start,13,-0.03899738248944081,-0.041143576319979065,-0.1687892572354911,0.2094224211957278,-0.07674943482660483,0.05315493676274726,-0.00021757332407275465,-0.005040670285885463,-0.24681513949658998,0.35463413469175065,-0.1370121749873758,0.00018015358685910405,-0.07620465236534962,0.022844140965375494,5.128485112153629,6.675152785905912,-0.6685715192036,-4.587575463540282,-4.546570332405912,3.118185330407389,1.2681869266745656,0.8873188893189562,0.6981038720782371,1.751130039057842,2.4506253804920832,0.6502257095123511,0.0016120362248117324,0.2358866825106183,0.8674505987335507,0.03522558489176258,0.003417708888192278,-0.0034178131875257506
++start,14,-0.04134376213480328,-0.04238478098461569,-0.17238575715609183,0.21427622332187518,-0.07796900190977693,0.05606434654228081,-0.0025478563410877065,-0.0063109450690228995,-0.26758841144577633,0.389773703946768,-0.14575976048489836,0.003098649073580311,-0.08295007326357706,0.029034399170015726,6.068279895581476,7.426148340938806,-0.3608626455598468,-4.653202381091739,-4.715111859691591,3.339706242684063,1.1571958960362334,0.7711052678101429,0.08589374061976761,1.240292329364103,1.6136989715347239,0.4946005782589857,0.10611782193287084,0.26261740341238665,0.9074907819015192,0.035126571067641194,0.0030702439364505315,-0.002735631232096138
++start,15,-0.04356753261201667,-0.04285795287104711,-0.17476068240019943,0.2179588550848877,-0.07913882232657028,0.05868254727869811,-0.004746999462598335,-0.006855400533457804,-0.29091941404780197,0.4297700161163483,-0.1543054098286224,0.005748673864621192,-0.0892541761999726,0.034271281268333,7.017851672288968,8.154840978210952,-0.011328699590288632,-4.644366781295918,-4.849207104154591,3.5488852011323804,0.9307385426957709,0.6215439708081812,-0.5509049450326353,0.7513568033679541,0.8211452644342155,0.33640575448136073,0.20824989137971817,0.28920711834027474,0.9446722157258641,0.03495979184316397,0.002400866140371847,-0.001580640069125321
++start,16,-0.045671084315850444,-0.04242504844888175,-0.17610741384976153,0.22106579927363754,-0.08067060881826012,0.06094136377465939,-0.006811792693474742,-0.006550115104534341,-0.3167320710541953,0.4744966859256855,-0.1622975377937609,0.008068512174340684,-0.0947390601322041,0.038348823507834855,7.908155255014826,8.83654477105984,0.42545391859760284,-4.533723196870419,-4.9242416120332395,3.7381930057031703,0.616559146007896,0.45722406036597946,-1.2475190539080185,0.27045863306692075,0.09171604985867177,0.16147868243492342,0.2956979578216492,0.3042138398733955,0.977841408991592,0.034746071636991005,0.001384995186545409,0.00014862448020195525
++start,17,-0.04767828900992175,-0.04096063062066441,-0.17673382015730585,0.22439642994365164,-0.08306474224648994,0.06278140371278636,-0.00876217019987813,-0.005278610103635274,-0.34485868108249795,0.5236455828327594,-0.1693517349842937,0.010003682718725062,-0.0990814509974593,0.041037960166911025,8.530027840783704,9.287912798974963,1.0314777421208126,-4.255530838896453,-4.87748253383172,3.870760645448465,0.4228536969334534,0.46011042372153127,-2.0886486082320053,-0.35654398695326245,-0.6335684075338086,0.003823767541210493,0.39195012078195235,0.32463860119382726,1.0,0.03450567611233033,1.336209030618397e-05,0.0025592394638120795
++start,18,-0.04955690823092401,-0.03829773738638208,-0.1771573606276837,0.22889828771296128,-0.08683516498590484,0.06412297857572917,-0.010306157670317354,-0.002346160457760431,-0.3738229197199876,0.5752022318045356,-0.18471061000882558,0.010918686473088012,-0.10189565343674355,0.042206651504394406,8.87432841415523,9.628132907506197,1.0301100937704426,-4.420963859714483,-4.992332306851156,3.933967280999973,0.22824239373786123,0.37641680849311643,-2.059776534195822,-0.1549544136501224,-0.5209250270822129,-0.003621621086683983,0.4255400560276057,0.34105839607520644,1.0,0.034336207340173626,-0.0017721199375970405,0.005743416603444257
++start,19,-0.05122607392358991,-0.03418933262475658,-0.1768608949888833,0.23381130336009026,-0.09165492605950804,0.06490470691736687,-0.011539596478981796,0.0024172168736515897,-0.4044289043258569,0.6301794383658346,-0.20382207302711833,0.010525107914922829,-0.10297890133857573,0.04172899530008628,9.078755402136675,9.829957139401575,0.9967561944452764,-4.51584350377583,-5.051884463413282,3.9635108876277165,0.08245111533254586,0.3034043269611235,-2.0101878297301647,0.01716100474871766,-0.4302998605788388,-0.0057061124230234845,0.45227771819101276,0.35365116351929504,1.0,0.03417239714922637,-0.004138590127445049,0.009825083447763483
++start,20,-0.05265167400642741,-0.028433413140579043,-0.1759024551624407,0.239411485043539,-0.09768637257511012,0.06508105255296191,-0.012441767781899364,0.008886299240396411,-0.43710923699198023,0.6889996270046627,-0.22303601429859374,0.009079554315073275,-0.10217210912731006,0.039506015283428564,9.172225996184219,9.967503051946784,1.04275258812962,-4.520098604768734,-5.0524950733251925,3.9749406474846602,-0.029065497851978813,0.2508716846039169,-2.046027201665357,0.1143071754086246,-0.3681774842674666,-0.004982564810665755,0.4760845063520624,0.3616760842843852,1.0,0.0339761446870798,-0.007205212653816366,0.014926862594877296
++start,21,-0.0538157237566369,-0.020853895184239486,-0.1745962815919447,0.2464139822629995,-0.10530016230824249,0.06461247123931997,-0.012939309510058412,0.01684218717462756,-0.4721504049000157,0.75153528238194,-0.23932450291549803,0.007071336616206101,-0.09935430887123504,0.03545955770520541,9.189054905511192,10.066450196306764,1.165707190032255,-4.465937890090576,-5.011783829360201,3.9750030418963584,-0.13671765504698985,0.2112494144623457,-2.164441464605929,0.1435336257219389,-0.32661189085656894,-0.0036217985007746052,0.5017585112778674,0.37229953959371515,1.0,0.03373407886147629,-0.011068807124322694,0.02116196200692517
++start,22,-0.05470964264889736,-0.01130188166321701,-0.1733677670445494,0.25570368424987455,-0.1149493474532948,0.06346553918841444,-0.012988697185985575,0.026089316142882627,-0.5097620134397419,0.81717722602837,-0.25001440253991086,0.005032343181512589,-0.09442927053244037,0.029562570151569302,9.158806054212485,10.12836372995689,1.3519493525945137,-4.3813547126650505,-4.938764254332336,3.9659431674907744,-0.27062541339724777,0.17718565620572743,-2.351615024755609,0.1112341710574909,-0.29984410177615334,-0.0031713879771276317,0.5376545596144388,0.38943383405129417,1.0,0.03345568376688962,-0.01580782518031364,0.02862834547971013
++start,23,-0.0553345621020147,0.0003337951797908069,-0.17267218101868698,0.2681753803565292,-0.12709239325791097,0.06161688857491058,-0.012659359572718715,0.03655331654230223,-0.5500934873290338,0.8848575615112916,-0.25265117053678604,0.003411325046439073,-0.0872947127830943,0.021862487978350758,9.101781829337412,10.140403744103192,1.5860869726536666,-4.291335869111289,-4.839345727430578,3.947576320639509,-0.45213505450045655,0.1474040163571323,-2.5932956745223703,0.019412687406363795,-0.28642807853945845,-0.004602545726323621,0.5940841555137215,0.4157386965511276,1.0,0.033174147983813296,-0.021478224454471118,0.03740125070873886
++start,24,-0.05570333502197922,0.014111068435490107,-0.17293167322039235,0.28460099929262866,-0.14212744369212593,0.05905867273907419,-0.012205843719626025,0.04838092532487119,-0.5932114456737609,0.9530558047468869,-0.24503885648702306,0.0024638044626008027,-0.07780319324278485,0.01250201822394157,9.02641453237897,10.077071987924452,1.8467101591004185,-4.222660245791816,-4.720558821300368,3.918132418148112,-0.6872062076727261,0.12842364907012802,-2.8717683679792305,-0.1316698688149883,-0.28972284043395924,-0.008430024599115425,0.6820235321383611,0.4527393435230142,1.0,0.03294940282358134,-0.02810555852170745,0.04752354990131459
++start,25,-0.055842624049621314,0.03001533152427248,-0.17447622857636855,0.30549832079551326,-0.16032672318372387,0.05580461426958766,-0.012109060506964727,0.06203188509215009,-0.6390252305355638,1.0198134480082426,-0.22551779179947593,0.0021198030118572526,-0.06572193233401462,0.0017351818275434285,8.925406578375833,9.89864901346914,2.0981946696200113,-4.207860608790328,-4.591512458514187,3.874421264560628,-0.9591132500779429,0.13301226152317144,-3.158901701026092,-0.3399114513270752,-0.31810464996324744,-0.014913526203066052,0.8115683534374916,0.4994209704648318,1.0,0.03287348356994858,-0.035674002147683466,0.05899378423314978
++start,26,-0.055794305650671484,0.04793670459626168,-0.1774897807957549,0.33100162026720287,-0.18177155832392722,0.05189589855255353,-0.013053078285164266,0.07832302248811825,-0.6871361583893256,1.0827768365790793,-0.1935726105135033,0.0018051129810102606,-0.05069942772254357,-0.01006850673364289,8.771828811996418,9.545768664512213,2.2683169361080844,-4.294626835682175,-4.462428484202761,3.81121306469952,-1.2199372140654692,0.17327998530561056,-3.3946844656156294,-0.5913321737344888,-0.38307594332952155,-0.024566358246209584,0.9897551127060263,0.5506581856942703,1.0,0.033079239120546985,-0.0441119563937553,0.07175172294121222
++start,27,-0.0556148525237746,0.06764491046205028,-0.18197198953434834,0.36074730356880713,-0.20629321624621821,0.04740598783400994,-0.01579753667873965,0.0983581044729986,-0.7365663165753699,1.1393001293736837,-0.15090212869396394,0.00020352575244302095,-0.03224861915446083,-0.02243811788111183,8.524436019423883,8.929717418719257,2.143938375031274,-4.601121926755052,-4.350101512095466,3.7221961730902473,-1.3940439422196342,0.24840234809964512,-3.3572904730963855,-0.7787079197790945,-0.43165709266126706,-0.0339111600696185,1.206453494978803,0.6055623896763678,1.0,0.03375464994758198,-0.05327437091235083,0.0856613526362021
++start,28,-0.05538277461003598,0.08876197417989583,-0.1876535653420171,0.393723486277345,-0.23340223314339367,0.042448975436183305,-0.02105424791784205,0.12344437477478751,-0.7853948475036752,1.1864777879787418,-0.10040679399217317,-0.004481804414207403,-0.009804359870598208,-0.03481016736572184,8.170358873555017,8.076801266956764,1.816924090581838,-5.063512834499548,-4.2689873705728125,3.6063059405269158,-1.5098972185801967,0.32607968162380846,-3.1255532166263036,-0.9603239958995159,-0.4702585738852641,-0.043054702193161806,1.4666215189370166,0.6508405245210227,1.0,0.03513488100030591,-0.06292152286498606,0.1004997979489315
++start,29,-0.05520041715468001,0.11073000023222872,-0.1940532403273616,0.4284524697635989,-0.2623865380577762,0.037191085941723184,-0.029410785803463894,0.15480854194709684,-0.8308280345445914,1.220986000577513,-0.0456511538886487,-0.014236247798486723,0.017263895291517766,-0.046582806262018786,7.687752984370768,7.036494210275444,1.4387622728877516,-5.577107325353243,-4.208157885003249,3.4650173332621232,-1.5843708521653403,0.37015431785837355,-2.836740354158459,-1.2218660835126687,-0.5236652194332817,-0.0521418351299387,1.7659712372269223,0.6662986832670457,1.0,0.03747114352497188,-0.07270496377903433,0.11593953284955802
++start,30,-0.05519501772286008,0.13277888585332703,-0.20050581229928094,0.4631436598655779,-0.2924008014011946,0.03185972246309897,-0.041201142152969154,0.19312274797303444,-0.8694187981703866,1.2388966387150855,0.009387119687223906,-0.03083601714760622,0.04958874903191061,-0.05719720209944893,7.036105947812584,5.832572185108173,1.0385495925694523,-6.118310298765231,-4.157318856211941,3.301326245865392,-1.5559161682682126,0.34630117043892794,-2.512597758953985,-1.565798811758123,-0.5984909598102459,-0.05946400783192875,2.0863937508024106,0.6311575136266803,1.0,0.04099091194569768,-0.08215689313549222,0.1315288999780121
++start,31,-0.05552250919753745,0.15389674676207898,-0.20607443529966965,0.4956499407265435,-0.3224735404199074,0.026747775799180643,-0.05630622402009487,0.23788403663596291,-0.8972179309378935,1.2356206872205802,0.06045139817975256,-0.05530094275876925,0.08766242352760907,-0.0662315545412987,6.18270587366409,4.493446211500611,0.5888069082754618,-6.721887894276655,-4.130142290242221,3.1229514182129336,-1.3227303678740103,0.22536279091082945,-2.123404289974519,-1.933038118051177,-0.6865266802888973,-0.061106757343135656,2.407029339371687,0.52606814626964,1.0,0.045856676168691685,-0.09068184752111047,0.14667387629227832
++start,32,-0.05637664826919994,0.17280195424913994,-0.209360215286219,0.5232921370525248,-0.35147348225587843,0.02221623766851376,-0.07397527172853889,0.28676446864536004,-0.9099924303132781,1.2059838500952529,0.10313323814723802,-0.08718612840129654,0.13164975986837585,-0.07350578004729331,5.1197117010998205,3.053157548174897,0.02532808852104754,-7.465447177587171,-4.152615229690537,2.9452989533406093,-0.7585342749256353,0.001621345094226828,-1.5968798725670088,-2.1999867437520835,-0.7617842519757018,-0.04993292304881891,2.7016199482412695,0.3387643324372517,1.0,0.05211435405113185,-0.09755419762859205,0.16062104521331833
++start,33,-0.05801035403542345,0.1879148337970323,-0.20819372153795118,0.5425311112166766,-0.3780271659878739,0.018699328631973846,-0.09272511108629881,0.33508422937134524,-0.9035325668586207,1.1444758931762058,0.13309357908167008,-0.12374758417851858,0.18114703624986442,-0.07917896291789524,3.821631263126463,1.518366691182,-0.7251883327118662,-8.4429695643862,-4.246215885113515,2.753101343153438,0.32025639884583745,-0.26480313221186313,-0.8331830465299122,-2.1917004588415905,-0.7838238528549726,-0.013502808789583931,2.935400070676267,0.06958046115263089,1.0,0.05963034819129764,-0.10192057995118824,0.17244387497687008
++start,34,-0.060773265098148656,0.1973281136083353,-0.19915587691429282,0.5483853578348125,-0.4003380010479732,0.016709959023017553,-0.11029884736064516,0.37561494297893355,-0.8740509355173787,1.0457501865993932,0.1464811810320052,-0.1591221581117896,0.2348816102484025,-0.08382583073090309,1.9161767961246994,-0.4060584898287367,-1.5103375340119538,-9.586040340322471,-4.350892311155804,1.5271997688561112,2.3526658454114484,-0.33394430356067933,0.06778737805026278,-1.7606065285046038,-0.7264675891876451,0.07308759703748896,3.0577408784621163,-0.2936315392926037,1.0,0.06801707774575247,-0.10279921806101154,0.18103445506728472
++start,35,-0.06511117361505986,0.1987981858056731,-0.17701962120440823,0.5335983186292177,-0.41587366607325515,0.01672801806903276,-0.12313153059739794,0.39875284642472636,-0.8198688381013454,0.9064478731621324,0.1408924762430177,-0.183849412355146,0.2903970143052618,-0.08853851498963458,-0.5376809730268183,-2.61148322878138,-1.8339503279240403,-10.554687501811863,-4.217872927872395,-1.1143246479934996,5.3091839663234195,-0.004110083737094163,0.6466410639648154,-0.9876414179666325,-0.6249524744146195,0.22133685557286392,2.9885480457739755,-0.7596740680088523,1.0,0.07657438570150482,-0.09899804310679496,0.18508954042773412
++start,36,-0.07159314567414474,0.1897174869449871,-0.1334810936765336,0.48630873742940545,-0.42028332004458824,0.0191743582102987,-0.12656966920858634,0.3930370082241698,-0.7436440620396834,0.7283675889268467,0.11668852136488267,-0.18555843103429107,0.34370044695793034,-0.09505120182353359,-2.2883158301696147,-4.085068345200269,-0.3364968985167147,-10.416392305282471,-2.994954839917655,-3.854409807434012,7.8874791343031685,0.643518628523469,-0.45214946585953875,-0.4307050018008118,-0.5990485592542151,0.39629337120233665,2.877925509973199,-1.336073363914153,1.0,0.08425514012500195,-0.08906439854148417,0.1831075758966015
++start,37,-0.08093824858128244,0.16714132604065995,-0.052948504005201374,0.3814628407593662,-0.4030311835906162,0.024558090258662606,-0.11672360304102097,0.34603109022149964,-0.6562488448313727,0.5249921050352262,0.08020229915155556,-0.15279140764899893,0.3901838304101756,-0.10576943478850048,-1.605520964385522,-3.758009331069786,6.473199378075887,-9.766604295291211,1.0049770415217183,-5.3211332783432,8.466220719689057,1.56332317522363,-5.842885360484487,-0.29975640161667993,-0.5774639764057041,0.5296389414903749,6.071431766018885,-1.2986587606549882,1.0,0.08969682358553477,-0.07139820033062565,0.17342387135874543
++start,38,-0.09241034440168226,0.12967160736906308,0.12611799015703956,0.10233437316057158,-0.30817723102489225,0.03291359845732151,-0.09142174380563022,0.25068455080265284,-0.5934424583274159,0.34918751466059494,0.04947548459154581,-0.0839346872071501,0.4406169649474664,-0.11985589580304226,0.25529853131323726,-6.762829519378995,-18.60747658214679,4.052186499741964,3.662686780963254,-6.387561420281919,4.805050841278138,-3.057015522157364,18.265588362639484,11.384987427197,3.4015267706110075,0.06530810391704646,-12.93381796267659,-4.461781603320133,1.0,0.09188663737194375,-0.04595951693678361,0.15446402981619262
++start,39,-0.11708958893569772,0.05801088354724148,0.16507293580993945,0.09999999001798421,-0.2738633678236967,0.0508887044818214,-0.08053457330692616,0.09369328640163076,-0.4943751566883039,0.19329892582416355,0.05795850047669639,-0.00012124131508554457,0.40140667885733017,-0.15321443675417099,-15.352055124082849,6.1014034155881,8.027397912809942,-12.390846429914353,18.20000018135488,-2.576002265934053,16.750255715429756,-0.3892396844356216,-5.127443742754689,-5.8683088494062545,2.2072735116788227,-0.9295099440535304,-12.156788887564174,-2.0300040723164696,1.0,0.08439417237558189,0.0009961697683524787,0.12357217870798151
++stop,0,0.08053457330692616,-0.09369328640163076,-0.4943751566883039,0.19329892582416355,0.05795850047669639,0.00012124131508554457,0.11708958893569772,-0.05801088354724148,0.16507293580993945,0.09999999001798421,-0.2738633678236967,-0.0508887044818214,-0.15321443675417099,0.40140667885733017,16.750255715429756,0.3892396844356216,-5.127443742754689,5.8683088494062545,2.2072735116788227,0.9295099440535304,-15.352055124082849,-6.1014034155881,8.027397912809942,12.390846429914353,18.20000018135488,2.576002265934053,-2.0300040723164696,-12.156788887564174,2.5451278531316963e-26,0.08439417237558189,-0.0009961697683524787,-0.12357217870798151
++stop,1,0.11139833606658886,-0.009160407542021633,-0.4717881662175063,0.18651825420640009,0.12390597180197065,-0.01979737928507717,0.14294605351724485,0.034317301790796166,0.20346422269669964,0.0989546699148881,-0.23050606860987194,-0.07277724265618186,-0.18917059392084354,0.2957904039256823,0.4276696579153564,0.1392645611225127,1.8438777596334033,2.9128587844381393,-2.71398930815907,1.2559296681145535,-6.960370371879862,-4.960064214136452,2.9133491142592574,5.740026943774564,9.75029780511825,1.1321540208965852,2.1952499499093556,4.043039433594356,0.37434764081375693,0.07197781880664673,-0.058767095950473504,-0.08225173489125565
++stop,2,0.13232335339526763,0.0702659966034783,-0.4832988888788643,0.2547974899052833,0.1315951124934708,-0.03729789538207734,0.15716706110219036,0.11911708175679801,0.24140386267541228,0.09983112587953047,-0.19342570857447186,-0.09014995424068983,-0.21419844722332862,0.20869318430020523,-2.819709519496362,-3.0595346010086804,2.841808358773537,-0.46048742505670875,-6.91298490942142,1.4701643066324943,-3.7668009780536247,-3.0829189226976412,-0.7802757304093785,1.2703995776550117,3.321865845233838,0.3139483347519817,2.740760446383535,4.927920081273124,0.731998993852498,0.0602765930494545,-0.10857402417573143,-0.040156568173811344
++stop,3,0.1407064363283291,0.13437252243974207,-0.5177205853201678,0.38026187993432314,0.07652881304501713,-0.04964789734488563,0.15834859904788687,0.18691962780194124,0.2743054618836992,0.11137132278766998,-0.1712465588384177,-0.10137921819399867,-0.22586177217973452,0.14853263924822144,-0.38714085966815814,-3.686871538852002,6.969480051617223,0.6503711384795758,-1.325579660668701,2.2082209166545343,-1.945526276097607,-1.902630172720907,-3.907320198607262,-2.1793774662705987,-1.2639557214654198,-0.026555346930303515,2.683495975466383,2.790345167647318,1.0,0.05121409812494759,-0.14469098992940674,-0.0010047061281630446
++stop,4,0.13818999729451512,0.1802977765269508,-0.5554384511309102,0.524012044208363,-0.0245124505531056,-0.056261273894189875,0.14904904203788458,0.2302115354232898,0.2950202598425163,0.13015760266192233,-0.17900056993372154,-0.10212148242317001,-0.22293727896988852,0.10869120104489988,1.9696148365614188,-3.2430696217520687,7.543260768303018,-2.8466629460636472,2.5540563937429974,2.700263593239861,-0.7056883296166893,-0.09792266591267659,-3.180580882383237,-1.7721707086165,-1.1097828014314708,0.022833847650873366,0.7711500256160416,1.3693064691730645,1.0,0.04508141573983534,-0.1668706767809,0.033602221255738966
++stop,5,0.12766653388161175,0.2112324441396707,-0.562435191331855,0.608429937586667,-0.09651563210841385,-0.0583503624564489,0.13228363529697731,0.25654633677133226,0.30396621740863544,0.15608233936752908,-0.20887463773018042,-0.095309822930278,-0.213954084200397,0.08245184056818541,3.9793003365431967,-2.8186179571540633,7.4990814020170005,-1.6929949870753531,5.833200710905734,3.127994499232353,-0.399864508498982,0.06507114638918077,-2.5318852089957695,-1.3107775313491794,-0.8173052929273477,0.01229447424003899,0.3768039352675503,0.4496833188384849,1.0,0.04053538334672533,-0.17802529137124432,0.0627904060485746
++stop,6,0.11103507643490129,0.22906816166316327,-0.5514119793332847,0.6553158883998405,-0.14883072612752635,-0.05660638499327096,0.11188050540490775,0.26733887071483176,0.2984204475534518,0.1892355999473151,-0.24901892850010374,-0.0837561849476048,-0.19996422299219202,0.06604417876106299,5.685506912787134,-2.2151307846714103,7.181723649289435,-1.2449705350337998,7.838078933890929,3.4424271201809,0.18514663105167403,0.6962002418295687,-1.8505139527952386,-0.9419174966247356,-0.6511545970270239,0.01967233773640394,0.05931192710777639,-0.35588833749366583,1.0,0.037329938067993645,-0.18000000995438054,0.08667575348863113
++stop,7,0.09058370743794061,0.23621000521324828,-0.5287722998539542,0.6751289638586127,-0.1858978807253418,-0.05196838620282262,0.09047154760406985,0.2663119617296043,0.27841274276601474,0.2280601847208894,-0.2925444716217486,-0.07005438832508167,-0.1825280404548859,0.05561629231931512,6.9826506244321624,-1.5619872327248854,6.459512232788585,-1.0696372257739244,8.977072449492361,3.6340446911317206,0.7927788815356182,1.2381222970406784,-0.9256712048077196,-0.48069232116314436,-0.5067369176366349,0.027124042849501786,-0.12958434887330533,-0.8987668308394703,1.0,0.03515504389586209,-0.17499912339986692,0.10551664295735783
++stop,8,0.06830010767294159,0.23489720722783974,-0.49879036485519695,0.6748920560418251,-0.21085108161879174,-0.04530673045139109,0.06964583633265653,0.2571258680491416,0.2458189982849297,0.2706063250388248,-0.335080245149046,-0.05631214829469458,-0.16298659370289006,0.04823190523866954,8.038466252430732,-0.8628699355694979,5.508077463852798,-0.9833955288329063,9.554024519759055,3.750238441497195,1.3015306916624638,1.5452265030718262,0.12069968782265736,0.037649654865122666,-0.3686133347813115,0.030581935247407127,-0.20173744269284308,-1.2359645493155356,1.0,0.03375920087508767,-0.16497489725321893,0.11964569006210851
++stop,9,0.045790793282519025,0.22708168922072472,-0.46457066931934177,0.6600728139913526,-0.22634046620316176,-0.037358498114361885,0.05036267601184855,0.24277538403826504,0.20348826079063093,0.3149422372650192,-0.37365294234421453,-0.044026004827132155,-0.14230580636702828,0.04177200328790659,8.94447953928705,-0.1457563829253107,4.470471867033176,-0.9288251681801685,9.765761368301575,3.823537441734293,1.661470331411846,1.6235930290518255,1.1623194947074706,0.5556747554005382,-0.238654838786307,0.030384303334042267,-0.18892180564803163,-1.4209835630968737,1.0,0.03294795040700388,-0.1515772949143859,0.12940898319988658
++stop,10,0.024281051157660945,0.21438992939033455,-0.42837564714745285,0.6351463356035059,-0.23472774660131349,-0.0287085326151377,0.03320526763373806,0.22551210069795521,0.1546642733210169,0.3592735286312133,-0.4062104269424279,-0.03407199361909204,-0.12110030130775047,0.03477949431972696,9.74306451016755,0.5537544842171738,3.4464016525296657,-0.8781733538464357,9.765184193485116,3.8728675632073672,1.8654385715694375,1.5366437908829866,2.114288127296263,1.028322218076655,-0.12346252051162321,0.027988981423322,-0.11876734393260939,-1.4951963698881936,1.0,0.032568877780508085,-0.13615739698219717,0.13513577203775873
++stop,11,0.0046523637547374085,0.1981316568236035,-0.3918256980324509,0.603813281029832,-0.23811008346485688,-0.019796422522224178,0.018504209373428164,0.20697344869175485,0.10265238359087954,0.4019565541511694,-0.4315264996427539,-0.026795563438761553,-0.09968621819301356,0.02632371771799201,10.465169704593137,1.2096276744852843,2.5208563362045204,-0.7908956573805203,9.692733562056405,3.9095580971474626,1.9214010672510005,1.3518937171890961,2.916020331710582,1.4184333954082882,-0.03502174456308616,0.024082920770912418,-0.006416159672466883,-1.501837272468065,1.0,0.032498833563794675,-0.11979019287234151,0.13713147319790717
++stop,12,-0.01250706686237372,0.1793409843584934,-0.35606119078808895,0.5691067639698832,-0.23829444088346585,-0.010938237486969905,0.006384993254641003,0.18835987187839642,0.05064031968979845,0.4414541626124125,-0.4493921214423979,-0.022196363852324947,-0.07810423203411575,0.01584032571734894,11.154394566283656,1.8172122632130776,1.782366489338833,-0.6044082481663042,9.687049913405739,3.9440942544614943,1.8272016550431098,1.1060349995521845,3.5148355527598616,1.7067081827541752,0.028861308326502223,0.019542573689800866,0.1514179320653179,-1.4991211469542072,1.0,0.03263624252424527,-0.10330641983864232,0.13568920331705137
++stop,13,-0.026862980318602278,0.15884305949249825,-0.3218495188672696,0.533402422019247,-0.2367334276222106,-0.0023539458680366466,-0.003224118733279479,0.17054647748484278,0.0014286041089095263,0.47642387535068764,-0.46019870562239557,-0.019956845656165494,-0.05606783982500531,0.002894258403214857,11.593089593448932,2.8500837933656533,1.3954676146878593,-0.19964812010049332,9.89861312156832,3.997450955859396,1.4943306878766531,0.7407310762098842,3.756185637537424,1.8298804566294529,0.05673812425714611,0.01075683957970424,0.059444819889764425,-1.2494998541762818,1.0,0.03289557797762637,-0.08732610085947827,0.13112473384663267
++stop,14,-0.038361490462225305,0.13741121703482292,-0.2896697626520231,0.4983498996996928,-0.2344009705933661,0.005787333559561021,-0.010430673084288562,0.15374927820673243,-0.043081685715923135,0.5058732944237261,-0.46454027552132515,-0.019512721583961216,-0.034015318821343114,-0.011948647323483136,11.759848287154837,4.240081021897448,1.3702719924210673,0.43832207031148307,10.361938685754966,4.063986522847336,1.0063089755726131,0.33245635102368887,3.660952218633636,1.798524752828565,0.04972303172461617,-0.00024326232163968283,-0.27616479110900405,-0.7939877542611735,1.0,0.033210952604926826,-0.07228930189905358,0.12391717028669386
++stop,15,-0.04717141604565268,0.11580950589676653,-0.25980069657246535,0.4649467319188616,-0.23181221416074388,0.013343027833687134,-0.015365587482013126,0.1376633879915579,-0.08189057379261426,0.5291209365419474,-0.4630170315614795,-0.020159527728654876,-0.013103257774131696,-0.02729147182986423,11.827596928731747,5.517386157225088,1.5518385976787559,1.2030470885549323,10.986852601215809,4.121531959884878,0.5313792480261553,0.007582509213754967,3.392441806056767,1.6821380211732506,0.022345299602809957,-0.008721815909516513,-0.6024154387949181,-0.3855134328310065,1.0,0.033537185616146464,-0.05849155026843102,0.11470471665233743
++stop,16,-0.053564807785230074,0.09471738684416976,-0.23241518994891489,0.4337638567760167,-0.2291826121428868,0.02020076647060869,-0.018301657860089495,0.12199523453260405,-0.11449722396606214,0.5456150989130859,-0.456204510050648,-0.02117000848034336,0.005660319252761199,-0.041855533450315174,11.834734688355189,6.527986146021133,1.8190036121641926,2.0013949634875785,11.680126924467134,4.160059175800461,0.14588804089785964,-0.2006113123437753,3.052566164959674,1.5231929827391721,-0.015868441613394343,-0.013564385734100974,-0.85230684174286,-0.0857609432296803,1.0,0.033843900546154465,-0.04611564073628926,0.10414879737057157
++stop,17,-0.057848813823737064,0.07468856999576064,-0.2076463912982547,0.40512631607352173,-0.22655611935619702,0.026280612487759602,-0.019643546614426334,0.1066826537278379,-0.14065980512184664,0.5548188345399082,-0.4446530874863711,-0.02190306074541483,0.02159368617189628,-0.05470878442198125,11.79901746987916,7.260641027948954,2.1014837135224957,2.771679350439657,12.37540855498307,4.1801361218880935,-0.1352552831284717,-0.31005058018321885,2.6965566082030845,1.3454977187145591,-0.06006403477225881,-0.015774040924395313,-1.0217835935077455,0.10568203315859545,1.0,0.03411155637771312,-0.03525333451360874,0.09285527496359829
++stop,18,-0.06033313776479634,0.056138829599811285,-0.18561082232935652,0.3792040844216253,-0.22387772315038484,0.03153422166143028,-0.019852310056829362,0.09187513279017688,-0.16028063137971216,0.5561772694506599,-0.4289230455364456,-0.021892384586657553,0.03431110028094219,-0.06527151553936783,11.74263873924533,7.755278510500964,2.3580341719796083,3.469150185189439,13.022776354874058,4.187369934666923,-0.3240294193054764,-0.3542374344033602,2.356751740330088,1.1668652263321495,-0.10806178678283797,-0.01704241635370767,-1.1219171731564062,0.2048829150269315,1.0,0.03433007315408081,-0.02592128269759117,0.08133990837901801
++stop,19,-0.06131490307455796,0.039351791077698976,-0.166397088734268,0.35602972395194454,-0.22102195818587464,0.035940984040428045,-0.019358277569997383,0.07780315744653826,-0.17336799923758542,0.54918733051481,-0.4096701304295435,-0.020911915896905383,0.043657770144944416,-0.07326990998951292,11.688673931310735,8.065396352168051,2.5523213174860087,4.049599875452303,13.572944946061021,4.188806818651046,-0.4374860182487214,-0.36293903542972944,2.061578331997725,1.009515498330933,-0.1583643541438406,-0.018884112362889265,-1.166315962642747,0.23209383379509588,1.0,0.03449881752892058,-0.01807509441881243,0.07001875121982727
++stop,20,-0.06107003391048206,0.024495816035649768,-0.15003800149528246,0.3354791855326892,-0.21779850837547463,0.039501747539443084,-0.01849280028355439,0.06464244215554955,-0.18004680710374865,0.5335963523633961,-0.3878019494016868,-0.01901775846364632,0.04964834845449759,-0.07867625490604072,11.647581072902383,8.239271397244707,2.640480994206896,4.461817729021044,13.965852605732046,4.189628679648674,-0.4813864589923989,-0.3490216973308903,1.8433672484482078,0.9051435021056241,-0.2092937913274514,-0.021861921984565175,-1.1696801641350107,0.2089600602845894,1.0,0.034627371896956465,-0.011624062373782832,0.05921163635680153
++stop,21,-0.059844918779982915,0.011648590066385514,-0.13649091852556755,0.3172672603086349,-0.21396286232744505,0.04223049073765384,-0.017451602158591758,0.05245780447266972,-0.18061924609292843,0.5097642458866002,-0.3647369517037443,-0.01655740925517451,0.052407275355163,-0.08164457430034287,11.573279410763323,8.306988663004455,2.6189466168694544,4.673174568772709,14.132341884651664,4.185555913585961,-0.4372456015784727,-0.29310698575304944,1.6955536711717387,0.8768558808829864,-0.2434449450353298,-0.02146921943085913,-1.1478091991796664,0.15427838770057029,1.0,0.03473647238264533,-0.006448424835457686,0.049152208763047225
++stop,22,-0.05784933181185719,0.0008234228953550508,-0.1255979062837651,0.3009164612552732,-0.2092137987173684,0.04414613046794012,-0.01630993594077814,0.041300137824248295,-0.17581698541956525,0.4790754328733308,-0.3417760028764817,-0.013779072582851897,0.052106832512042046,-0.08245678692145082,11.271526063605073,8.283259290781276,2.8621733680002635,4.895379944605052,14.103126290947474,4.165468913089331,-0.23429118544766697,-0.11589610978518398,1.2673433629488198,0.7449531189213309,-0.2976579619798896,-0.01593599801915874,-1.0799109350355418,0.07397894431228835,1.0,0.0348524202287711,-0.0024164937204523805,0.04000115785009818
++stop,23,-0.055252018405970445,-0.008019835413552636,-0.11703614727812339,0.28571952784651855,-0.2031771074527342,0.04526571619405361,-0.014884182377925341,0.0312819806723835,-0.16731473538019875,0.4436955040773816,-0.31970813638523116,-0.01103395169398344,0.0490609222960543,-0.08149458203271703,10.71157471416143,8.158688339989247,3.2283510531854036,5.009551639671972,13.721377195354908,4.118723266349642,0.13032386761473838,0.17155123804705366,0.6666218438148247,0.577232458260469,-0.34034693726577536,-0.006282172532587245,-0.966904023656535,-0.01315476301634608,1.0,0.03498301229668292,0.000609816530255907,0.03185191257913958
++stop,24,-0.052185132214441154,-0.014962686705443309,-0.11041483248096398,0.27098720951063515,-0.19554851429993605,0.045605369873609115,-0.012809167716158277,0.022661910372636724,-0.1576410034851793,0.4067630274518861,-0.298239105568388,-0.008851248737776221,0.04370775059499931,-0.07919517587819117,10.002228054158099,7.879320286074031,3.2059082525985745,4.698390631825095,12.755967925141276,4.033007887918606,0.5792082177363519,0.4906805765189919,0.35517812986247566,0.6393794964497118,-0.2825247169056909,0.004268211391123937,-0.8282634221284918,-0.07952841750694259,1.0,0.035113510422941044,0.0027694557074343464,0.02474274972803566
++stop,25,-0.04876606744802472,-0.02012638257493212,-0.10557423917798589,0.2567038058162018,-0.18644187867075254,0.04519209615822525,-0.00982203392258361,0.015988929121827852,-0.1496957527011057,0.37295833286124996,-0.2751568019574161,-0.007919875025146945,0.03651113180098115,-0.07598492801323321,9.206920795330516,7.373416100643729,2.603789641127613,3.985067749830897,11.272209344727154,3.884896269967704,0.9662297500207522,0.7646145850283749,0.5679649214356645,1.08602798675801,-0.05870517052575841,0.012255718020328236,-0.7229424749946861,-0.12974961380498698,1.0,0.035200911366816794,0.004205869558228017,0.01867338753528769
++stop,26,-0.04516080433018243,-0.0237231389834682,-0.10324386528178751,0.24489015299176306,-0.17705249443156038,0.04409828369620797,-0.00626634982491259,0.012428033270452313,-0.1466331922074411,0.34890927194089755,-0.24527101833309287,-0.00900065237462122,0.027737126292534782,-0.07229405176892702,8.20256740096968,6.463317537246088,2.6552572751875956,3.548462976755235,9.876744124354095,3.6049192401095387,0.8572786258697958,0.764754011165501,-0.25771562823549987,-0.37726388199809935,-1.0102062786673616,0.39940521195879275,-0.4143483988150349,-0.026716293601780256,0.9373994005003963,0.03513190814369639,0.005113835829872825,0.01361405544973637
++stop,27,-0.0415290661101495,-0.025998300714268088,-0.10225445960261319,0.23349800219621147,-0.16668514556158243,0.04250775185515472,-0.0026826736124147,0.010171496951778956,-0.14439482834543668,0.3273539294183626,-0.22035847521913574,-0.010568040393277673,0.018263749328029644,-0.06807270539449639,6.654542173758295,5.230603304875116,2.2564751620326944,2.7534691926715125,8.131954426503764,3.2103961557704825,1.1205349922368817,0.8500012939184216,-0.6260218386353708,-1.2446870138151884,-1.7401923594088964,0.6877653317081893,-0.18005416881789602,0.018389071646904454,0.8614431123185516,0.035072673769336475,0.005598264595379923,0.00949004851883362
++stop,28,-0.0378851189951571,-0.02704971380236332,-0.10134417209127893,0.220730485184193,-0.15485872307038398,0.04053130142552849,0.0009221034449998644,0.009115219170560247,-0.14259789924337857,0.3080739943048257,-0.20060041515878949,-0.01251224297716164,0.008631951042283561,-0.06358622037142168,5.022810335027623,3.9719482664670265,1.3241362759678685,1.6035064570051758,6.088197417522945,2.7847878174834184,1.2515787140369468,0.9045628158306367,0.010307161761702176,-0.8448252006067679,-0.8731014169220889,0.9621047795264022,-0.012741998094252143,0.008702514843821958,0.7856804624553619,0.03506480462053104,0.005625866888809294,0.0062363565614422444
++stop,29,-0.034315642262252526,-0.027078624520985774,-0.09997034318259256,0.20594536532476762,-0.14145396060224788,0.03831728234551164,0.004463112170184131,0.009059332689965413,-0.14059187192845113,0.28946057065348146,-0.18399815823090857,-0.014687038001531916,-0.0006412700063396405,-0.059050774331163736,3.629397237448894,2.864501685964638,0.527111092944046,0.6105123073382578,4.143753352974133,2.394509886866397,1.155343199825261,0.7453355191695793,0.4148816877495503,-0.8154257125940915,-0.4532922774855875,1.1635668839795366,0.15472077447560859,0.020100073554493995,0.7197794810935249,0.03507304422904148,0.005248418765279842,0.003767809946037091
++stop,30,-0.031043287065108706,-0.026443949154601798,-0.09811908356083197,0.18957557609965373,-0.12692988128911076,0.03605964169415331,0.007703317479245039,0.009663753499647022,-0.1367390079569822,0.2672566990664581,-0.16566590220421104,-0.016900689869396187,-0.00912346912549533,-0.05464465162850331,2.633737215300357,2.116260763913685,-0.015868399943736167,-0.1978872943913839,2.4238479295930904,2.1057808164501175,1.0361583398547847,0.5993406271181189,0.47318712038518806,-0.9554084760032273,-0.5871621720903758,1.3442429685064707,0.2917904803772081,0.045251474446494994,0.6613708797102373,0.03509100565045138,0.004679514949336862,0.001980867159633019
++stop,31,-0.028101782069571847,-0.02531947725386231,-0.0957713483823605,0.17210350031812297,-0.11180568638908035,0.03386659865745245,0.01061194218263997,0.010756313718952908,-0.13106502870707784,0.24194915725873778,-0.14607568726510017,-0.01904817331509559,-0.01654923128031991,-0.05053680593066169,1.8858668851680302,1.5770021086538486,-0.3933091366133444,-0.8628482868421445,0.9034804002743535,1.8823290335864524,0.8593716429250415,0.41124126198598315,0.34622095969560107,-1.2409429375078596,-1.0084493360288869,1.4755326577586056,0.41994953675186725,0.08973851076135132,0.6146088864158415,0.035126928815097304,0.003954043026327057,0.0007720684444778222
++stop,32,-0.025534466521644785,-0.023891728816602877,-0.09295711430744945,0.15411905929765202,-0.09666285259101978,0.031835487381140504,0.01314834803669989,0.012151622491296777,-0.12370523061861141,0.21424430646551854,-0.12581284937243994,-0.02103482313333836,-0.02271796263288246,-0.04682638376792214,1.3399006977803556,1.2098169123323597,-0.6688034111919232,-1.404728715604052,-0.4196716734383976,1.714926366016727,0.6573144370377243,0.21178231790627358,0.15077834570703125,-1.5224735263767213,-1.5286478108207533,1.5650080782883686,0.5216106297238431,0.13904962696908613,0.5786787528817292,0.035194608037378394,0.003133496529537333,3.6098561844953787e-05
++stop,33,-0.023389115253104897,-0.02235292343486153,-0.08987684553621646,0.1365358023431619,-0.08222631218470584,0.030052326770998884,0.015267077240113397,0.01365896265360186,-0.11503110043050582,0.18529503517477702,-0.1056632047658462,-0.022777280581088206,-0.027533885193753833,-0.04357125658046863,0.9630109628985064,0.9862795396955597,-0.8688055767559482,-1.8238638355180334,-1.5131385850192884,1.5964853999056192,0.44345521585581016,0.019864291074695454,-0.02586174863557395,-1.6898689390707968,-1.976419284919557,1.6225175061152322,0.5873706508071077,0.18216233971957232,0.5520253165954596,0.03530009194011625,0.002297857991964311,-0.00033246080700667115
++stop,34,-0.021707029015874114,-0.020887012220230962,-0.0868634774836272,0.12048664433200082,-0.06928691697508202,0.0285898732101956,0.016928176634917566,0.015096520774612123,-0.10568009370077346,0.15673003259186724,-0.08660179873500698,-0.024205203989876647,-0.031008668243813067,-0.04080057907710271,0.7311646107125445,0.8812663108431208,-0.9749187187170487,-2.0794497122091733,-2.2955855763756814,1.5157984597386607,0.2235359246808518,-0.14919604770651512,-0.1344258740911738,-1.668435976094191,-2.2056015961948434,1.657009211263441,0.6087015251902417,0.20523026156916524,0.5330369670684517,0.035430351397038096,0.0015300675069152285,-0.00043670106803809247
++stop,35,-0.020507727454806585,-0.019650903310578234,-0.08429824774393155,0.1071141554645765,-0.05856771835803037,0.027503512425138633,0.018111960504499924,0.01631021344418543,-0.09657148623552814,0.13064102353539622,-0.06975682131778796,-0.025265013364836456,-0.033253624386516294,-0.038534027452514545,0.6074468796601856,0.8241249451223294,-0.9189843760876881,-2.084628739326503,-2.6385610418350196,1.312744558129567,0.030433891883908527,-0.2937445179919496,-0.2513919779438383,-1.5881457864096253,-2.3474504395136835,1.668617593050092,0.5876179356338016,0.20843516479980706,0.520333081104301,0.03554487576064044,0.000896094520317061,-0.00037472347396364436
++stop,36,-0.019765834873778608,-0.01874679544479073,-0.08247889024839722,0.09729868245122793,-0.050592127974235256,0.026809423163902252,0.0188421870663427,0.01720076447118904,-0.08883053737980594,0.10942312640679719,-0.0563350716728012,-0.025941358912567505,-0.03446937457973833,-0.036787028966311454,0.6011022460779701,0.8208556973727211,-0.7591545802196267,-1.9413981664914874,-2.673104232727044,0.9352631502306405,-0.19751509200452186,-0.49920118127367247,-0.39097244329821423,-1.525127164451529,-2.456264998320562,1.4325675773481992,0.5363284636769915,0.19853091343819068,0.51216967044165,0.035583733818603004,0.0004309249264658337,-0.0002359275512289061
++stop,37,-0.019394721695679355,-0.018200732861543792,-0.08148878252442024,0.091395186971087,-0.04557946828401418,0.02645497208616388,0.01920329656950015,0.017743916155188628,-0.0835259221340322,0.09526028992394947,-0.04739861299867573,-0.026286513643610183,-0.034926247445087905,-0.035581201739605085,0.7247253779080935,0.9086914808251972,-0.604539158352723,-1.7884918151467297,-2.5623709259509218,0.5057456589999317,-0.5029462634999089,-0.7760323614521412,-0.48901712942157427,-1.463998473836916,-2.4367149647855837,1.0262233812475368,0.45499590022738684,0.1732265073321138,0.5068661557865075,0.03549521207048006,0.00014154497876827754,-9.696625741887363e-05
++stop,38,-0.01927564837254747,-0.017976874573125457,-0.08115908489824228,0.08907732148868885,-0.043367356537444314,0.02634595208039628,0.019312769233354257,0.01797465649958709,-0.08117497639858287,0.08909473049781329,-0.04336883123802699,-0.026393200036284717,-0.0349644063678913,-0.03496998966556054,1.037591735261814,1.1004398507851776,-0.33073048135866656,-1.3090022880278889,-1.763593115292354,0.15165715317577574,-0.9586834587992351,-1.114118139262236,-0.34984296471873993,-1.1054894926961993,-1.7072100268063775,0.5196079313711506,0.27917857168523885,0.08698626990175307,0.5031381516380052,0.03527567464674188,1.080772780415166e-05,-1.3083770148262741e-05
++stop,39,-0.019289962449909697,-0.01798174455475001,-0.0812210440831136,0.08915720865843274,-0.04310960821514128,0.026370545710678175,0.019289962449885224,0.01798174455471606,-0.08122104408228617,0.0891572086570357,-0.043109608214571285,-0.026370545710635504,-0.035,-0.035,1.6047776095707738,1.439565397667253,0.29474797782682927,-0.08030446215163839,0.3873187694323903,-0.013214120586425479,-1.623637939151323,-1.4575615327554095,0.2938218220469913,-0.07974781115408247,0.38727554662090935,-0.013214120586016415,0.04532457343773394,0.04461971019318613,0.5000037404581458,0.035,0.0,0.0
+diff --git v16/walk.h v17/walk.h
+index 3e43792..10284d3 100644
+--- v16/walk.h
++++ v17/walk.h
+@@ -15,9 +15,9 @@ enum {
+     HW_TRACK_WALK = 2,
+     HW_TRACK_RUN = 3,
+     HW_MOTIONS = 4,
+-    HW_TRACK_STEPS = 96,
++    HW_TRACK_STEPS = 86,
+     HW_TRACK_RUN_STEPS = 100,
+-    HW_WALK_TICKS = 101,
++    HW_WALK_TICKS = 110,
+     HW_RUN_TICKS = 67,
+     HW_MAX_FRAMES = HW_STAND + 2 * HW_TRANSFER + (HW_TRACK_STEPS + 1) * HW_WALK_TICKS +
+                     4 * HW_HZ + 1,

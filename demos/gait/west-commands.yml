@@ -1,0 +1,6 @@
+west-commands:
+  - file: west_gait.py
+    commands:
+      - name: gait
+        class: Gait
+        help: Build the AX650 firmware and watch the robot in MuJoCo
