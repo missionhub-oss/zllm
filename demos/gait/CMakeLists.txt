@@ -26,6 +26,12 @@ if(EXISTS "${WALK_POLICY_DIR}/vision.c")
   target_sources(app PRIVATE firmware/perception.c "${WALK_POLICY_DIR}/vision.c")
 endif()
 get_filename_component(GAIT_WORK "${WALK_REFERENCE}" DIRECTORY)
+if(EXISTS "${WALK_POLICY_DIR}/stride.c")
+  set_source_files_properties(firmware/grades.S PROPERTIES
+    OBJECT_DEPENDS "${GAIT_WORK}/grades.bin"
+    COMPILE_DEFINITIONS "WALK_GRADES=\"${GAIT_WORK}/grades.bin\"")
+  target_sources(app PRIVATE firmware/grades.S)
+endif()
 add_custom_target(run_custom
   COMMAND ${CMAKE_COMMAND} -E env "WALK_WORK=${GAIT_WORK}" "TMPDIR=${GAIT_WORK}"
     "PYTHONDONTWRITEBYTECODE=1" "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/watch.py"

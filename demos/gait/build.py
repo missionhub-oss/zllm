@@ -1,4 +1,5 @@
 import argparse
+import csv
 import ctypes as ct
 import hashlib
 import json
@@ -13,6 +14,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import mujoco as mj
+import numpy as np
 
 from simulation.robot import JOINTS, REVISION, fetch, make_scene
 from workspace import PROJECTS, check
@@ -28,7 +30,35 @@ def reference_path(mode):
     return WORK / ("reference.bin" if mode == "walk" else mode + ".bin")
 
 
-def make_references(xml, mjdir):
+def make_walk(cc, policy):
+    with (policy / "stride.csv").open(encoding="ascii", newline="") as source:
+        rows = csv.reader(source)
+        next(rows)
+        knots = []
+        stages = {"level": 25, "uphill": 25, "downhill": 25, "start": 40, "stop": 40}
+        for stage, count in stages.items():
+            for index in range(count):
+                name, number, *values = next(rows)
+                if name != stage or int(number) != index or len(values) != 32:
+                    raise ValueError(f"Expected {stage} knot {index}")
+                knots.append(values)
+        if next(rows, None) is not None:
+            raise ValueError("Unexpected rows after the stopping trajectory")
+    points = np.array(knots, dtype=np.float64)
+    if not np.isfinite(points).all():
+        raise ValueError("Nonfinite gait knot")
+    points.tofile(WORK / "knots.bin")
+    run(*cc, policy / "stride.c", "-lm", "-o", WORK / "stride")
+    run(
+        WORK / "stride",
+        WORK / "knots.bin",
+        reference_path("walk"),
+        reference_path("track_walk"),
+        WORK / "grades.bin",
+    )
+
+
+def make_references(xml, mjdir, has_stride):
     reference = reference_path("walk")
     if not hasattr(ct.CDLL(str(WORK / "control.so")), "hw_set_mode"):
         run(WORK / "preview", xml, reference, DYLD_LIBRARY_PATH=str(mjdir))
@@ -36,6 +66,8 @@ def make_references(xml, mjdir):
     paths = [reference_path(mode) for mode in MOTIONS]
 
     def generate(i):
+        if has_stride and MOTIONS[i].endswith("walk"):
+            return
         run(WORK / "preview", xml, paths[i], str(i), DYLD_LIBRARY_PATH=str(mjdir))
 
     with ThreadPoolExecutor(max_workers=4) as executor:
@@ -202,8 +234,13 @@ def build(policy, zephyr, with_qemu, native_only, reuse=False):
     )
     shared = cc + ["-shared", "-fPIC"]
     vision = [policy / "vision.c"] if (policy / "vision.c").exists() else []
-    run(*shared, policy / "control.c", *vision, "-lm", "-o", WORK / "control.so")
-    reference, paths = make_references(xml, mjdir)
+    has_stride = (policy / "stride.c").is_file()
+    grade_inputs = []
+    if has_stride:
+        make_walk(cc, policy)
+        grade_inputs = [f'-DWALK_GRADES="{WORK / "grades.bin"}"', HERE / "firmware/grades.S"]
+    run(*shared, policy / "control.c", *vision, *grade_inputs, "-lm", "-o", WORK / "control.so")
+    reference, paths = make_references(xml, mjdir, has_stride)
     run(
         *shared,
         HERE / "communication/transport.c",
@@ -231,6 +268,9 @@ def build(policy, zephyr, with_qemu, native_only, reuse=False):
     }
     if vision:
         inputs.update({name: digest(policy / name) for name in ("vision.c", "vision.h")})
+    if has_stride:
+        inputs.update({name: digest(policy / name) for name in ("stride.c", "stride.csv")})
+        inputs["grades.bin"] = digest(WORK / "grades.bin")
     inputs.update({path.name: digest(path) for path in paths})
     policy_id = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
     lib = ct.CDLL(str(WORK / "control.so"))
@@ -268,7 +308,7 @@ def build(policy, zephyr, with_qemu, native_only, reuse=False):
                     *HERE.glob("communication/*.[ch]"),
                     *HERE.glob("firmware/*.[ch]"),
                     *HERE.glob("electrical/*.[ch]"),
-                    HERE / "firmware/reference.S",
+                    *HERE.glob("firmware/*.S"),
                     HERE / "prj.conf",
                     HERE / "CMakeLists.txt",
                     HERE / "west.yml",

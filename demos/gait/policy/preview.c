@@ -10,12 +10,7 @@ enum { NQ = 29, NV = 28 };
 static struct hw_schedule timing;
 static int last;
 static const double dt = 1.0 / HW_HZ;
-static const double stride = 0.192;
-static const double half_width = 0.057;
-static const double cop_y_amp = 0.050;
-static const double foot_half_len = 0.11;
 static const double pi = 3.141592653589793;
-static const double deg2rad = 3.141592653589793 / 180.0;
 
 struct pose {
     double q[NQ];
@@ -39,22 +34,6 @@ static double smooth(double u)
     return u * u * u * (10 + u * (6 * u - 15));
 }
 
-static void place_rocker(double x_flat, double pitch, double out_xz[2])
-{
-    if (pitch < 0.0) {
-        double x_heel = x_flat - foot_half_len;
-        out_xz[0] = x_heel + foot_half_len * cos(pitch);
-        out_xz[1] = foot_half_len * sin(-pitch);
-    } else if (pitch > 0.0) {
-        double x_toe = x_flat + foot_half_len;
-        out_xz[0] = x_toe - foot_half_len * cos(pitch);
-        out_xz[1] = foot_half_len * sin(pitch);
-    } else {
-        out_xz[0] = x_flat;
-        out_xz[1] = 0.0;
-    }
-}
-
 static void ankle_from_sole(double sx, double sz, double th, double out_axz[2])
 {
     double c = cos(th), s = sin(th);
@@ -75,148 +54,6 @@ static double min_ankle_z(double th, double rounding)
     double z_heel = 0.074 * s - 0.100 * c;
     double z_toe = -0.146 * s - 0.100 * c;
     return 0.5 * (hypot(z_heel - z_toe, rounding) - z_heel - z_toe);
-}
-
-static void targets(int i)
-{
-    struct pose *p = path + i;
-    struct hw_reference *ref = reference + i;
-    double t = (i - HW_STAND - HW_TRANSFER) / (double)timing.ticks;
-    int k = (int)clip(floor(t), 0, timing.steps);
-    double phase = clip(t - k, 0, 1);
-    int stance = k % 2;
-    int sw = 1 - stance;
-    double envelope = smooth(t + 1) * smooth(timing.steps + 2 - t);
-    double walk_env = smooth((t + 0.7) / 0.7) * smooth((timing.steps + 1.7 - t) / 0.7);
-    const double ds = 0.040;
-    double u = clip((phase - ds) / (1.0 - 2.0 * ds), 0, 1);
-    double before = k ? (k - 1) * stride : 0;
-    double after = k < timing.steps ? (k + 1) * stride : k * stride;
-
-    /* Extend weight transfer beyond the geometric contact crossover. */
-    const double transfer = 0.092;
-    double left = smooth(0.5 + phase / (2 * transfer)) * smooth(0.5 + (1 - phase) / (2 * transfer));
-    if (k == 0 && phase < transfer) {
-        left = 0.5 + 0.5 * smooth((t + 0.6) / (0.6 + transfer));
-    }
-    if (k == timing.steps && phase > 1 - transfer) {
-        left = 0.5 + 0.5 * smooth((timing.steps + 1.6 - t) / (0.6 + transfer));
-    }
-    p->load = stance ? 1 - left : left;
-
-    /* Carry a finite angular velocity through toe off. */
-    const double hs_angle = -5.0 * deg2rad;
-    const double to_angle = 10.0 * deg2rad;
-    const double hs_tail = ds + 0.08;
-    const double hs_span = ds + hs_tail;
-    const double to_start = 0.725;
-    const double to_span = (1.0 - to_start) + ds;
-    const double liftoff = 0.83;
-    const double gain = to_angle / smooth(liftoff);
-
-    double st_pitch = 0.0;
-    if (k > 0 && phase < hs_tail) {
-        st_pitch = hs_angle * (1.0 - smooth((ds + phase) / hs_span));
-    } else if (k < timing.steps && phase > to_start) {
-        st_pitch = gain * smooth(liftoff * (phase - to_start) / to_span);
-    }
-
-    double st_xz[2];
-    place_rocker(k * stride + 0.036, st_pitch, st_xz);
-
-    double sw_pitch = 0.0;
-    double sw_xz[2] = {before + 0.036, 0.0};
-    if (t < 0.0) {
-        place_rocker(before + 0.036, 0.0, sw_xz);
-    } else if (t > timing.steps + 1.0) {
-        place_rocker(after + 0.036, 0.0, sw_xz);
-    } else if (phase <= ds) {
-        if (k > 0) {
-            sw_pitch = gain * smooth(liftoff * ((1.0 - to_start) + phase) / to_span);
-            place_rocker(before + 0.036, sw_pitch, sw_xz);
-        } else {
-            place_rocker(before + 0.036, 0.0, sw_xz);
-        }
-    } else if (phase >= 1.0 - ds) {
-        if (k < timing.steps) {
-            sw_pitch = hs_angle * (1.0 - smooth((phase - (1.0 - ds)) / hs_span));
-            place_rocker(after + 0.036, sw_pitch, sw_xz);
-        } else {
-            place_rocker(after + 0.036, 0.0, sw_xz);
-        }
-    } else {
-        double th0 = (k > 0) ? to_angle : 0.0;
-        double th1 = (k < timing.steps) ? hs_angle : 0.0;
-        double s0[2], s1[2], a0[2], a1[2];
-        place_rocker(before + 0.036, th0, s0);
-        place_rocker(after + 0.036, th1, s1);
-        ankle_from_sole(s0[0], s0[1], th0, a0);
-        ankle_from_sole(s1[0], s1[1], th1, a1);
-
-        double full = k > 0 && k < timing.steps ? 1.0 : 0.32;
-        double v = 1.0 - u;
-        double slope = k > 0 ? gain * 30 * pow(liftoff, 3) * pow(1 - liftoff, 2) *
-                                  (1 - 2 * ds) / to_span : 0;
-        double tangent = slope * u * v * v * v;
-        double early = u * u * pow(v, 7) / (pow(2.0 / 9, 2) * pow(7.0 / 9, 7));
-        double middle = pow(4 * u * v, 3);
-        sw_pitch = th0 + (th1 - th0) * smooth(u * (1.5 - 0.5 * u)) + tangent +
-                   full * deg2rad * (20 * early - 3 * middle);
-
-        /* Accelerate the ankle over the second half so the knee extends before landing. */
-        double ux = u + (-0.18 + (0.22 + 0.18) * u) * u * (1 - u);
-        double ax = a0[0] + (a1[0] - a0[0]) * smooth(ux) + a0[1] * tangent;
-        double arch = pow(sin(pi * u), 2);
-        ax -= arch * full * 0.004 * (1 - u);
-        double az = min_ankle_z(sw_pitch, 0.015 * arch) + 0.022 * pow(arch, 0.65);
-        sole_from_ankle(ax, az, sw_pitch, sw_xz);
-    }
-
-    p->foot[stance][0] = st_xz[0];
-    p->foot[stance][2] = st_xz[1];
-    p->foot_pitch[stance] = st_pitch;
-    p->foot[sw][0] = sw_xz[0];
-    p->foot[sw][2] = sw_xz[1];
-    p->foot_pitch[sw] = sw_pitch;
-    p->foot[0][1] = half_width;
-    p->foot[1][1] = -half_width;
-
-    /* Forward CoP progression along stance foot for natural late-stance hip extension. */
-    double cop_st = k * stride + 0.010 + (-0.010 + 0.053 * smooth(phase)) * walk_env;
-    double cop_sw = phase < 0.5 ? (before + 0.010 + (0.053 - 0.010) * walk_env)
-                                : (after + 0.010 - 0.010 * walk_env);
-    p->cop[0] = left * cop_st + (1.0 - left) * cop_sw;
-    p->cop[1] = (2.0 * p->load - 1.0) * cop_y_amp;
-
-    /* Allow the pelvis to rise during single support without locking the knees. */
-    double z_stand = 0.4096;
-    double s_ph = sin(pi * phase);
-    double s2 = s_ph * s_ph;
-    double z_walk = 0.400 + (0.410 - 0.400) * (s2 * (2.0 - s2));
-    p->q[2] = z_stand + (z_walk - z_stand) * walk_env;
-
-    double pitch = 0.035;
-    p->q[3] = cos(0.5 * pitch);
-    p->q[4] = 0.0;
-    p->q[5] = sin(0.5 * pitch);
-    p->q[6] = 0.0;
-
-    ref->left_load = (float)p->load;
-    ref->pitch = (float)pitch;
-    ref->roll = 0.0f;
-    ref->yaw = 0.0f;
-
-    for (int side = 0; side < 2; ++side) {
-        double sign = side ? -1 : 1;
-        double *arm = p->q + 7 + 5 * side;
-        double *leg = p->q + 17 + 6 * side;
-        arm[0] = sign * 0.035 + 0.205 * cos(pi * t) * envelope;
-        arm[1] = -sign * 0.155;
-        arm[3] = sign * 0.29;
-        leg[2] = -0.15;
-        leg[3] = 0.30;
-        leg[4] = -0.17;
-    }
 }
 
 /* Overlapping swings leave time for both feet to clear the ground. */
@@ -418,7 +255,7 @@ static void inverse_dynamics(const mjModel *m, mjData *d, int i)
     }
 }
 
-/* Invert the linear pendulum operator for an entire finite walk, including stops. */
+/* Invert the linear pendulum operator over the full motion, including stops. */
 static void correct_pelvis(int axis_index)
 {
     double diagonal[HW_MAX_FRAMES], delta[HW_MAX_FRAMES];
@@ -441,7 +278,7 @@ static void correct_pelvis(int axis_index)
     }
 }
 
-/* Cap walking pelvis height along the straight-leg compass arc while keeping standing straight. */
+/* Limit pelvis height to the reach of the extended leg. */
 static void adjust_pelvis_z(const double z_nominal[HW_MAX_FRAMES])
 {
     const double eps = 0.00048;
@@ -496,7 +333,10 @@ int main(int argc, char **argv)
         return 2;
     }
     int mode = argv[3][0] - '0';
-    int running = mode == HW_RUN || mode == HW_TRACK_RUN;
+    if (mode != HW_RUN && mode != HW_TRACK_RUN) {
+        fprintf(stderr, "Use stride for the walking modes\n");
+        return 2;
+    }
     timing = hw_schedule(mode);
     last = (int)timing.frames - 1;
     char error[1024];
@@ -517,11 +357,7 @@ int main(int argc, char **argv)
     }
     static double z_nominal[HW_MAX_FRAMES];
     for (int i = 0; i <= last; ++i) {
-        if (running) {
-            running_targets(i);
-        } else {
-            targets(i);
-        }
+        running_targets(i);
         z_nominal[i] = path[i].q[2];
         path[i].error[1] = path[i].cop[1];
         path[i].error[0] = path[i].cop[0] / 0.65;
@@ -529,7 +365,7 @@ int main(int argc, char **argv)
     correct_pelvis(0);
     correct_pelvis(1);
     adjust_pelvis_z(z_nominal);
-    int passes = running ? 9 : 16;
+    const int passes = 9;
     for (int pass = 0; pass < passes; ++pass) {
         double ik = 0, zmp = 0;
         int bad = 0;

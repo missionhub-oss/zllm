@@ -15,9 +15,9 @@ enum {
     HW_TRACK_WALK = 2,
     HW_TRACK_RUN = 3,
     HW_MOTIONS = 4,
-    HW_TRACK_STEPS = 96,
+    HW_TRACK_STEPS = 86,
     HW_TRACK_RUN_STEPS = 100,
-    HW_WALK_TICKS = 101,
+    HW_WALK_TICKS = 110,
     HW_RUN_TICKS = 67,
     HW_MAX_FRAMES = HW_STAND + 2 * HW_TRANSFER + (HW_TRACK_STEPS + 1) * HW_WALK_TICKS +
                     4 * HW_HZ + 1,

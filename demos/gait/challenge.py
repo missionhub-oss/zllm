@@ -24,8 +24,9 @@ def identity(binary):
     for kind, key in (("patch", "qemu_patch"), ("camera_patch", "camera_patch")):
         if build[key] != digest(HERE / CONFIG["qemu"][kind]):
             raise ValueError("Rebuild QEMU for the current peripheral patches")
-    for name in ("vision.c", "vision.h", "preview.c", "walk.h", "control.c", "servo.c"):
-        if digest(HERE / "policy" / name) != build["sources"][name]:
+    for name, expected in build["sources"].items():
+        path = WORK / name if name.endswith(".bin") else HERE / "policy" / name
+        if digest(path) != expected:
             raise ValueError(f"Rebuild the modified policy file {name}")
     for name, fingerprint in build["firmware_sources"].items():
         if digest(HERE / name) != fingerprint:
