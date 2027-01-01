@@ -3,7 +3,8 @@ from dataclasses import dataclass
 from itertools import pairwise
 from xml.etree import ElementTree as ET
 
-from simulation.track import Track
+from simulation.route import ROUTES, Route
+from simulation.track import Track, contact
 
 KINDS = ("flat", "uphill", "downhill", "hill", "valley")
 
@@ -123,12 +124,69 @@ class Terrain:
 FLAT = Terrain()
 
 
+@dataclass(frozen=True)
+class Hurdle:
+    kind: str = "hurdle"
+    center: float = 0.197
+    height: float = 0.045
+    depth: float = 0.024
+    points = ((-2.0, 0.0), (4.0, 0.0))
+    names = ("floor",)
+
+    @classmethod
+    def draw(cls, rng):
+        return cls(
+            center=float(rng.uniform(0.187, 0.213)),
+            height=float(rng.uniform(0.032, 0.054)),
+            depth=float(rng.uniform(0.018, 0.030)),
+        )
+
+    def __post_init__(self):
+        if self.kind != "hurdle" or not (
+            0.17 < self.center < 0.24 and 0 < self.height < 0.12 and 0 < self.depth < 0.08
+        ):
+            raise ValueError("Hurdle dimensions are outside the test fixture")
+
+    def index(self, name):
+        return 0 if name in ("floor", "floor_hurdle") else None
+
+    def add_ground(self, world, *, visual=False):
+        ground = FLAT.add_ground(world, visual=visual)
+        self.add_beam(world, visual)
+        return ground
+
+    def add_beam(self, world, visual):
+        ET.SubElement(
+            world,
+            "geom",
+            name="floor_hurdle",
+            type="box",
+            pos=f"{self.center} 0 {self.height / 2}",
+            size=f"{self.depth / 2} .45 {self.height / 2}",
+            rgba=".9 .29 .05 1",
+            **contact(0.8, 3),
+        )
+        if visual:
+            for i in range(7):
+                ET.SubElement(
+                    world,
+                    "geom",
+                    name=f"paint_beam_{i}",
+                    type="box",
+                    pos=f"{self.center} {(i - 3) * 0.13} {self.height / 2}",
+                    size=f"{self.depth / 2 + 0.0002} .027 {self.height / 2 + 0.0002}",
+                    rgba=".96 .85 .56 1",
+                    contype="0",
+                    conaffinity="0",
+                )
+
+
 def add_arguments(parser, *, batch=False, paired=False):
-    kinds = (*KINDS, "track", "trail", "field")
+    kinds = (*KINDS, "track", "trail", "field", *ROUTES)
     if batch:
         kinds += ("mixed",)
-    gaits = ("walk", "run", "both") if paired else ("walk", "run")
-    parser.add_argument("--gait", choices=gaits, default="walk")
+    gaits = ("walk", "run", "auto", "jump", "step", "roll", "circuit")
+    parser.add_argument("--gait", choices=(*gaits, "both") if paired else gaits)
     parser.add_argument("--tx-phase-us", choices=(0, 250), type=int)
     parser.add_argument("--terrain", choices=kinds, default="flat")
     parser.add_argument("--slope-deg", type=float)
@@ -138,6 +196,26 @@ def add_arguments(parser, *, batch=False, paired=False):
 
 
 def from_args(args):
+    if args.gait is None:
+        args.gait = "auto" if args.terrain in ROUTES else "walk"
+    if args.gait == "step":
+        if args.terrain != "flat" or args.slope_deg is not None or args.start_m is not None:
+            raise ValueError("Choose a level floor for the hurdle")
+        return Hurdle()
+    if args.gait in ("auto", "circuit") and args.terrain == "flat":
+        args.terrain = "journey"
+    if args.gait in ("jump", "roll") and args.terrain != "flat":
+        raise ValueError("Choose a level surface for this motion")
+    if args.terrain in ROUTES:
+        if (
+            args.gait not in ("auto", "circuit")
+            or args.slope_deg is not None
+            or args.start_m is not None
+        ):
+            raise ValueError("Use automatic locomotion on a route with its generated grades")
+        return Route(args.terrain, 0, circuit=args.gait == "circuit")
+    if args.gait in ("auto", "circuit"):
+        raise ValueError("Choose an indoor, outdoor, mountain or journey route")
     if args.terrain in ("trail", "field"):
         if args.slope_deg is not None or args.start_m is not None:
             raise ValueError("The trail selects slope and obstacle locations from its seed")
@@ -170,6 +248,10 @@ def mixed_course(seed):
 
 
 def load_course(data):
+    if data["kind"] == "hurdle":
+        return Hurdle(**data)
+    if data["kind"] == "route":
+        return Route(**data)
     if data["kind"] == "track":
         return Track(**{"start_m": 11.15, **data})
     return Terrain(**data)

@@ -11,7 +11,7 @@ from xml.etree import ElementTree as ET
 
 import mujoco as mj
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont
 from scipy.ndimage import gaussian_filter1d
 from scipy.spatial.transform import Rotation
 
@@ -25,7 +25,11 @@ def track(model):
     parts = []
     for g in range(model.ngeom):
         geom = model.geom(g)
-        if not geom.name.startswith(("floor_", "trim_", "surround", "paint_", "head_")):
+        if model.geom_group[g] == 1:
+            continue
+        if not geom.name.startswith(
+            ("floor_", "trim_", "surround", "paint_", "head_", "decor_")
+        ):
             continue
         material = int(model.geom_matid[g])
         parts.append(
@@ -65,6 +69,8 @@ def recording(directory):
             raise ValueError(f"Recording mismatch in {name}")
     with np.load(directory / "trace.npz") as archive:
         trace = {key: archive[key] for key in ("time", "qpos", "ground_z") if key in archive}
+        if "navigation" in archive:
+            trace["navigation"] = archive["navigation"]
         if result.get("camera", "off") != "off":
             if digest(directory / "camera.npz") != result["evidence"]["camera.npz"]:
                 raise ValueError("Camera archive differs from the run")
@@ -120,6 +126,31 @@ def camera_panel(trace, t, w, h):
         for col in (x + width * 3 // 8, x + width * 9 // 16):
             rgb[row - 1 : row + border + 1, col - 1 : col + width // 16 + 1] = (14, 78, 70)
             rgb[row : row + border, col : col + width // 16] = (42, 249, 200)
+    if "navigation" in trace:
+        i = max(0, np.searchsorted(trace["sample_ns"], round(t * 1e9), side="right") - 1)
+        mode, _, stage = trace["navigation"][i, 3:6]
+        if stage == 4:
+            text = {5: "JUMP", 6: "STEP OVER", 7: "BACK ROLL"}[mode]
+            if mode == 6:
+                row = trace["navigation"][i]
+                if row[6] == 6:
+                    text = "HOLD"
+                elif row[8] < 500:
+                    text = "SCANNING"
+                elif len(row) > 10:
+                    text = f"STEP OVER   {row[10]} mm"
+        else:
+            text = ("RUN" if mode else "WALK", "BRAKE", "TRANSFER", "FINISH")[stage]
+        accent = (255, 184, 89) if stage else ((102, 205, 255) if mode else (95, 236, 195))
+        strip_h = max(20, h // 20)
+        strip = Image.new("RGB", (rgb.shape[1], strip_h), (22, 34, 42))
+        draw = ImageDraw.Draw(strip)
+        font = ImageFont.load_default(size=round(strip_h * 0.55))
+        draw.ellipse(
+            (strip_h * 0.4, strip_h * 0.34, strip_h * 0.72, strip_h * 0.66), fill=accent
+        )
+        draw.text((strip_h, strip_h / 2), text, anchor="lm", font=font, fill=(241, 248, 251))
+        rgb = np.concatenate((rgb, np.asarray(strip)))
     return margin - edge, rgb
 
 
@@ -209,8 +240,14 @@ def pose_at(model, data, velocity, times, qpos, t):
     return lower
 
 
-def follow_positions(qpos, ground):
-    return gaussian_filter1d(np.column_stack((qpos[:, :2], ground)), 25, axis=0, mode="nearest")
+def follow_positions(qpos, ground, navigation=None):
+    points = np.column_stack((qpos[:, :2], ground))
+    if navigation is not None:
+        # Leave space for the legs to pass below the camera inset.
+        back = np.where(navigation[:, 3] == 7, navigation[:, 8], 0)
+        phase = np.minimum(back / 250.0, 1.0)
+        points[:, 0] -= 0.25 * phase * phase * (3 - 2 * phase)
+    return gaussian_filter1d(points, 25, axis=0, mode="nearest")
 
 
 def samples(model, trace, fps):
@@ -221,7 +258,7 @@ def samples(model, trace, fps):
     velocity = np.empty(model.nv)
     frames = np.arange(0, times[-1], 1 / fps)
     ground = trace.get("ground_z", np.zeros(len(times)))
-    follow = follow_positions(qpos, ground)
+    follow = follow_positions(qpos, ground, trace.get("navigation"))
     for t in frames:
         lower = pose_at(model, data, velocity, times, qpos, t)
         yield data, follow[lower]
@@ -238,8 +275,11 @@ def setup_shot(model, width, height, azimuth=None):
     model.light_diffuse[:] *= 0.88
     camera = mj.MjvCamera()
     pieces = track(model)
-    ramps = any(part["name"].startswith("floor_") for part in pieces)
+    ramps = any(
+        part["name"].startswith("floor_") and part["name"] != "floor_hurdle" for part in pieces
+    )
     long_track = any(part["name"] == "floor_start_0" for part in pieces)
+    route = any(part["name"].startswith("decor_") for part in pieces)
     if long_track:
         model.vis.map.znear = 0.001
         model.vis.map.zfar = 4
@@ -248,20 +288,30 @@ def setup_shot(model, width, height, azimuth=None):
         model.vis.map.shadowscale = 0.12
     if azimuth is None:
         azimuth = 110 if model.nq > 29 else (96 if ramps else 111)
+        if route:
+            azimuth = 106
     camera.distance, camera.elevation, camera.azimuth = 2.10, -5, azimuth
     opt = mj.MjvOption()
     opt.geomgroup[3:] = 0
+    if route:
+        opt.geomgroup[1] = 0
     opt.sitegroup[:] = 0
-    return camera, opt, ramps, long_track, azimuth
+    return camera, opt, ramps, long_track, azimuth, route
 
 
 def aim_shot(model, data, shot, t, duration, position):
-    camera, _, ramps, long_track, azimuth = shot
+    camera, _, ramps, long_track, azimuth, route = shot
     camera.lookat[:] = position + [0, 0, 0.35]
     if ramps:
         wide = np.clip(max(2.2 - t, t - duration + 3.4) / 1.7, 0, 1)
         wide = wide * wide * (3 - 2 * wide)
-        if long_track:
+        if route:
+            camera.distance = 2.73 + 1.9 * wide
+            camera.azimuth = azimuth + 15 * wide
+            camera.elevation = -12 - 6 * wide
+            center = position + [0.62, 0, 0.33]
+            camera.lookat[0] += 0.16
+        elif long_track:
             side = np.clip((position[0] - 10.6) / 1.2, 0, 1)
             side = side * side * (3 - 2 * side)
             near_angle = azimuth + (92 - azimuth) * side
@@ -397,12 +447,18 @@ def web_page(model, recordings, path, fps):
             rotations = Rotation.from_matrix(data.geom_xmat[parts].reshape(-1, 3, 3)).as_quat()
             motion.append(np.column_stack((data.geom_xpos[parts], rotations)))
             follow.append(position)
+        changes = []
+        if "navigation" in trace:
+            active = trace["navigation"][:, 3]
+            for i in np.r_[0, np.flatnonzero(np.diff(active)) + 1]:
+                changes.append([float(trace["time"][i - 1]) if i else 0.0, int(active[i])])
         payload["trials"].append(
             {
                 "frames": len(motion),
                 "motion": packed(motion, "<f4"),
                 "follow": packed(follow, "<f4"),
                 "metadata": trace["metadata"],
+                "changes": changes,
                 "video": fallback_video(model, trace, film, fps),
                 "sensor": embedded_camera(trace),
             }

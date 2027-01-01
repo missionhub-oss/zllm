@@ -26,7 +26,12 @@ static struct gait_request request;
 
 #ifdef HW_VISION_API
 BUILD_ASSERT(offsetof(struct hw_mailbox, camera) == 432);
+#ifdef HW_AUTO_API
+BUILD_ASSERT(offsetof(struct hw_mailbox, navigation) == 520);
+BUILD_ASSERT(sizeof(struct hw_motion_log) == 44);
+#else
 BUILD_ASSERT(sizeof(struct camera_log) == 80);
+#endif
 #endif
 
 static int walk_start(const struct shell *sh, size_t argc, char **argv)
@@ -98,7 +103,11 @@ static int control_loop(void)
     link_io->frames = frames;
 #ifdef HW_VISION_API
     if (app.camera != CAMERA_OFF) {
-        int ret = perception_start();
+        int survey = 0;
+#ifdef HW_AUTO_API
+        survey = app.state.nav.enabled;
+#endif
+        int ret = perception_start(survey);
         if (ret) {
             printk("Camera startup failed %d\n", ret);
             hw_publish(&link_io->status, HW_ERROR);
@@ -135,6 +144,11 @@ static int control_loop(void)
         }
         log.control_cpu = arch_curr_cpu()->id;
 #endif
+#ifdef HW_AUTO_API
+        if (app.state.nav.enabled && app.camera == CAMERA_ASSIST) {
+            hw_set_corridor(&app.state, log.width_mm, log.bearing_mrad);
+        }
+#endif
         gait_step(&app, &input, view, &output);
         hw_commands(&output, commands);
         if (ax650x_gateway_write(gateway, commands, HW_PACKETS)) {
@@ -147,6 +161,9 @@ static int control_loop(void)
         log.steer_mrad = (int32_t)roundf(app.state.steer * 1000.0f);
         log.lift_um = (int32_t)roundf(app.state.clearance * 1000000.0f);
         link_io->camera = log;
+#endif
+#ifdef HW_AUTO_API
+        hw_motion_report(&app.state, &link_io->navigation);
 #endif
         link_io->start_cycles = start;
         link_io->end_cycles = end;

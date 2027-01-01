@@ -26,6 +26,62 @@ west build -d firmware -t run
 
 修改控制器、板卡配置或协议后运行 `west gait`。输入指纹没有变化时会复用固件。`west build -d firmware -t run` 使用已经准备好的构建目录。窗口读取当前仿真的姿态和摄像头记录，跟拍平滑需要约 0.4 秒显示缓冲。图像处理和控制反馈不经过这个窗口。
 
+## 在一条路上跨栏、走跑、跳跃和后滚翻
+
+在完成上面的初始化后，从 `.walk-work` 运行。第一条命令会打开双视角窗口。按空格只能暂停显示，不能给机器人下达动作指令。
+
+```sh
+west gait --gait circuit --terrain journey --seed 104 --camera-hz 25
+west gait --terrain indoor --seed 131 --camera-hz 25
+west gait --terrain outdoor --seed 151 --camera-hz 25
+west gait --terrain mountain --seed 145 --camera-hz 25
+west gait --gait step --seed 104
+west gait --gait jump --seed 104
+west gait --gait roll --seed 104
+```
+
+这四种环境都可以配合 `--gait auto` 或 `--gait circuit`。只指定环境时默认自动走跑。每条路线沿前方延伸 32 米，终点后保留减速和动作空间。控制器可以在直路内修正方向。当前场景不测试岔路选择、急转弯、楼梯和攀爬。
+
+| 参数 | 地形与可见环境 |
+| --- | --- |
+| `indoor` | 木地板走廊、中庭、橡胶坡道和门槛 |
+| `outdoor` | 园路、沥青路面、桥坡和起伏路段 |
+| `mountain` | 林道、开阔路面、山脊或山谷、碎石和低矮横木 |
+| `journey` | 走廊或林道出发，经过开阔路段与山路，进入室内 |
+
+每条路包含 11 段。种子决定起点偏移、朝向、段长、路宽、摩擦、光照和坡度。室内坡度在 2.3° 到 4.3° 之间，桥坡在 3.5° 到 5.7° 之间，山路在 4.8° 到 8.4° 之间。开阔路段还会插入湿滑地面、石板或橡胶地面。路面、门槛、横杆和路上的石块参与碰撞，远山、树木和墙面装饰只影响画面。需要能下陷的泥地与能滚动的石子时使用下文的 `field`。
+
+`circuit` 使用同一块主板和同一个 MuJoCo 实例连续运行约 107.4 秒。起点的测距扫描决定是否允许跨栏。中间由相机、IMU 和测距信息决定走跑切换。终点区域按预定时序发起原地跳跃和后滚翻，起身前检查关节与惯性读数。电机温度、供电、机械状态和传感器历史贯穿全程。控制器没有读取路线编号、随机种子、世界坐标或碰撞真值。
+
+横杆位于起步时髋部前方 18.7 至 21.3 厘米，高 3.2 至 5.4 厘米，厚 1.8 至 3.0 厘米。机器人已朝向横杆。跨栏动作要求双脚先后越过，跳跃另测双脚同时离地。现有程序尚不能在任意位置发现高障碍后自行选择助跑、跳远或绕行。
+
+### 各动作的通过标准
+
+| 任务 | 必须满足的条件 |
+| --- | --- |
+| `route` | 起步站稳，经过全部 11 段并在 72 秒内前进 32 米。至少走跑切换两次，步行距离不低于 2 米，两脚各至少 4 次步行触地和 4 次腾空后交替落地。跑动均速至少 0.56 米每秒且快于步行 |
+| `step` | 测距误差不超过 10 毫米，两只脚与横杆重叠期间的最低点都高于杆顶，全程没有接触横杆。完成后两脚都在杆后方且稳定着地 |
+| `jump` | 双脚连续腾空至少 120 毫秒，较低一只脚离地至少 5 厘米，髋部升高至少 1.5 厘米，落地后水平位移小于 20 厘米 |
+| `roll` | 躯干和手臂参与支撑，头部全程不接触地面。绕横轴后滚一圈，结束角度误差小于 8°，双脚支撑站稳 |
+| `circuit` | 上述四项全部通过，过程连续且记录完整 |
+
+终点要连续站稳 3 秒，基座速度不超过 0.05 米每秒。常规行走的倾倒判定保持有效。后滚翻只在该动作开始后的第 2 到第 7 秒允许身体倒置。接触以 2 kHz 记录，关节控制和姿态以 250 Hz 记录。完整条件在 [evaluate.py](evaluate.py)。`roll_completed` 记录完成翻滚及起身的情况，`head_clear` 单独记录头部是否避开地面。头部峰值法向力与冲量由仿真接触求解器计算，不代表真实外壳的耐冲击能力。没有真机或材料损伤试验。
+
+### 冻结固件后随机测试
+
+从初始化后的 `.walk-work` 运行。每次使用新的输出目录。执行前会写入 Git 提交、构建摘要、控制器与环境摘要，然后生成全部试题。每项 10 次，各自要求至少 9 次成功。两组路线各有 2 条室内、2 条室外、3 条山路和 3 条混合路线。五组各用不同种子。每次重启 QEMU，独立复算 C 控制、相机像素、电机和物理过程。超时、错过发送窗口、DMA 错误和第 99 百分位相机延迟超过 24 毫秒都记为失败。保留全部失败，不补测。
+
+```sh
+export WALK_WORK="$PWD" TMPDIR="$PWD" PYTHONDONTWRITEBYTECODE=1
+./venv/bin/west gait --build-only
+./venv/bin/python gait/generalize.py --jobs 4 --out runs/generalization
+./venv/bin/python gait/generalize.py --jobs 4 --draw runs/generalization/draw.json --out runs/replay
+./venv/bin/python gait/test_terrain.py
+./venv/bin/python gait/test_survey.py
+```
+
+只复测一个项目时可以加 `--tasks circuit`。复用 `--draw` 时要选择与原抽题文件相同的项目。进程数只影响并行运行的独立仿真实例数量。每个实例使用 QEMU 的 `icount` 虚拟时间和 25 Hz 头部相机。每次的 `config.json`、`result.json`、`trace.npz`、`camera.npz`、`samples.npz`、`scene.xml`、`zephyr.tlg` 和 `uart.log` 可供审计。原来的 16 米乱序道路和人体曲线评测继续使用 `challenge.py`，成绩分开报告。
+
 ## 从核心算法开始
 
 [算法入口与调用顺序](policy/README.md) 说明各阶段如何使用传感器读数。控制算法不依赖 Zephyr 类型或外设寄存器。
@@ -33,6 +89,8 @@ west build -d firmware -t run
 | 工作内容 | 代码 |
 | --- | --- |
 | 运动控制与视觉识别 | [control.c](policy/control.c)、[vision.c](policy/vision.c) |
+| 走跑切换、跨栏扫描与连续动作 | [navigation.c](policy/navigation.c) |
+| 跳跃、后滚翻与跨栏轨迹 | [actions.c](policy/actions.c)、[hurdle.csv](policy/hurdle.csv)、[求解程序](design/hurdle.py) |
 | 步行和跑步参考轨迹 | [stride.c](policy/stride.c)、[preview.c](policy/preview.c) |
 | 关节伺服 | [servo.c](policy/servo.c) |
 | 步行关键点与离线求解 | [stride.csv](policy/stride.csv)、[求解说明](design/README.md) |

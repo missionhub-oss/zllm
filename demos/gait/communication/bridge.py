@@ -21,6 +21,21 @@ CAMERA_PORT = 0x102000
 CAMERA_DMA = 0x200000
 CAMERA_SLOT = 0x10000
 CAMERA_REPORT = 432
+NAVIGATION_REPORT = 520
+NAVIGATION_FIELDS = (
+    "width_mm",
+    "filtered_mm",
+    "grade_mrad",
+    "motion",
+    "requested_run",
+    "stage",
+    "reason",
+    "switches",
+    "reference_sample",
+    "bearing_mrad",
+    "obstacle_mm",
+)
+MOTION_LOG_MODES = ("auto", "circuit", "jump", "roll", "step")
 TRACE_OFFSET = 4096
 HEADER = struct.Struct("<6I2Q65s")
 PERIOD_NS = 4_000_000
@@ -41,6 +56,18 @@ class Native:
         self.library.hw_control.restype = None
         self.library.hw_state_size.restype = ct.c_size_t
         self.state = ct.create_string_buffer(self.library.hw_state_size())
+        self.automatic = mode in ("auto", "circuit")
+        self.motion_log = mode in MOTION_LOG_MODES
+        self.width_mm = 0
+        self.bearing_mrad = 0
+        if self.automatic:
+            self.library.hw_set_corridor.argtypes = [ct.c_void_p, ct.c_int32, ct.c_int32]
+            self.library.hw_set_corridor.restype = None
+            self.library.hw_corridor.argtypes = [ct.c_void_p] * 3
+            self.library.hw_corridor.restype = ct.c_int32
+        if self.motion_log:
+            self.library.hw_motion_report.argtypes = [ct.c_void_p, ct.c_void_p]
+            self.library.hw_motion_report.restype = None
         self.compass = hasattr(self.library, "hw_use_compass") and bool(
             self.library.hw_use_compass(MOTIONS.index(mode))
         )
@@ -66,6 +93,15 @@ class Native:
             raise ValueError("Expected one complete device observation")
         self.view[:2] = sequence, captured_us
         self.library.hw_see(pixels.ctypes.data, sample.ctypes.data, self.view.ctypes.data)
+        if self.automatic:
+            bearing = ct.c_int32()
+            self.width_mm = self.library.hw_corridor(
+                pixels.ctypes.data, sample.ctypes.data, ct.byref(bearing)
+            )
+            self.bearing_mrad = bearing.value
+
+    def navigation_report(self, row):
+        self.library.hw_motion_report(self.state, row.ctypes.data)
 
     def exchange(self, index, report, tx, obs):
         if not hasattr(self, "frames"):
@@ -94,6 +130,8 @@ class Native:
     def apply(self, obs, out):
         if self.camera == "assist":
             self.library.hw_set_view(self.state, self.view.ctypes.data)
+            if self.automatic:
+                self.library.hw_set_corridor(self.state, self.width_mm, self.bearing_mrad)
         self.library.hw_control(
             self.state, self.reference.ctypes.data, obs.ctypes.data, out.ctypes.data
         )
@@ -120,6 +158,8 @@ class Board:
         self.io.hw_receive.argtypes = common + [ct.c_void_p]
         tmp = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=work)))
         self.run = run
+        self.automatic = mode in ("auto", "circuit")
+        self.motion_log = mode in MOTION_LOG_MODES
         self.engine = engine
         self.clocks = {"source": "QEMU_CLOCK_VIRTUAL", "engine": engine}
         self.stops = 0
@@ -243,6 +283,9 @@ class Board:
             "<4I", self.mapping, CAMERA_PORT + 4, captured_us, width, height, pixels.nbytes
         )
         struct.pack_into("<I", self.mapping, CAMERA_PORT, number)
+
+    def navigation_report(self, row):
+        row[:] = np.frombuffer(self.mapping, "<i4", len(NAVIGATION_FIELDS), NAVIGATION_REPORT)
 
     def camera_report(self, log, previous, frames):
         log[:] = np.frombuffer(self.mapping, "<i4", 20, CAMERA_REPORT)

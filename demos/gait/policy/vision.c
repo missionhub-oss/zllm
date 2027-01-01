@@ -144,6 +144,80 @@ static void lane(const uint8_t *rgb, struct pose a, struct hw_view *view)
     }
 }
 
+/* Search outwards for bright ground borders before the tops of rails and walls. */
+static void insert(float values[], int n, float value)
+{
+    while (n && values[n-1] > value) {
+        values[n] = values[n-1];
+        --n;
+    }
+    values[n] = value;
+}
+
+int32_t hw_corridor(const uint8_t *rgb, const struct hw_input *sample, int32_t *bearing)
+{
+    struct pose pose = level(sample);
+    float widths[13], slopes[13], single[13];
+    int count = 0, partial = 0;
+    *bearing = 0;
+    for (int row = 20; row <= 68; row += 4) {
+        const uint8_t *line = rgb + row * HW_WIDTH * 3;
+        int edge_col[2] = {0};
+        for (int side = 0; side < 2; ++side) {
+            int step = side ? 1 : -1;
+            int best = 0;
+            for (int i = 16; i <= 75; ++i) {
+                int col = HW_WIDTH / 2 + i * step;
+                const uint8_t *p = line + 3 * col;
+                int level = brightness(p);
+                if (level <= 380) {
+                    continue;
+                }
+                int rise = level - brightness(p - 12 * step);
+                if (rise <= 73) {
+                    continue;
+                }
+                int fall = level - brightness(p + 12 * step);
+                int score = rise + (fall > 0 ? 2 * fall : 0);
+                if (score > best) {
+                    edge_col[side] = col;
+                    best = score;
+                }
+                if (rise > 100 && fall > 90) {
+                    break;
+                }
+            }
+        }
+        if (!edge_col[0] || !edge_col[1]) {
+            /* Guide away from the visible edge without inferring a safe running width. */
+            if (edge_col[0] || edge_col[1]) {
+                int side = edge_col[0] ? 0 : 1;
+                struct point edge = ground(pose, edge_col[side], row);
+                float aim = (edge.y + (side ? 0.90f : -0.90f)) / fmaxf(0.6f,edge.x);
+                insert(single, partial++, aim);
+            }
+            continue;
+        }
+        struct point left = ground(pose, edge_col[0], row);
+        struct point right = ground(pose, edge_col[1], row);
+        float w = left.y - right.y;
+        if (w < 0.90f || w > 2.70f) {
+            continue;
+        }
+        insert(widths, count, w);
+        insert(slopes, count, (left.y + right.y) / fmaxf(1.0f, left.x + right.x));
+        ++count;
+    }
+    if (count < 3) {
+        if (partial >= 4) {
+            *bearing = (int32_t)roundf(1000.0f * atanf(single[partial / 2]));
+        }
+        return 0;
+    }
+    *bearing = (int32_t)roundf(1000.0f * atanf(slopes[count/2]));
+    return (int32_t)roundf(1000.0f * widths[count/2]);
+}
+
 /* A narrow ridge has two opposing edges with similar neighbours on both sides.
  * A single edge only indicates a boundary. Neither observation gives height. */
 static void hazards(const uint8_t *rgb, struct pose a, struct hw_view *view)

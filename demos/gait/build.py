@@ -23,19 +23,19 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 WORK = Path(os.getenv("WALK_WORK", ROOT / ".walk-work")).resolve()
 CONFIG = tomllib.loads((HERE / "experiment.toml").read_text())
-MOTIONS = ("walk", "run", "track_walk", "track_run")
+MOTIONS = ("walk", "run", "track_walk", "track_run", "auto", "jump", "step", "roll", "circuit")
+FIXED = MOTIONS[:4]
 
 
 def reference_path(mode):
     return WORK / ("reference.bin" if mode == "walk" else mode + ".bin")
 
 
-def make_walk(cc, policy):
-    with (policy / "stride.csv").open(encoding="ascii", newline="") as source:
+def make_knots(source_path, stages, target):
+    with source_path.open(encoding="ascii", newline="") as source:
         rows = csv.reader(source)
         next(rows)
         knots = []
-        stages = {"level": 25, "uphill": 25, "downhill": 25, "start": 40, "stop": 40}
         for stage, count in stages.items():
             for index in range(count):
                 name, number, *values = next(rows)
@@ -47,7 +47,12 @@ def make_walk(cc, policy):
     points = np.array(knots, dtype=np.float64)
     if not np.isfinite(points).all():
         raise ValueError("Nonfinite gait knot")
-    points.tofile(WORK / "knots.bin")
+    points.tofile(target)
+
+
+def make_walk(cc, policy):
+    stages = {"level": 25, "uphill": 25, "downhill": 25, "start": 40, "stop": 40}
+    make_knots(policy / "stride.csv", stages, WORK / "knots.bin")
     run(*cc, policy / "stride.c", "-lm", "-o", WORK / "stride")
     run(
         WORK / "stride",
@@ -63,10 +68,10 @@ def make_references(xml, mjdir, has_stride):
     if not hasattr(ct.CDLL(str(WORK / "control.so")), "hw_set_mode"):
         run(WORK / "preview", xml, reference, DYLD_LIBRARY_PATH=str(mjdir))
         return reference, [reference]
-    paths = [reference_path(mode) for mode in MOTIONS]
+    paths = [reference_path(mode) for mode in FIXED]
 
     def generate(i):
-        if has_stride and MOTIONS[i].endswith("walk"):
+        if has_stride and FIXED[i].endswith("walk"):
             return
         run(WORK / "preview", xml, paths[i], str(i), DYLD_LIBRARY_PATH=str(mjdir))
 
@@ -234,13 +239,43 @@ def build(policy, zephyr, with_qemu, native_only, reuse=False):
     )
     shared = cc + ["-shared", "-fPIC"]
     vision = [policy / "vision.c"] if (policy / "vision.c").exists() else []
+    navigation = [policy / "navigation.c"] if (policy / "navigation.c").exists() else []
     has_stride = (policy / "stride.c").is_file()
     grade_inputs = []
     if has_stride:
         make_walk(cc, policy)
         grade_inputs = [f'-DWALK_GRADES="{WORK / "grades.bin"}"', HERE / "firmware/grades.S"]
-    run(*shared, policy / "control.c", *vision, *grade_inputs, "-lm", "-o", WORK / "control.so")
+    run(
+        *shared,
+        policy / "control.c",
+        *vision,
+        *navigation,
+        *grade_inputs,
+        "-lm",
+        "-o",
+        WORK / "control.so",
+    )
     reference, paths = make_references(xml, mjdir, has_stride)
+    if navigation:
+        library_path = reference_path("auto")
+        with library_path.open("wb") as stream:
+            for name in ("track_walk", "track_run"):
+                stream.write(reference_path(name).read_bytes())
+        paths.append(library_path)
+        actions = WORK / "actions"
+        run(*cc, policy / "actions.c", "-lm", "-o", actions)
+        run(actions, reference_path("run"), reference_path("jump"), reference_path("roll"))
+        make_knots(policy / "hurdle.csv", {"step": 77}, WORK / "hurdle.bin")
+        run(WORK / "stride", "step", WORK / "hurdle.bin", reference_path("step"))
+        paths.extend(reference_path(name) for name in ("jump", "step", "roll"))
+        circuit = reference_path("circuit")
+        with circuit.open("wb") as stream:
+            for name in ("step", "auto", "jump", "roll"):
+                stream.write(reference_path(name).read_bytes())
+        paths.append(circuit)
+        with reference.open("wb") as stream:
+            for name in ("walk", "run", "circuit"):
+                stream.write(reference_path(name).read_bytes())
     run(
         *shared,
         HERE / "communication/transport.c",
@@ -268,6 +303,10 @@ def build(policy, zephyr, with_qemu, native_only, reuse=False):
     }
     if vision:
         inputs.update({name: digest(policy / name) for name in ("vision.c", "vision.h")})
+    if navigation:
+        inputs["navigation.c"] = digest(policy / "navigation.c")
+        inputs["actions.c"] = digest(policy / "actions.c")
+        inputs["hurdle.csv"] = digest(policy / "hurdle.csv")
     if has_stride:
         inputs.update({name: digest(policy / name) for name in ("stride.c", "stride.csv")})
         inputs["grades.bin"] = digest(WORK / "grades.bin")

@@ -31,9 +31,8 @@ ROAD = {
 }
 
 
-def dress_track(root, terrain):
+def add_materials(root):
     assets = root.find("asset")
-    world = root.find("worldbody")
     for key, (rgb, gloss, shine) in PALETTE.items():
         name = f"surface_{key}"
         ET.SubElement(
@@ -57,6 +56,11 @@ def dress_track(root, terrain):
             shininess=str(shine),
             reflectance="0.15" if key == "wet" else "0",
         )
+
+
+def dress_track(root, terrain):
+    add_materials(root)
+    world = root.find("worldbody")
     for g in list(world.iter("geom")):
         name = g.get("name", "")
         if not name.startswith("floor_"):

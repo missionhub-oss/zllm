@@ -17,11 +17,25 @@ class Gait(WestCommand):
         parser = parser_adder.add_parser(
             self.name, help=self.help, description=self.description
         )
-        parser.add_argument("--gait", choices=("walk", "run"), default="walk")
+        parser.add_argument(
+            "--gait", choices=("walk", "run", "auto", "jump", "step", "roll", "circuit")
+        )
         parser.add_argument(
             "--terrain",
-            choices=("flat", "uphill", "downhill", "hill", "valley", "track", "trail", "field"),
-            default="field",
+            choices=(
+                "flat",
+                "uphill",
+                "downhill",
+                "hill",
+                "valley",
+                "track",
+                "trail",
+                "field",
+                "indoor",
+                "outdoor",
+                "mountain",
+                "journey",
+            ),
         )
         parser.add_argument("--seed", type=int, default=104)
         parser.add_argument("--camera-hz", type=int, choices=(25, 50), default=50)
@@ -68,13 +82,22 @@ class Gait(WestCommand):
             build.append("--with-qemu")
         launch(build)
         if not args.build_only:
+            defaults = {
+                "auto": "journey",
+                "circuit": "journey",
+                "jump": "flat",
+                "step": "flat",
+                "roll": "flat",
+            }
+            terrain = args.terrain or defaults.get(args.gait, "field")
+            auto = terrain in ("indoor", "outdoor", "mountain", "journey")
             command = [
                 python,
                 demo / "watch.py",
                 "--gait",
-                args.gait,
+                args.gait or ("auto" if auto else "walk"),
                 "--terrain",
-                args.terrain,
+                terrain,
                 "--seed",
                 str(args.seed),
                 "--camera-hz",

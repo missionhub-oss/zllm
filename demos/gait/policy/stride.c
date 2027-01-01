@@ -64,7 +64,7 @@ static void derivatives(int n)
     }
 }
 
-static void sample(double t, int n, double *value, double *velocity)
+static void sample(double t, int n, double *value, double *velocity, double rate_scale)
 {
     if (t <= 0.0 || t >= n - 1) {
         memcpy(value, path[t <= 0.0 ? 0 : n - 1], sizeof(knot));
@@ -79,7 +79,7 @@ static void sample(double t, int n, double *value, double *velocity)
         double c = a + b - 2.0 * delta, d = delta - a - c;
         value[j] = path[k][j] + f * (a + f * (d + f * c));
         if (j < AXES) {
-            velocity[j] = (a + f * (2.0 * d + f * 3.0 * c)) * KNOTS * HW_HZ / HW_WALK_TICKS;
+            velocity[j] = (a + f * (2.0 * d + f * 3.0 * c)) * rate_scale * HW_HZ / HW_WALK_TICKS;
         }
     }
 }
@@ -133,7 +133,7 @@ static int walk(const char *file, unsigned int mode)
         double phase = (double)tick * KNOTS / schedule.ticks + EDGE - 1 - KNOTS;
         knot value;
         double velocity[AXES];
-        sample(phase, n, value, velocity);
+        sample(phase, n, value, velocity, KNOTS);
         decode(plan + i, value, velocity, 0);
     }
     return save(file, schedule.frames);
@@ -152,7 +152,7 @@ static int grades(const char *file)
             double phase = 4 * KNOTS + (double)i * KNOTS / HW_WALK_TICKS;
             knot value;
             double velocity[AXES];
-            sample(phase, N, value, velocity);
+            sample(phase, N, value, velocity, KNOTS);
             if (!surface) {
                 memcpy(flat[i], value, sizeof(knot));
                 memcpy(speed[i], velocity, sizeof(velocity));
@@ -170,8 +170,34 @@ static int grades(const char *file)
     return save(file, 2 * PERIOD);
 }
 
+static int cross_bar(const char *source, const char *dest)
+{
+    enum { POINTS = 77, INTERVAL = 9 };
+    FILE *fp = fopen(source, "rb");
+    if (!fp) {
+        return 1;
+    }
+    int ok = fread(path, sizeof(knot), POINTS, fp) == POINTS && fgetc(fp) == EOF;
+    if (fclose(fp) || !ok) {
+        return 1;
+    }
+    derivatives(POINTS);
+    struct hw_schedule schedule = hw_schedule(HW_STEP);
+    for (uint32_t i = 0; i < schedule.frames; ++i) {
+        knot value;
+        double velocity[AXES];
+        double t = ((int)i - HW_STAND) / (double)INTERVAL;
+        sample(t, POINTS, value, velocity, (double)HW_WALK_TICKS / INTERVAL);
+        decode(plan + i, value, velocity, 0);
+    }
+    return save(dest, schedule.frames);
+}
+
 int main(int argc, char **argv)
 {
+    if (argc == 4 && !strcmp(argv[1], "step")) {
+        return cross_bar(argv[2], argv[3]);
+    }
     if (argc != 5) {
         fprintf(stderr, "Usage: stride knots.bin short.bin long.bin grades.bin\n");
         return 2;

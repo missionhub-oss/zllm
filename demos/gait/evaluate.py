@@ -6,7 +6,7 @@ import numpy as np
 
 from build import CONFIG
 from reference import evaluate_gait, evaluate_single_cycle, load_reference
-from simulation.contacts import FEATURES
+from simulation.contacts import FEATURES, TRACK_FEATURES
 from simulation.terrain import load_course
 from simulation.track import FINISH_M
 
@@ -31,6 +31,8 @@ def angles(qpos):
 
 
 def criteria(task, mode):
+    if mode == "auto":
+        return {**task, "distance_m": 32.0, "walking_s": 70.0, "max_lateral_m": 0.65}
     if mode.startswith("track_"):
         course = CONFIG["track"]
         task = {
@@ -66,7 +68,9 @@ def track_metrics(trace, stations):
         "sections": metrics,
         "peak_center_m": float(np.max(abs(q[:, 1]))),
         "mean_center_m": float(np.mean(abs(q[:, 1]))),
-        "touched": {name: bool((hits & (1 << i)).any()) for i, name in enumerate(FEATURES)},
+        "touched": {
+            name: bool((hits & (1 << i)).any()) for i, name in enumerate(TRACK_FEATURES)
+        },
         "mud_sink_m": float(-np.min(q[:, 29:37])),
         "pebble_shift_m": np.linalg.norm(
             (q[-1, 37:] - q[0, 37:]).reshape(-1, 7)[:, :2], axis=1
@@ -107,6 +111,8 @@ def visual_metrics(trace, terrain):
 
 
 def evaluate(trace, task, mode="walk", terrain=None):
+    if mode == "circuit":
+        return evaluate_circuit(trace, task, terrain)
     task = criteria(task, mode)
     t = trace["time"]
     qpos = trace["qpos"]
@@ -119,6 +125,120 @@ def evaluate(trace, task, mode="walk", terrain=None):
     arrival = float(t[reached[0]]) if len(reached) else None
     tilt = np.rad2deg(2 * np.arcsin(np.minimum(1.0, np.linalg.norm(qpos[:, 4:6], axis=1))))
     lateral = float(np.max(np.abs(path[:, 1])))
+    if mode == "roll":
+        w, x, y, z = qpos[:, 3:7].T
+        angle = np.unwrap(np.arctan2(2 * (w * y + x * z), 1 - 2 * (x * x + y * y)))
+        turn = np.degrees(angle[0] - angle)
+        contacts = trace["body_contact_count"]
+        durations = dict(
+            zip(
+                ("head", "torso", "arms", "legs", "feet"),
+                (contacts.sum(axis=0) * 0.0005).tolist(),
+            )
+        )
+        wall_time = float(trace["wall_contact_count"].sum() * 0.0005)
+        checks = {
+            "start": np.max(tilt[initial]) < 8 and np.max(np.abs(path[initial, :2])) < 0.03,
+            "turn": 345.0 <= float(turn.max()) <= 390.0 and abs(float(turn[-1]) - 360) < 8,
+            "axis": float(np.min(1 - 2 * (x * x + z * z))) > 0.70,
+            "ground_roll": durations["torso"] > 0.005 and durations["arms"] > 0.005,
+            "head_clear": durations["head"] == 0,
+            "wall_clear": wall_time == 0,
+            "recovered": np.min(qpos[stop, 2]) > 0.38
+            and np.max(tilt[stop]) < 10
+            and np.all(trace["contacts"][stop]),
+            "stopped": t[-1] >= 11.9 and np.max(speed[stop]) <= task["stop_speed_m_s"],
+            "thermal": "temperature" not in trace or np.max(trace["temperature"]) < 135,
+        }
+        passed = all(checks.values())
+        return {
+            "distance_m": float(path[-1, 0]),
+            "simulation_s": float(t[-1]),
+            "peak_lateral_m": lateral,
+            "max_tilt_deg": float(np.max(tilt)),
+            "stop_speed_m_s": float(np.max(speed[stop])),
+            "rotation_deg": float(turn[-1]),
+            "peak_rotation_deg": float(turn.max()),
+            "body_contact_s": durations,
+            "head_clear": checks["head_clear"],
+            "roll_completed": all(v for k, v in checks.items() if k != "head_clear"),
+            "head_peak_force_n": float(np.max(trace["head_force_n"])),
+            "head_impulse_ns": float(np.sum(trace["head_impulse_ns"])),
+            "wall_contact_s": wall_time,
+            "motion_pass": passed,
+            "motion_checks": {k: bool(v) for k, v in checks.items()},
+            "success": passed,
+        }, {"body_contact_s": durations, "rotation_deg": float(turn[-1])}
+    if mode == "step":
+        span = trace["foot_span"]
+        lo, hi = terrain.center - terrain.depth / 2, terrain.center + terrain.depth / 2
+        crossing = (span[:, :, 0] <= hi) & (span[:, :, 1] >= lo)
+        margins = [
+            float(np.min(trace["foot_bottom"][crossing[:, i], i]) - terrain.height)
+            if crossing[:, i].any()
+            else None
+            for i in range(2)
+        ]
+        contacts = int(
+            np.sum((trace["feature_contacts"] & (1 << FEATURES.index("hurdle"))) != 0)
+        )
+        measured = int(trace["navigation"][-1, 10])
+        checks = {
+            "start": np.all(span[initial, :, 1] < lo),
+            "detected": abs(measured - terrain.height * 1000) <= 10,
+            "cleared": all(x is not None and x > 0 for x in margins) and contacts == 0,
+            "finish": np.all(span[stop, :, 0] > hi) and np.all(trace["contacts"][stop]),
+            "upright": np.max(tilt) <= 30 and not np.any(trace["nonfoot_contact"]),
+            "stopped": t[-1] >= 8.9 and np.max(speed[stop]) <= task["stop_speed_m_s"],
+            "thermal": "temperature" not in trace or np.max(trace["temperature"]) < 135,
+        }
+        passed = all(checks.values())
+        return {
+            "distance_m": float(path[-1, 0]),
+            "simulation_s": float(t[-1]),
+            "peak_lateral_m": lateral,
+            "max_tilt_deg": float(np.max(tilt)),
+            "stop_speed_m_s": float(np.max(speed[stop])),
+            "hurdle_height_m": terrain.height,
+            "measured_height_mm": measured,
+            "foot_margin_m": margins,
+            "bar_contact_ticks": contacts,
+            "motion_pass": passed,
+            "motion_checks": {k: bool(v) for k, v in checks.items()},
+            "success": passed,
+        }, {}
+    if mode == "jump":
+        bottom = np.min(trace["foot_bottom"], axis=1)
+        airborne = ~np.any(trace["contacts"], axis=1) & (bottom > 0.001)
+        boundaries = np.flatnonzero(np.diff(np.r_[False, airborne, False].astype(np.int8)))
+        spans = boundaries.reshape(-1, 2)
+        lengths = [float(t[b - 1] - t[a]) for a, b in spans]
+        flight = max(lengths, default=0.0)
+        rise = float(np.max(qpos[:, 2]) - np.median(qpos[initial, 2]))
+        clearance = float(bottom.max())
+        checks = {
+            "takeoff": flight >= 0.12 and clearance >= 0.05 and rise >= 0.015,
+            "stand": np.max(np.abs(path[initial, :2])) <= 0.03,
+            "upright": np.max(tilt) <= 30 and not np.any(trace["nonfoot_contact"]),
+            "landing": np.all(trace["contacts"][stop]) and np.min(qpos[stop, 2]) > 0.38,
+            "stopped": t[-1] >= 7.9 and np.max(speed[stop]) <= task["stop_speed_m_s"],
+            "drift": np.linalg.norm(path[-1, :2]) < 0.20,
+            "thermal": "temperature" not in trace or np.max(trace["temperature"]) < 135,
+        }
+        passed = all(checks.values())
+        return {
+            "distance_m": float(path[-1, 0]),
+            "simulation_s": float(t[-1]),
+            "peak_lateral_m": lateral,
+            "max_tilt_deg": float(np.max(tilt)),
+            "stop_speed_m_s": float(np.max(speed[stop])),
+            "flight_s": flight,
+            "clearance_m": clearance,
+            "hip_rise_m": rise,
+            "motion_pass": passed,
+            "motion_checks": {k: bool(v) for k, v in checks.items()},
+            "success": passed,
+        }, {"airborne_s": lengths}
     checks = {
         "stand": t[-1] > task["standing_s"] and np.max(np.abs(path[initial, :2])) <= 0.03,
         "distance": path[-1, 0] >= task["distance_m"],
@@ -171,6 +291,8 @@ def evaluate(trace, task, mode="walk", terrain=None):
             peak_temp_c=float(np.max(trace["temperature"])),
             saturation_s=float(trace["saturation_s"][-1]),
         )
+    if mode == "auto":
+        return evaluate_route(trace, result, terrain)
     if mode.endswith("run"):
         limits = CONFIG["running"]
         distance = task["distance_m"]
@@ -255,6 +377,104 @@ def evaluate(trace, task, mode="walk", terrain=None):
     detail = evaluation.to_dict(include_curves=True)
     detail.update(cycles=individual, time_scale=scale)
     return result, detail
+
+
+def evaluate_route(trace, result, terrain):
+    nav = trace["navigation"]
+    t = trace["time"]
+    x = trace["qpos"][:, 0]
+    active = nav[:, 3]
+    changes = np.flatnonzero(np.diff(active)) + 1
+    switches = [
+        {"time_s": float(t[i]), "x_m": float(x[i]), "to": "run" if active[i] else "walk"}
+        for i in changes
+    ]
+    before = t < (result["arrival_s"] or t[-1])
+    cruise = (nav[:, 5] == 0) & before & (t >= 2.0)
+    run = cruise & (active == 1)
+    walk = cruise & (active == 0)
+    flights = trace["flight_ms"][run]
+    left, right = int(np.sum(flights > 0)), int(np.sum(flights < 0))
+    strikes = np.diff(trace["contacts"].astype(int), axis=0, prepend=1) == 1
+    count = [int(k) for k in strikes[walk].sum(axis=0)]
+    dx = np.diff(x, prepend=x[0])
+    dt = np.diff(t, prepend=0.0)
+
+    def speed(sel):
+        return float(dx[sel].sum() / max(1e-6, dt[sel].sum()))
+
+    segments = []
+    for first, stop in zip(np.r_[0, changes], np.r_[changes, len(t)]):
+        use = (np.arange(len(t)) >= first) & (np.arange(len(t)) < stop) & cruise
+        if use.any():
+            segments.append(
+                {
+                    "mode": "run" if active[first] else "walk",
+                    "start_s": float(t[first]),
+                    "distance_m": float(dx[use].sum()),
+                    "speed_m_s": speed(use),
+                    "flights": int(np.count_nonzero(trace["flight_ms"][use])),
+                }
+            )
+    alternating = len(changes[before[changes]]) >= 2 and active[0] == 0
+    switching = bool(
+        alternating
+        and min(count) >= 4
+        and min(left, right) >= 4
+        and speed(run) >= 0.56
+        and speed(run) > speed(walk)
+        and dx[walk].sum() >= 2.0
+    )
+    result.update(
+        switches=switches,
+        walk_m_s=speed(walk),
+        run_m_s=speed(run),
+        flight_landings=[left, right],
+        walking_contacts=count,
+        transition_pass=switching,
+        success=bool(result["motion_pass"] and switching),
+    )
+    return result, {"segments": segments, "switches": switches, "route": terrain.family}
+
+
+def evaluate_circuit(trace, task, terrain):
+    t = trace["time"]
+    active = trace["navigation"][:, 3]
+    phases = (("step", 6), ("auto", None), ("jump", 5), ("roll", 7))
+    stages = {}
+    checks = {}
+    cursor = 0
+    for mode, action in phases:
+        mask = (active == action) if action is not None else np.isin(active, (0, 1))
+        positions = np.flatnonzero(mask)
+        if len(positions) < 2 or positions[0] != cursor or np.any(np.diff(positions) != 1):
+            checks[mode] = False
+            continue
+        end = positions[-1] + 1
+        part = {key: v[cursor:end] for key, v in trace.items()}
+        part["time"] = part["time"] - (t[cursor - 1] if cursor else 0)
+        metrics, detail = evaluate(
+            part, task, mode, terrain.hurdle if mode == "step" else terrain
+        )
+        stages[mode] = {
+            "start_s": float(t[cursor]),
+            "end_s": float(t[end - 1]),
+            "metrics": metrics,
+            "detail": detail,
+        }
+        checks[mode] = metrics["success"]
+        cursor = end
+    checks["continuous"] = bool(cursor == len(t) and t[-1] >= 107.0)
+    checks["thermal"] = bool("temperature" not in trace or np.max(trace["temperature"]) < 135)
+    success = all(checks.values())
+    return {
+        "distance_m": float(trace["qpos"][-1, 0] - trace["qpos"][0, 0]),
+        "simulation_s": float(t[-1]),
+        "motion_pass": success,
+        "motion_checks": checks,
+        "success": success,
+        "stages": stages,
+    }, stages
 
 
 if __name__ == "__main__":

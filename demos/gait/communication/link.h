@@ -10,6 +10,9 @@ struct camera_log {
     uint32_t dropped, errors, control_cpu;
     int32_t steer_mrad, lift_um;
     uint32_t slot, completed_cycles;
+#ifdef HW_AUTO_API
+    int32_t width_mm, bearing_mrad;
+#endif
 };
 #endif
 
@@ -36,6 +39,9 @@ struct hw_mailbox {
     struct hw_input observed;
 #ifdef HW_VISION_API
     struct camera_log camera;
+#endif
+#ifdef HW_AUTO_API
+    struct hw_motion_log navigation;
 #endif
 };
 

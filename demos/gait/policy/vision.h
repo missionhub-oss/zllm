@@ -26,5 +26,6 @@ struct hw_view {
 
 struct hw_input;
 void hw_see(const uint8_t *pixels, const struct hw_input *sample, struct hw_view *view);
+int32_t hw_corridor(const uint8_t *pixels, const struct hw_input *sample, int32_t *bearing);
 
 #endif

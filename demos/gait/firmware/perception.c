@@ -12,6 +12,7 @@ static struct k_spinlock lock;
 static struct camera_log latest;
 static struct hw_input history[16];
 static uint32_t head;
+static int survey_corridor;
 
 void perception_sample(const struct hw_input *input, struct camera_log *log)
 {
@@ -61,6 +62,11 @@ static void process_images(void *a, void *b, void *c)
             output.view.sequence = note->sequence;
             output.view.captured_us = note->captured_us;
             hw_see(buf->buffer, &sample, &output.view);
+#ifdef HW_AUTO_API
+            if (survey_corridor) {
+                output.width_mm = hw_corridor(buf->buffer, &sample, &output.bearing_mrad);
+            }
+#endif
         }
         uint64_t end = k_cycle_get_64();
         output.compute_us = k_cyc_to_us_ceil32(end - start);
@@ -75,8 +81,9 @@ static void process_images(void *a, void *b, void *c)
     }
 }
 
-int perception_start(void)
+int perception_start(int survey)
 {
+    survey_corridor = survey;
     int ret = ax650x_camera_start(camera);
     if (ret) {
         return ret;

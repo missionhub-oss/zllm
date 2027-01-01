@@ -20,7 +20,7 @@ size_t hw_state_size(void)
 
 int hw_use_compass(uint32_t mode)
 {
-    return mode == HW_WALK || mode == HW_TRACK_WALK;
+    return mode == HW_WALK || mode == HW_TRACK_WALK || mode == HW_AUTO || mode == HW_CIRCUIT;
 }
 
 uint32_t hw_set_mode(struct hw_state *state, uint32_t mode)
@@ -28,7 +28,8 @@ uint32_t hw_set_mode(struct hw_state *state, uint32_t mode)
     if (mode >= HW_MOTIONS) {
         return 0;
     }
-    state->mode = mode;
+    state->nav.enabled = mode == HW_CIRCUIT ? 2 : mode == HW_AUTO;
+    state->mode = state->nav.enabled ? HW_TRACK_WALK : mode;
     return hw_schedule(mode).frames;
 }
 
@@ -48,7 +49,10 @@ static void visual_feedback(struct hw_state *s, const struct hw_input *in, float
     const struct hw_view *v = &s->view;
     float target = 0, rise = 0;
     if (v->sequence && in->elapsed_us - v->captured_us <= HW_VIEW_TIMEOUT_US) {
-        if (v->pairs >= 5) {
+        if (s->nav.enabled && (s->nav.report.width_mm || s->nav.report.bearing_mrad)) {
+            float aim = 0.001f * s->nav.report.bearing_mrad - yaw_error;
+            target = clampf(aim,-0.24f,0.24f);
+        } else if (v->pairs >= 5) {
             float aim = v->direction_mrad * 0.001f - yaw_error + v->center_mm * 0.0005f;
             float limit = v->surface == HW_ROUGH ? 0.095f : 0.15f;
             target = clampf(aim, -limit, limit);
@@ -140,6 +144,11 @@ static void adapt_step(struct hw_state *s, const struct hw_reference *ref,
                                       : smooth(1.0f - phase / 0.62f);
         }
         float rise = 0.125f * fabsf(grade) * envelope;
+        if (s->nav.enabled) {
+            /* Leave clearance for both feet on the short running transfers. */
+            rise += 0.012f * fade * smooth((fabsf(phase - 0.5f) - 0.145f) / 0.25f) *
+                    smooth(frame / 120.0f);
+        }
         /* A low hip and a tilted sole both reduce clearance at the outside toe. */
         float toward = side ? s->body_roll : -s->body_roll;
         float u = side == stance ? phase - 1.0f : phase;
@@ -248,20 +257,24 @@ static float walking_grade(struct hw_state *s, const struct hw_input *in,
 
 /* Retain some level ground posture while the feet straddle a change in grade. */
 static float blend_grade(const struct hw_reference *ref, struct hw_output *out,
-                         struct attitude body[3], float *left, float grade, int frame)
+                         struct attitude body[3], float *left, float grade, int frame,
+                         int navigating)
 {
     for (int i = 0; i < 3; ++i) {
         body[i] = (struct attitude){ref[-i].pitch, ref[-i].roll, ref[-i].yaw};
     }
     float scale = grade > 0 ? 1.0f / 0.107f : 1.0f / 0.072f;
-    float amount = clampf(fabsf(grade) * scale, 0.0f, 1.10f) * 0.75f;
+    float gain = navigating && grade > 0 ? 0.90f : 0.75f;
+    float amount = clampf(fabsf(grade) * scale, 0.0f, 1.10f) * gain;
     if (frame < 2 || !amount) {
         return grade;
     }
     const struct hw_reference *profile = walk_grades[grade < 0];
     for (int i = 0; i < 3; ++i) {
         const struct hw_reference *delta = &profile[(frame - i) % WALK_PERIOD];
-        body[i].pitch += 0.4f * amount * delta->pitch;
+        if (!navigating || grade < 0) {
+            body[i].pitch += 0.4f * amount * delta->pitch;
+        }
         body[i].roll += 0.4f * amount * delta->roll;
         body[i].yaw += 0.4f * amount * delta->yaw;
     }
@@ -296,7 +309,8 @@ static void walking_feedback(struct hw_state *s, const struct hw_reference *plan
     float grade = walking_grade(s, in, ref - 1, pitch, stance, phase) * fade;
     float left = ref->left_load;
     struct attitude body[3];
-    grade = blend_grade(ref, out, body, &left, grade, step < timing.steps ? frame : 0);
+    grade = blend_grade(ref, out, body, &left, grade, step < timing.steps ? frame : 0,
+                        s->nav.enabled);
 
     /* Subtract planned rotation at the previous sensor sample, including body axis coupling. */
     float p = pitch - body[1].pitch, r = roll - body[1].roll;
@@ -313,9 +327,21 @@ static void walking_feedback(struct hw_state *s, const struct hw_reference *plan
     s->roll_rate += 0.18f * (wr - s->roll_rate);
     if (idx >= HW_STAND && idx < timing.end) {
         uint32_t exposure = s->view.captured_us / (1000000 / HW_HZ);
+        if (s->nav.enabled) {
+            uint32_t age = (in->elapsed_us - s->view.captured_us) / (1000000 / HW_HZ);
+            exposure = idx > age ? idx - age : idx;
+        }
         float heading = exposure <= idx ? plan[exposure].yaw : body[1].yaw;
         visual_feedback(s, in, -h - heading);
-        h -= 0.5f * s->steer * fade;
+        float steering = 0.5f;
+        if (s->nav.enabled) {
+            /* Keep space for arm movement in a narrow, nearly level corridor. */
+            float error = smooth((fabsf(s->steer) - 0.03f) / 0.115f);
+            float narrow = smooth((1.97f - s->nav.width * 0.001f) / 0.30f);
+            float level = smooth((0.068f - fabsf(s->near_grade)) / 0.035f);
+            steering = 0.95f + 0.55f * error * (narrow * level);
+        }
+        h -= steering * s->steer * fade;
     }
 
     float x = outside_band(s->body_pitch + 0.10f * s->pitch_rate, 0.032f);
@@ -335,7 +361,8 @@ static void walking_feedback(struct hw_state *s, const struct hw_reference *plan
                                       (1.0f - w) * 0.35f * h, -0.085f, 0.085f);
         out->q[k] += 0.70710678f * (hip_roll + hip_yaw);
         out->q[k + 1] += 0.70710678f * (hip_roll - hip_yaw);
-        float ankle = 0.25f * r + 0.065f * s->roll_rate + 0.022f * wr;
+        float rate_gain = s->nav.enabled ? 0.078f : 0.065f;
+        float ankle = 0.25f * r + rate_gain * s->roll_rate + 0.022f * wr;
         out->q[k + 5] += w * clampf(ankle, -0.145f, 0.145f) - lateral;
 
         /* Keep the outer toe above the ground as the swing hip dips. */
@@ -456,18 +483,72 @@ static void protect_ankles(struct hw_output *output)
     }
 }
 
-void hw_control(struct hw_state *state, const struct hw_reference *plan,
-                const struct hw_input *input, struct hw_output *output)
+/* Keep both forearms loaded until the IMU and the encoders agree on the braced pose. */
+static uint32_t roll_sample(struct hw_navigation *n, const struct hw_input *in, uint32_t tick)
+{
+    const uint32_t push = HW_STAND + HW_PUSH;
+    if (tick < push - 40) {
+        return tick;
+    }
+    if (!n->push_at) {
+        const float *q = in->quat;
+        float nose = 2.0f * (q[0]*q[2] - q[1]*q[3]);
+        float up = 1.0f - 2.0f * (q[1]*q[1] + q[2]*q[2]);
+        int stable = nose > 0.73f && up < -0.18f && up > -0.68f &&
+                     fabsf(in->gyro[0]) < 0.45f && fabsf(in->gyro[1]) < 0.70f &&
+                     in->q[12] < -0.94f && in->q[17] > 0.94f &&
+                     in->q[2] < -1.44f && in->q[8] < -1.44f;
+        if (!stable) {
+            n->braced_since = 0;
+        } else if (!n->braced_since) {
+            n->braced_since = tick;
+        }
+        if (tick < push) {
+            return tick;
+        }
+        if (!n->braced_since || tick - n->braced_since < 12) {
+            n->report.reason = HW_BRACED;
+            return push;
+        }
+        n->push_at = tick;
+        n->report.reason = HW_RISE;
+    }
+    return push + (tick - n->push_at);
+}
+
+void hw_follow(struct hw_state *state, const struct hw_reference *plan,
+               const struct hw_input *input, struct hw_output *output, uint32_t tick)
 {
     const float dt = 1.0f / HW_HZ;
-    state->tick = input->elapsed_us / (1000000 / HW_HZ);
+    state->tick = tick;
     struct hw_schedule timing = hw_schedule(state->mode);
     uint32_t idx = state->tick < timing.frames ? state->tick : timing.frames - 1;
+    if (state->mode == HW_ROLL) {
+        idx = roll_sample(&state->nav, input, idx);
+        state->tick = idx;
+        state->nav.report.sample = idx;
+    }
+    if (state->mode == HW_STEP && idx >= HW_STAND) {
+        struct hw_motion_log *r = &state->nav.report;
+        if (r->obstacle_mm < 20 || r->obstacle_mm > 62) {
+            r->reason = HW_HOLD;
+            idx = 0;
+        } else {
+            r->reason = HW_OBSTACLE;
+        }
+    }
     const struct hw_reference *target = &plan[idx];
 
     memcpy(output->q, target->q, sizeof(output->q));
     memcpy(output->dq, target->dq, sizeof(output->dq));
     memcpy(output->feedforward, target->feedforward, sizeof(output->feedforward));
+    if (state->mode == HW_STEP) {
+        hw_survey(state, input, output);
+        return;
+    }
+    if (state->mode == HW_JUMP || state->mode == HW_ROLL) {
+        return;
+    }
 
     /* Extract torso Euler attitude from onboard IMU quaternion. */
     float w = input->quat[0];
@@ -547,4 +628,17 @@ void hw_control(struct hw_state *state, const struct hw_reference *plan,
         lateral_recovery(state, target, output, timing, roll);
     }
     protect_ankles(output);
+}
+
+void hw_control(struct hw_state *state, const struct hw_reference *plan,
+                const struct hw_input *input, struct hw_output *output)
+{
+    uint32_t tick = input->elapsed_us / (1000000 / HW_HZ);
+    if (state->nav.enabled == 2) {
+        hw_circuit(state,plan,input,output,tick);
+    } else if (state->nav.enabled) {
+        hw_navigate(state, plan, input, output, tick);
+    } else {
+        hw_follow(state, plan, input, output, tick);
+    }
 }

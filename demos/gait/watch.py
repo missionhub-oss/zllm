@@ -11,7 +11,7 @@ import numpy as np
 from PIL import Image
 
 from build import WORK
-from communication.bridge import PERIOD_NS
+from communication.bridge import MOTION_LOG_MODES, NAVIGATION_FIELDS, PERIOD_NS
 from render import (
     aim_shot,
     camera_panel,
@@ -31,7 +31,7 @@ class WindowClosed(Exception):
 
 
 class Feed:
-    def __init__(self, ctx, ticks, nq, frames):
+    def __init__(self, ctx, ticks, nq, frames, automatic):
         self.ticks, self.nq = ticks, nq
         self.ready = ctx.Event()
         self.done = ctx.Event()
@@ -40,6 +40,9 @@ class Feed:
         self.rows = ctx.RawArray("d", ticks * (nq + 2))
         self.clock = ctx.RawArray("q", ticks)
         self.logs = ctx.RawArray("i", ticks * len(FIELDS))
+        self.navigation = (
+            ctx.RawArray("i", ticks * len(NAVIGATION_FIELDS)) if automatic else None
+        )
         self.pixels = ctx.RawArray("B", frames * HEIGHT * WIDTH * 3) if frames else None
 
     def arrays(self):
@@ -53,6 +56,10 @@ class Feed:
         }
         if self.pixels is not None:
             data["rgb"] = np.frombuffer(self.pixels, np.uint8).reshape(-1, HEIGHT, WIDTH, 3)
+        if self.navigation is not None:
+            data["navigation"] = np.frombuffer(self.navigation, np.int32).reshape(
+                self.ticks, -1
+            )
         return data
 
 
@@ -64,7 +71,8 @@ class LiveWindow:
 
     def start(self, folder, ticks, nq, frames):
         ctx = mp.get_context("spawn")
-        self.feed = Feed(ctx, ticks, nq, frames)
+        automatic = json.loads((folder / "config.json").read_text())["mode"] in MOTION_LOG_MODES
+        self.feed = Feed(ctx, ticks, nq, frames, automatic)
         self.data = self.feed.arrays()
         self.process = ctx.Process(
             target=display, args=(folder, self.feed, self.once, self.snapshot)
@@ -82,6 +90,8 @@ class LiveWindow:
             raise RuntimeError("The MuJoCo window exited unexpectedly")
         for name in ("time", "sample_ns", "qpos", "ground_z"):
             self.data[name][i] = trace[name][i]
+        if "navigation" in self.data:
+            self.data["navigation"][i] = trace["navigation"][i]
         if camera is not None:
             self.data["camera"][i] = trace["camera"][i]
             seq = int(trace["camera"][i, 0])
@@ -139,11 +149,14 @@ def show(folder, feed, once, snapshot, window, model, shot, context, width, heig
     source = mj.MjrRect(0, 0, width, height)
     arrays = feed.arrays()
     rgb = arrays.pop("rgb", None)
-    label = (
-        "跑步"
-        if json.loads((folder / "config.json").read_text())["mode"].endswith("run")
-        else "步行"
-    )
+    mode = json.loads((folder / "config.json").read_text())["mode"]
+    label = {
+        "auto": "自动走跑",
+        "jump": "跳跃",
+        "step": "跨栏",
+        "roll": "后滚翻",
+        "circuit": "连续动作",
+    }.get(mode, "跑步" if mode.endswith("run") else "步行")
     t, paused, shown, previous, frames = 0.0, False, False, None, 0
     last_title = None
 
@@ -199,7 +212,8 @@ def show(folder, feed, once, snapshot, window, model, shot, context, width, heig
         previous = t, framebuffer
         lower = pose_at(model, state, velocity, times, trace["qpos"], t)
         region = slice(max(0, lower - 100), min(n, lower + 101))
-        position = follow_positions(trace["qpos"][region], trace["ground_z"][region])[
+        motion = trace["navigation"][region] if "navigation" in trace else None
+        position = follow_positions(trace["qpos"][region], trace["ground_z"][region], motion)[
             lower - region.start
         ]
         aim_shot(model, state, shot, t, duration, position)

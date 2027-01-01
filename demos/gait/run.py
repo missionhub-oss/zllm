@@ -13,13 +13,13 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from build import CONFIG, HERE, ROOT, WORK, digest, reference_path, runner_sources
-from communication.bridge import ENGINES, PERIOD_NS, Board, Native
+from communication.bridge import ENGINES, NAVIGATION_FIELDS, PERIOD_NS, Board, Native
 from evaluate import evaluate
 from simulation.camera import FIELDS, RATES, CameraStream, feedback_timing
 from simulation.observe import record
 from simulation.robot import JOINTS, SIDES, fetch, make_scene
 from simulation.sensors import Instruments
-from simulation.terrain import FLAT, add_arguments, from_args
+from simulation.terrain import FLAT, Hurdle, add_arguments, from_args
 from simulation.track import Track
 
 
@@ -80,6 +80,12 @@ def initialize(assets, params, ref, terrain=FLAT, *, camera=True):
 
 
 def course_for_seed(terrain, seed):
+    if terrain.kind == "hurdle":
+        return Hurdle.draw(np.random.default_rng([seed, 650, 39]))
+    if terrain.kind == "route":
+        return replace(
+            terrain, variation=seed, friction_scale=conditions(seed)["friction"] / 0.85
+        )
     if terrain.kind == "track":
         if terrain.variation is not None:
             terrain = Track.field(seed) if terrain.order is not None else Track.varied(seed)
@@ -90,7 +96,9 @@ def course_for_seed(terrain, seed):
 def camera_options(terrain, build, camera, impair):
     supported = "vision.c" in build["sources"]
     if camera is None:
-        camera = "assist" if terrain and terrain.kind == "track" and supported else "off"
+        camera = (
+            "assist" if terrain and terrain.kind in ("track", "route") and supported else "off"
+        )
     if camera != "off" and not supported:
         raise ValueError("The selected firmware lacks camera support")
     if impair and camera == "off":
@@ -118,6 +126,10 @@ def trial(
 ):
     if backend != "qemu" and engine != "icount":
         raise ValueError("Engine selection requires QEMU")
+    if (gait in ("auto", "circuit")) != (terrain.kind == "route"):
+        raise ValueError("Automatic locomotion requires a route")
+    if terrain.kind == "route" and terrain.circuit != (gait == "circuit"):
+        raise ValueError("The circuit starts at the hurdle")
     started = time.monotonic()
     out.mkdir(parents=True, exist_ok=False)
     assets = fetch(WORK / "src/berkeley")
@@ -132,6 +144,8 @@ def trial(
         params["initial_lateral_m"] = rng.uniform(-0.12, 0.12)
         params["initial_yaw_deg"] = rng.uniform(-3.0, 3.0)
     mode = "track_" + gait if terrain.kind == "track" else gait
+    if gait in ("jump", "step", "roll") and camera is None:
+        camera = "monitor"
     camera, impair_camera = camera_options(terrain, build, camera, impair_camera)
     if camera_hz not in RATES or (camera == "off" and (camera_hz != 25 or pipeline)):
         raise ValueError("Select an active camera and a supported frame rate")
@@ -221,6 +235,8 @@ def trial(
         if viewer is not None:
             viewer.complete()
         info["clocks"] = ctl.clocks
+    if "navigation" in trace:
+        info["navigation_fields"] = NAVIGATION_FIELDS
     if stream is not None:
         info["camera_fields"] = FIELDS[: trace["camera"].shape[1]]
         info["video"] = stream.save(out, trace)
@@ -278,13 +294,14 @@ if __name__ == "__main__":
     parser.add_argument("--pipeline", action="store_true", help="Render during camera readout")
     add_arguments(parser)
     args = parser.parse_args()
+    terrain = from_args(args)
     trial(
         args.out.resolve(),
         args.backend,
         args.seed,
         args.plant,
         args.qemu,
-        from_args(args),
+        terrain,
         args.gait,
         args.tx_phase_us,
         args.camera,

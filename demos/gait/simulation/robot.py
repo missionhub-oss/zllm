@@ -169,7 +169,9 @@ def make_scene(assets, *, visual=True, friction=0.85, terrain=FLAT, camera=True)
             texuniform="true",
             specular="0.05",
         )
-        if terrain.kind == "track":
+        if hasattr(terrain, "dress"):
+            terrain.dress(root)
+        elif terrain.kind == "track":
             from simulation.surfaces import dress_track
 
             dress_track(root, terrain)

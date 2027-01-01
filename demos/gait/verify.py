@@ -6,7 +6,14 @@ from xml.etree import ElementTree as ET
 import numpy as np
 
 from build import CONFIG, HERE, WORK, digest, reference_path
-from communication.bridge import ENGINES, PERIOD_NS, SHELL_NS, START_NS, Native
+from communication.bridge import (
+    ENGINES,
+    NAVIGATION_FIELDS,
+    PERIOD_NS,
+    SHELL_NS,
+    START_NS,
+    Native,
+)
 from evaluate import evaluate
 from simulation.camera import (
     FIELDS,
@@ -200,7 +207,13 @@ def check_camera(directory, result, arrays, controller):
     np.testing.assert_array_equal(log[first, 1], capture_us)
     np.testing.assert_array_equal(log[first, 10], capture_us)
     clocks = result["clocks"]
-    complete = log[first, 19].astype(np.int64) * clocks["tick_ns"] - clocks["virtual_start_ns"]
+    # The mailbox packs the unsigned timer alongside signed vision measurements.
+    cycles = log[first, 19].view("<u4").astype(np.int64)
+    complete = cycles * clocks["tick_ns"] - clocks["virtual_start_ns"]
+    period_ns = (1 << 32) * clocks["tick_ns"]
+    complete += (
+        (times[delivery[published]] - complete + period_ns // 2) // period_ns
+    ) * period_ns
     latest = (
         times[first]
         if deterministic
@@ -213,12 +226,20 @@ def check_camera(directory, result, arrays, controller):
     if controller.camera == "monitor":
         np.testing.assert_array_equal(log[:, 16:18], 0)
     expected = np.zeros_like(log[:, :10])
+    widths = np.zeros(len(log), dtype=np.int32)
+    bearings = np.zeros(len(log), dtype=np.int32)
     for i, tick, stop in zip(published, first, np.r_[first[1:], len(times)]):
         controller.see(
             i + 1, int(times[exposure[i]] // 1000), rgb[i], arrays["input"][exposure[i]]
         )
         expected[tick:stop] = controller.view
+        if controller.automatic and controller.camera == "assist":
+            widths[tick:stop] = controller.width_mm
+            bearings[tick:stop] = controller.bearing_mrad
     np.testing.assert_array_equal(expected, log[:, :10])
+    if controller.automatic:
+        np.testing.assert_array_equal(widths, arrays["navigation"][:, 0])
+        np.testing.assert_array_equal(bearings, arrays["navigation"][:, 9])
     return expected
 
 
@@ -272,7 +293,27 @@ def replay_physics(directory, result, arrays, terrain, plan, mode):
         with np.load(directory / "camera.npz") as video:
             np.testing.assert_array_equal(stream.pixels[: stream.count], video["rgb"])
         np.testing.assert_array_equal(trace["camera"][:, :10], arrays["camera"][:, :10])
+    legacy = "navigation.c" not in result["build"]["sources"] and mode in (
+        "walk",
+        "run",
+        "track_walk",
+        "track_run",
+    )
     for key, values in trace.items():
+        if (
+            legacy
+            and key not in arrays
+            and key
+            in (
+                "foot_bottom",
+                "foot_span",
+                "body_contact_count",
+                "head_force_n",
+                "head_impulse_ns",
+                "wall_contact_count",
+            )
+        ):
+            continue
         if key not in ("wall_ns", "control_us", "guest_cycles", "camera"):
             np.testing.assert_array_equal(values, arrays[key], err_msg=key)
     with np.load(directory / "samples.npz") as raw:
@@ -384,11 +425,27 @@ def audit(directory, *, replay=True, physics=False, allow_host_timing=False):
         controller = Native(WORK, plan, mode, camera=camera)
         if camera != "off":
             views = check_camera(directory, result, arrays, controller)
+        if controller.motion_log:
+            if tuple(result["navigation_fields"]) != NAVIGATION_FIELDS:
+                raise ValueError("Motion telemetry fields differ from the receiver")
+            navigation = np.empty_like(arrays["navigation"])
+            if (
+                navigation.shape != (len(arrays["time"]), len(NAVIGATION_FIELDS))
+                or navigation.dtype != np.int32
+            ):
+                raise ValueError("Invalid motion telemetry")
         commands = np.empty_like(arrays["command"])
         for i, (sample, command) in enumerate(zip(arrays["input"], commands)):
             if camera != "off":
                 controller.view[:] = views[i]
+                if controller.automatic:
+                    controller.width_mm = int(arrays["navigation"][i, 0])
+                    controller.bearing_mrad = int(arrays["navigation"][i, 9])
             controller.apply(sample, command)
+            if controller.motion_log:
+                controller.navigation_report(navigation[i])
+        if controller.motion_log:
+            np.testing.assert_array_equal(navigation, arrays["navigation"])
         np.testing.assert_allclose(commands, arrays["command"], atol=3e-5, rtol=1e-5)
     terrain = load_course(result["terrain"]) if "terrain" in result else None
     if physics:

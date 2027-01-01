@@ -15,11 +15,22 @@ const label = document.querySelector('#label');
 const sensor = document.querySelector('#sensor');
 const front = document.querySelector('#front');
 const modeButtons = [...selector.querySelectorAll('button')];
+const modeNames = ['步行', '跑步', '步行', '跑步', '走跑切换', '跳跃', '跨栏', '后滚翻'];
+let changes = [];
+function showMode(time) {
+  if (!changes.length) return;
+  const current = changes.findLast(([at]) => time >= at);
+  const text = modeNames[current[1]];
+  if (label.textContent !== text) label.textContent = text;
+}
 function chooseMotion(change) {
   const paired = clip.trials.length === 2;
   selector.hidden = !paired;
   label.hidden = paired;
-  label.textContent = clip.trials[0].metadata.mode.endsWith('run') ? '跑步' : '步行';
+  const trial = clip.trials[0];
+  changes = trial.changes;
+  label.textContent = trial.metadata.mode.endsWith('run') ? '跑步' : '步行';
+  showMode(0);
   for (const button of modeButtons) {
     button.onclick = () => {
       for (const other of modeButtons) other.setAttribute('aria-pressed', String(button === other));
@@ -51,6 +62,7 @@ function film() {
   slider.max = 1000;
   slider.oninput = () => { video.pause(); video.currentTime = video.duration * slider.value / 1000; };
   video.ontimeupdate = () => {
+    showMode(video.currentTime);
     if (video.duration) slider.value = 1000 * video.currentTime / video.duration;
   };
   chooseMotion(trial => {
@@ -258,6 +270,7 @@ function draw(now) {
   }
   then = now;
   const i = Math.floor(frame);
+  showMode(frame / clip.fps);
   slider.value = String(i);
   if (!sensor.hidden) {
     syncSensor();

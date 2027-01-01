@@ -6,11 +6,61 @@ from xml.etree import ElementTree as ET
 import mujoco as mj
 import numpy as np
 
+from simulation.route import ROUTES, Route
 from simulation.terrain import FLAT, Terrain, load_course, mixed_course
 from simulation.track import FINISH_M, Track
 
 
 class TerrainTest(unittest.TestCase):
+    def test_route_reconstruction(self):
+        def height(model, data, hit, x):
+            return 1.0 - mj.mj_ray(
+                model,
+                data,
+                np.array([x, 0.0, 1.0]),
+                np.array([0.0, 0.0, -1.0]),
+                None,
+                True,
+                -1,
+                hit,
+            )
+
+        for family in ROUTES:
+            for seed in (104, 146):
+                with self.subTest(family=family, seed=seed):
+                    route = Route(family, seed, circuit=True)
+                    saved = load_course(asdict(route))
+                    self.assertEqual(route.sections, saved.sections)
+                    self.assertEqual(route.hurdle, saved.hurdle)
+                    self.assertNotEqual(route.sections, Route(family, seed + 1).sections)
+                    for a, b in pairwise(route.sections):
+                        self.assertEqual(a.points[-1], b.points[0])
+                    self.assertLess(min(zone.width for zone in route.sections), 1.75)
+                    self.assertGreater(max(zone.width for zone in route.sections), 1.92)
+                    root = ET.Element("mujoco")
+                    route.add_ground(ET.SubElement(root, "worldbody"))
+                    model = mj.MjModel.from_xml_string(ET.tostring(root, encoding="unicode"))
+                    data = mj.MjData(model)
+                    mj.mj_forward(model, data)
+                    hit = np.empty(1, dtype=np.int32)
+                    self.assertAlmostEqual(
+                        height(model, data, hit, route.hurdle.center), route.hurdle.height
+                    )
+                    self.assertEqual(model.geom(hit[0]).name, "floor_hurdle")
+                    self.assertAlmostEqual(height(model, data, hit, route.finish), 0.0)
+                    self.assertEqual(
+                        route.index(model.geom(hit[0]).name), len(route.sections) - 1
+                    )
+                    for j in (5, 7):
+                        section = route.sections[j]
+                        for a, b in pairwise(section.points):
+                            self.assertAlmostEqual(
+                                height(model, data, hit, (a[0] + b[0]) / 2), (a[1] + b[1]) / 2
+                            )
+                            self.assertAlmostEqual(
+                                model.geom(hit[0]).friction[0], section.friction
+                            )
+
     def test_shuffled_sections_match_collision_geometry(self):
         layouts = set()
         for seed in (101, 102, 103, 104, 105, 106):

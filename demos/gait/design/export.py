@@ -13,7 +13,7 @@ FIELDS.extend(["left_load", "pitch_rad", "roll_rad", "yaw_rad"])
 STAGES = ("level", "uphill", "downhill", "start", "stop")
 
 
-def samples(path, transition):
+def samples(path, transition, count=None):
     with np.load(path) as data:
         if np.max(np.abs(data["residual"])) > 0.001:
             raise ValueError(f"Unbalanced motion in {path}")
@@ -21,7 +21,7 @@ def samples(path, transition):
         q = data["q"] if transition else data["full"]
         torque = data["tau"] if transition else data["effort"][6:]
         n = w.shape[1]
-        if n != (40 if transition else 25):
+        if n != (count or (40 if transition else 25)):
             raise ValueError(f"Unexpected sample count in {path}")
         left = w[2] / (w[2] + w[8])
         return np.column_stack((q[6:20, :n].T, torque.T, left, q[4, :n], q[3, :n], q[5, :n]))
@@ -29,9 +29,13 @@ def samples(path, transition):
 
 def export(paths, out):
     segments = [samples(p, i >= 3) for i, p in enumerate(paths)]
+    write_table(STAGES, segments, out)
+
+
+def write_table(stages, segments, out):
     with out.open("w", encoding="ascii") as stream:
         print("stage,knot," + ",".join(FIELDS), file=stream)
-        for label, values in zip(STAGES, segments, strict=True):
+        for label, values in zip(stages, segments, strict=True):
             for index, row in enumerate(values):
                 print(label, index, *map(repr, row.tolist()), sep=",", file=stream)
 

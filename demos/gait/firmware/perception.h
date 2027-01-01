@@ -4,7 +4,7 @@
 
 #include "link.h"
 
-int perception_start(void);
+int perception_start(int survey);
 void perception_sample(const struct hw_input *input, struct camera_log *log);
 
 #endif
