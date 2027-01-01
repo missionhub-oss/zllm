@@ -1,3 +1,6 @@
+import atexit
+import multiprocessing
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
@@ -12,7 +15,7 @@ from surfaces import apply_textures
 
 WIDTH = 160
 HEIGHT = 120
-PERIOD_NS = 40_000_000
+RATES = (25, 50)
 READOUT_NS = 8_000_000
 FIELDS = (
     "sequence",
@@ -38,16 +41,25 @@ FIELDS = (
 )
 
 
-def schedule(ticks, seed):
-    due = np.arange(0, ticks * CONTROL_NS, PERIOD_NS, dtype=np.int64)
+def schedule(ticks, seed, hz=25):
+    if hz not in RATES:
+        raise ValueError(f"Unsupported camera frequency {hz}")
+    due = np.arange(0, ticks * CONTROL_NS, 1_000_000_000 // hz, dtype=np.int64)
     readout = np.full(len(due), READOUT_NS, dtype=np.int64)
     lost = np.zeros(len(due), bool)
     if seed is not None:
+        # Preserve the original readout times, losses and 240 ms outage at both rates.
+        stride = hz // 25
         rng = np.random.default_rng([seed, 650, 25])
-        readout += rng.integers(0, 3, size=len(due)) * CONTROL_NS
-        lost = rng.random(len(due)) < 0.02
-        blackout = int(rng.integers(120, 520))
-        lost[blackout : blackout + 6] = True
+        count = len(due[::stride])
+        readout[::stride] += rng.integers(0, 3, size=count) * CONTROL_NS
+        lost[::stride] = rng.random(count) < 0.02
+        blackout = int(rng.integers(120, 520)) * stride
+        if stride == 2:
+            count = len(due[1::2])
+            readout[1::2] += rng.integers(0, 3, size=count) * CONTROL_NS
+            lost[1::2] = rng.random(count) < 0.02
+        lost[blackout : blackout + 6 * stride] = True
     return due, due + readout, lost
 
 
@@ -110,10 +122,53 @@ class HeadCamera:
         self.renderer.close()
 
 
+def _open_optics(scene):
+    global _optics
+    _optics = HeadCamera(scene)
+    atexit.register(_optics.close)
+
+
+def _render_snapshot(qpos):
+    pixels = np.empty((HEIGHT, WIDTH, 3), np.uint8)
+    _optics.expose(qpos, pixels)
+    return pixels
+
+
+class PipelinedCamera:
+    """Render one exposure during the simulated readout interval."""
+
+    def __init__(self, scene):
+        self.worker = ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn"))
+        try:
+            self.worker.submit(_open_optics, scene).result()
+        except BaseException:
+            self.worker.shutdown()
+            raise
+        self.job = None
+
+    def collect(self):
+        if self.job is not None:
+            job, self.job = self.job, None
+            self.destination[:] = job.result()
+
+    def expose(self, qpos, pixels):
+        # Keep even the exposures intentionally lost by the sensor.
+        self.collect()
+        self.destination = pixels
+        self.job = self.worker.submit(_render_snapshot, qpos.copy())
+
+    def close(self):
+        try:
+            self.collect()
+        finally:
+            self.worker.shutdown()
+
+
 class CameraStream:
-    def __init__(self, scene, ticks, seed=None):
-        self.camera = HeadCamera(scene)
-        self.due, self.ready, self.lost = schedule(ticks, seed)
+    def __init__(self, scene, ticks, seed=None, hz=25, *, replay_frames=None, pipeline=False):
+        self.due, self.ready, self.lost = schedule(ticks, seed, hz)
+        self.camera = PipelinedCamera(scene) if pipeline else HeadCamera(scene)
+        self.replay_frames = replay_frames
         self.pixels = np.empty((len(self.due), HEIGHT, WIDTH, 3), np.uint8)
         self.exposure = np.full(len(self.due), -1, np.int32)
         self.delivery = np.full(len(self.due), -1, np.int32)
@@ -122,6 +177,17 @@ class CameraStream:
 
     def capture(self, ctl, trace, tick, qpos):
         now = ctl.elapsed_ns
+        self.arrived = None
+        i = self.pending
+        if i is not None and now >= self.ready[i]:
+            if isinstance(self.camera, PipelinedCamera):
+                self.camera.collect()
+            self.delivery[i] = tick
+            self.arrived = i
+            if isinstance(ctl, Board):
+                stamp = int(trace["sample_ns"][self.exposure[i]] // 1000)
+                ctl.publish_frame(i + 1, stamp, self.pixels[i])
+            self.pending = None
         if self.count < len(self.due) and now >= self.due[self.count]:
             i = self.count
             self.camera.expose(qpos, self.pixels[i])
@@ -129,13 +195,17 @@ class CameraStream:
             if not self.lost[i]:
                 self.pending = i
             self.count += 1
-        i = self.pending
-        if i is not None and now >= self.ready[i]:
-            self.delivery[i] = tick
-            if isinstance(ctl, Board):
-                stamp = int(trace["sample_ns"][self.exposure[i]] // 1000)
-                ctl.publish_frame(i + 1, stamp, self.pixels[i])
-            self.pending = None
+        if self.replay_frames is not None:
+            seq = int(self.replay_frames[tick])
+            if seq != ctl.view[0]:
+                if not 0 < seq <= self.count or self.delivery[seq - 1] < 0:
+                    raise ValueError("Frame selected before delivery")
+                self._process(ctl, trace, seq - 1)
+
+    def _process(self, ctl, trace, i):
+        exposure = self.exposure[i]
+        stamp = int(trace["sample_ns"][exposure] // 1000)
+        ctl.see(i + 1, stamp, self.pixels[i], trace["input"][exposure])
 
     def observe(self, ctl, trace, tick):
         log = trace["camera"][tick]
@@ -144,11 +214,8 @@ class CameraStream:
             ctl.camera_report(log, previous, self.pixels[: self.count])
         else:
             log[:10] = ctl.view
-            i = self.count - 1
-            if i >= 0 and self.delivery[i] == tick:
-                exposure = self.exposure[i]
-                stamp = int(trace["sample_ns"][exposure] // 1000)
-                ctl.see(i + 1, stamp, self.pixels[i], trace["input"][exposure])
+            if self.arrived is not None and self.replay_frames is None:
+                self._process(ctl, trace, self.arrived)
 
     def save(self, directory, trace):
         np.savez_compressed(
@@ -158,6 +225,22 @@ class CameraStream:
             delivery=self.delivery[: self.count],
         )
         return statistics(trace, self.count, int(self.lost[: self.count].sum()))
+
+
+def feedback_timing(trace):
+    log = trace["camera"]
+    valid = log[:, 0] > 0
+    updates = np.diff(log[:, 0], prepend=0) > 0
+    if not updates.any():
+        raise ValueError("No valid visual feedback")
+    command_ns = trace["sample_ns"] + trace["response_ns"].astype(np.int64)
+    age_ms = (command_ns - log[:, 1].astype(np.int64) * 1000) / 1e6
+    return {
+        "age_at_command_ms_p50": float(np.median(age_ms[valid])),
+        "age_at_command_ms_p95": float(np.percentile(age_ms[valid], 95)),
+        "first_command_ms_p50": float(np.median(age_ms[updates])),
+        "first_command_ms_p99": float(np.percentile(age_ms[updates], 99)),
+    }
 
 
 def statistics(trace, exposures, lost):

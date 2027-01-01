@@ -12,9 +12,9 @@ import mujoco as mj
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from bridge import PERIOD_NS, Board, Native
+from bridge import ENGINES, PERIOD_NS, Board, Native
 from build import CONFIG, HERE, ROOT, WORK, digest, reference_path
-from camera import FIELDS, CameraStream
+from camera import FIELDS, RATES, CameraStream, feedback_timing
 from evaluate import evaluate
 from observe import record
 from robot import JOINTS, SIDES, fetch, make_scene
@@ -110,7 +110,13 @@ def trial(
     tx_phase_us=None,
     camera=None,
     impair_camera=False,
+    *,
+    engine="icount",
+    camera_hz=25,
+    pipeline=False,
 ):
+    if backend != "qemu" and engine != "icount":
+        raise ValueError("Engine selection requires QEMU")
     started = time.monotonic()
     out.mkdir(parents=True, exist_ok=False)
     assets = fetch(WORK / "src/berkeley")
@@ -126,6 +132,8 @@ def trial(
         params["initial_yaw_deg"] = rng.uniform(-3.0, 3.0)
     mode = "track_" + gait if terrain.kind == "track" else gait
     camera, impair_camera = camera_options(terrain, build, camera, impair_camera)
+    if camera_hz not in RATES or (camera == "off" and (camera_hz != 25 or pipeline)):
+        raise ValueError("Select an active camera and a supported frame rate")
     path = reference_path(mode)
     if path.name not in build["sources"]:
         raise RuntimeError(
@@ -158,6 +166,8 @@ def trial(
         "terrain": asdict(terrain),
         "mode": mode,
         "camera": camera,
+        "camera_hz": camera_hz if camera != "off" else 0,
+        "pipeline": pipeline,
         "camera_seed": seed if impair_camera else None,
         "compass": compass,
         "started_utc": datetime.now(UTC).isoformat(),
@@ -177,15 +187,30 @@ def trial(
     if backend == "qemu":
         info["qemu_binary"] = digest(binary)
         info["qemu_source"] = CONFIG["qemu"]["revision"] if not qemu else None
+        info["engine"] = engine
     write_json(out / "config.json", info)
     with ExitStack() as stack:
         stream = None
         if camera != "off":
-            stream = CameraStream(out / "scene.xml", len(reference), info["camera_seed"])
+            stream = CameraStream(
+                out / "scene.xml",
+                len(reference),
+                info["camera_seed"],
+                camera_hz,
+                pipeline=pipeline,
+            )
             stack.callback(stream.camera.close)
         if backend == "qemu":
             ctl = Board(
-                stack, WORK, out, binary, len(reference), build["policy_id"], mode, camera
+                stack,
+                WORK,
+                out,
+                binary,
+                len(reference),
+                build["policy_id"],
+                mode,
+                camera,
+                engine=engine,
             )
         else:
             ctl = Native(WORK, reference, mode, camera=camera)
@@ -194,7 +219,10 @@ def trial(
     if stream is not None:
         info["camera_fields"] = FIELDS[: trace["camera"].shape[1]]
         info["video"] = stream.save(out, trace)
+        if backend == "qemu":
+            info["feedback_timing"] = feedback_timing(trace)
     info["wall_s"] = time.monotonic() - started
+    info["loop_wall_s"] = float(trace["wall_ns"][-1]) * 1e-9
     info["control_frames"] = len(trace["time"])
     info["missed_deadlines"] = int(trace["clock_ns"][-1] // PERIOD_NS - len(trace["time"]))
     info["mechanical_steps"] = plant.steps
@@ -240,6 +268,9 @@ if __name__ == "__main__":
     parser.add_argument("--plant", choices=("electric", "ideal"), default="electric")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--qemu", type=Path, default=os.getenv("WALK_QEMU"))
+    parser.add_argument("--engine", choices=ENGINES, default="icount")
+    parser.add_argument("--camera-hz", type=int, choices=RATES, default=25)
+    parser.add_argument("--pipeline", action="store_true", help="Render during camera readout")
     add_arguments(parser)
     args = parser.parse_args()
     trial(
@@ -253,4 +284,7 @@ if __name__ == "__main__":
         args.tx_phase_us,
         args.camera,
         args.impair_camera,
+        engine=args.engine,
+        camera_hz=args.camera_hz,
+        pipeline=args.pipeline,
     )

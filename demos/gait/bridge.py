@@ -26,6 +26,11 @@ HEADER = struct.Struct("<6I2Q65s")
 PERIOD_NS = 4_000_000
 SHELL_NS = 250_000_000
 START_NS = 500_000_000
+ENGINES = {
+    "icount": ["-accel", "tcg,thread=single", "-icount", "shift=4,align=off,sleep=off"],
+    "tcg": ["-accel", "tcg,thread=single"],
+    "mttcg": ["-accel", "tcg,thread=multi"],
+}
 
 
 class Native:
@@ -96,7 +101,18 @@ class Native:
 
 class Board:
     def __init__(
-        self, stack: ExitStack, work, run, binary, frames, policy_id, mode="walk", camera="off"
+        self,
+        stack: ExitStack,
+        work,
+        run,
+        binary,
+        frames,
+        policy_id,
+        mode="walk",
+        camera="off",
+        *,
+        engine="icount",
+        probe=None,
     ):
         self.io = ct.CDLL(str(work / "transport.so"))
         common = [ct.c_void_p, ct.c_void_p, ct.c_uint32, ct.c_void_p]
@@ -104,7 +120,8 @@ class Board:
         self.io.hw_receive.argtypes = common + [ct.c_void_p]
         tmp = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=work)))
         self.run = run
-        self.clocks = {"source": "QEMU_CLOCK_VIRTUAL"}
+        self.engine = engine
+        self.clocks = {"source": "QEMU_CLOCK_VIRTUAL", "engine": engine}
         self.stops = 0
         with (tmp / "ram").open("w+b") as ram:
             ram.truncate(2 << 30)
@@ -127,10 +144,7 @@ class Board:
             "8",
             "-m",
             "2G",
-            "-accel",
-            "tcg,thread=single",
-            "-icount",
-            "shift=4,align=off,sleep=off",
+            *ENGINES[engine],
             "-nic",
             "none",
             "-display",
@@ -147,6 +161,8 @@ class Board:
         ]
         for bus in range(4):
             command.extend(["-object", f"can-bus,id=walkcan{bus}"])
+        if probe is not None:
+            command.extend(["-plugin", probe])
         self.clocks["command"] = [
             Path(arg).name if Path(arg).is_absolute() else arg for arg in command
         ]
@@ -161,7 +177,7 @@ class Board:
         )
         stack.callback(self._stop)
         self.qmp = stack.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
-        self.qmp.settimeout(5)
+        self.qmp.settimeout(10 if engine == "tcg" else 5)
         until = time.monotonic() + 15
         while True:
             try:
@@ -178,7 +194,12 @@ class Board:
             raise RuntimeError("No QMP greeting")
         self.query("qmp_capabilities")
         # Arm a virtual deadline before the first instruction, including the idle boot interval.
-        self.clocks["shell_ready_ns"] = self.advance_to(SHELL_NS)
+        # Let all eight CPUs complete the serial TCG boot before the first pause.
+        ready = self.advance_to(4_000_000_000 if engine == "tcg" else SHELL_NS)
+        if engine != "icount":
+            while not HEADER.unpack_from(self.mapping)[1] and ready < 12_000_000_000:
+                ready = self.advance_to(ready + 250_000_000)
+        self.clocks["shell_ready_ns"] = ready
         self._expect(1)
         abi, _, _, _, n, hz, _, _, identifier = HEADER.unpack_from(self.mapping)
         if abi != ABI or not n or identifier.rstrip(b"\0").decode() != policy_id:
@@ -197,12 +218,18 @@ class Board:
         for n, byte in enumerate((command + "\r").encode("ascii"), 1):
             self.proc.stdin.write(bytes([byte]))
             self.proc.stdin.flush()
-            self.advance_to(SHELL_NS + n * PERIOD_NS)
-        self.origin = self.advance_to(START_NS)
+            deadline = SHELL_NS + n * PERIOD_NS if engine == "icount" else ready + PERIOD_NS
+            ready = self.advance_to(deadline)
+        self.origin = self.advance_to(max(START_NS, ready + 50_000_000))
+        if engine != "icount":
+            limit = self.origin + 2_000_000_000
+            while HEADER.unpack_from(self.mapping)[1] == 1 and self.origin < limit:
+                self.origin = self.advance_to(self.origin + 250_000_000)
         self._expect(2)
         if HEADER.unpack_from(self.mapping)[4] != frames:
             raise RuntimeError("Firmware selected the wrong motion")
-        self.clocks["start_icount"] = self.query("query-replay")["icount"]
+        if engine == "icount":
+            self.clocks["start_icount"] = self.query("query-replay")["icount"]
         self.clocks["virtual_start_ns"] = self.origin
         self.elapsed_ns = 0
 
@@ -308,7 +335,8 @@ class Board:
         if HEADER.unpack_from(self.mapping)[4] == count:
             self._expect(3)
         self.clocks["virtual_stop_ns"] = self.clock()
-        self.clocks["stop_icount"] = self.query("query-replay")["icount"]
+        if self.engine == "icount":
+            self.clocks["stop_icount"] = self.query("query-replay")["icount"]
         self.clocks["wall_total_ns"] = time.monotonic_ns() - self.started
         magic, version, size, capacity, head, total, dropped = struct.unpack_from(
             "<4sHHIIQQ", self.mapping, TRACE_OFFSET

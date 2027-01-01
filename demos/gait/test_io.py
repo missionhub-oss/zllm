@@ -18,8 +18,13 @@ def exercise_camera(run, folder, qemu, build, frames, mode):
     with np.load(run / "trace.npz") as trace, np.load(run / "camera.npz") as video:
         reports = trace["report"][:70]
         times = trace["sample_ns"][:70] // 1000
-        pixels = video["rgb"][:7]
-        exposure = video["exposure"][:7]
+        # Feed the same seven exposure instants at either acquisition rate.
+        exposure = video["exposure"]
+        slots = np.searchsorted(exposure, np.arange(0, 70, 10))
+        if slots[-1] >= len(exposure):
+            raise ValueError("Record at least 280 ms of video first")
+        pixels = video["rgb"][slots]
+        exposure = exposure[slots]
     if len(pixels) != 7 or len(reports) != 70:
         raise ValueError("Record at least 280 ms of video first")
     command = np.empty((PORT_FRAMES, 3), np.uint32)

@@ -5,9 +5,17 @@ from xml.etree import ElementTree as ET
 
 import numpy as np
 
-from bridge import PERIOD_NS, SHELL_NS, START_NS, Native
+from bridge import ENGINES, PERIOD_NS, SHELL_NS, START_NS, Native
 from build import CONFIG, HERE, WORK, digest, reference_path
-from camera import FIELDS, HEIGHT, WIDTH, CameraStream, schedule, statistics
+from camera import (
+    FIELDS,
+    HEIGHT,
+    WIDTH,
+    CameraStream,
+    feedback_timing,
+    schedule,
+    statistics,
+)
 from contacts import flight_events
 from evaluate import evaluate
 from sensors import DT_NS
@@ -154,7 +162,9 @@ def check_camera(directory, result, arrays, controller):
         raise ValueError("Invalid camera telemetry layout")
     with np.load(directory / "camera.npz") as video:
         rgb, exposure, delivery = video["rgb"], video["exposure"], video["delivery"]
-    due, ready, lost = schedule(len(controller.reference), result["camera_seed"])
+    due, ready, lost = schedule(
+        len(controller.reference), result["camera_seed"], result.get("camera_hz", 25)
+    )
     n = int(np.searchsorted(due, times[-1], side="right"))
     if rgb.shape != (n, HEIGHT, WIDTH, 3) or rgb.dtype != np.uint8:
         raise ValueError("Incomplete RGB888 recording")
@@ -164,10 +174,23 @@ def check_camera(directory, result, arrays, controller):
     np.testing.assert_array_equal(delivery, scheduled)
     if result["video"] != statistics(arrays, n, int(lost[:n].sum())):
         raise ValueError("Inconsistent camera metrics")
+    if "feedback_timing" in result and result["feedback_timing"] != feedback_timing(arrays):
+        raise ValueError("Inconsistent feedback timing")
     np.testing.assert_array_equal(log[:, 15], 0)
     np.testing.assert_array_equal(log[:, 13:15], 0)
-    published = np.flatnonzero((delivery >= 0) & (delivery + 1 < len(times)))
-    first = delivery[published] + 1
+    deterministic = result.get("engine", "icount") == "icount"
+    if deterministic:
+        published = np.flatnonzero((delivery >= 0) & (delivery + 1 < len(times)))
+        first = delivery[published] + 1
+    else:
+        first = np.flatnonzero(np.diff(log[:, 0], prepend=0) > 0)
+        published = log[first, 0] - 1
+        delivered = np.flatnonzero(delivery >= 0)
+        np.testing.assert_array_equal(published, delivered[: len(first)])
+        if np.any(delivery[delivered[len(first) :]] < len(times) - 2):
+            raise ValueError("Missing camera results")
+        if np.any(delivery[published] > first):
+            raise ValueError("Frame read before DMA submission")
     sequences = np.zeros(len(times), "<i4")
     sequences[first] = published + 1
     np.testing.assert_array_equal(log[:, 0], np.maximum.accumulate(sequences))
@@ -178,7 +201,12 @@ def check_camera(directory, result, arrays, controller):
     np.testing.assert_array_equal(log[first, 10], capture_us)
     clocks = result["clocks"]
     complete = log[first, 19].astype(np.int64) * clocks["tick_ns"] - clocks["virtual_start_ns"]
-    if np.any(complete < times[first - 1] + 500000 - 50) or np.any(complete > times[first]):
+    latest = (
+        times[first]
+        if deterministic
+        else times[first] + arrays["response_ns"][first].astype(np.int64)
+    )
+    if np.any(complete < times[delivery[published]] + 500000 - 50) or np.any(complete > latest):
         raise ValueError("Vision completed outside the DMA and control interval")
     if np.any(log[first, 11] <= 0) or np.any(log[first, 11] >= 4000):
         raise ValueError("Invalid vision processing time")
@@ -219,13 +247,22 @@ def replay_physics(directory, result, arrays, terrain, plan, mode):
         plan,
         result.get("compass", False),
     )
-    # Only the two timing arrays enter the new simulation. Recompute every sensor sample.
+    # Replay timing, never the recorded image features or actuator commands.
     timing = arrays["clock_ns"], arrays["response_ns"]
     camera = result.get("camera", "off")
     controller = Native(WORK, plan, mode, timing=timing, camera=camera)
     stream = None
     if camera != "off":
-        stream = CameraStream(directory / "scene.xml", len(plan), result["camera_seed"])
+        selection = (
+            arrays["camera"][:, 0] if result.get("engine", "icount") != "icount" else None
+        )
+        stream = CameraStream(
+            directory / "scene.xml",
+            len(plan),
+            result["camera_seed"],
+            result.get("camera_hz", 25),
+            replay_frames=selection,
+        )
     try:
         trace, contact = record(controller, plant, len(plan), terrain, stream)
     finally:
@@ -250,17 +287,25 @@ def replay_physics(directory, result, arrays, terrain, plan, mode):
             )
 
 
-def audit(directory, *, replay=True, physics=False):
+def audit(directory, *, replay=True, physics=False, allow_host_timing=False):
     result = json.loads((directory / "result.json").read_text())
     if result["backend"] != "qemu" or result["clocks"]["source"] != "QEMU_CLOCK_VIRTUAL":
         raise ValueError("This verifier requires a QEMU run")
     clocks = result["clocks"]
-    if not {"-S", "-icount", "shift=4,align=off,sleep=off", "tcg,thread=single"}.issubset(
-        clocks["command"]
+    engine = result.get("engine", "icount")
+    if engine != "icount" and not allow_host_timing:
+        raise ValueError("Host timing recordings require --allow-host-timing")
+    if engine not in ENGINES or clocks.get("engine", "icount") != engine:
+        raise ValueError("Unexpected execution engine")
+    command = clocks["command"]
+    if not {"-S", *ENGINES[engine]}.issubset(command) or ("-icount" in command) != (
+        engine == "icount"
     ):
         raise ValueError("Unexpected virtual clock configuration")
     for field, expected in (("shell_ready_ns", SHELL_NS), ("virtual_start_ns", START_NS)):
-        if not expected <= clocks[field] < expected + DT_NS:
+        if clocks[field] < expected or (
+            engine == "icount" and clocks[field] >= expected + DT_NS
+        ):
             raise ValueError(f"Invalid virtual start time for {field}")
     for name, checksum in result["evidence"].items():
         if digest(directory / name) != checksum:
@@ -275,8 +320,14 @@ def audit(directory, *, replay=True, physics=False):
     if not all(len(v) == n and np.isfinite(v).all() for v in arrays.values()):
         raise ValueError("Incomplete or nonfinite samples")
     np.testing.assert_array_equal(times, np.r_[0, ticks[:-1]])
-    if not np.all((ticks > times) & (ticks % PERIOD_NS < DT_NS)):
+    if not np.all(
+        (ticks // PERIOD_NS > times // PERIOD_NS) & (ticks // DT_NS > times // DT_NS)
+    ):
         raise ValueError("Virtual deadline or physical synchronization error")
+    if engine == "icount" and not np.all(ticks % PERIOD_NS < DT_NS):
+        raise ValueError("Unexpected icount deadline jitter")
+    if result["missed_deadlines"] != int(ticks[-1] // PERIOD_NS - n):
+        raise ValueError("Invalid count of missed control periods")
     np.testing.assert_allclose(arrays["time"], ticks // DT_NS * DT_NS * 1e-9, rtol=0, atol=1e-9)
     if ticks[-1] != result["clocks"]["virtual_stop_ns"] - result["clocks"]["virtual_start_ns"]:
         raise ValueError("QMP time range differs from trace")
@@ -306,7 +357,10 @@ def audit(directory, *, replay=True, physics=False):
     if mode != configuration.get("mode", "walk"):
         raise ValueError("Motion differs from the launch configuration")
     camera = result.get("camera", "off")
-    if any(configuration.get(k) != result.get(k) for k in ("camera", "camera_seed")):
+    if any(
+        configuration.get(k) != result.get(k)
+        for k in ("engine", "camera", "camera_seed", "camera_hz")
+    ):
         raise ValueError("Camera settings differ from the launch configuration")
     if camera != "off" and (
         f"Camera {camera}" not in uart or "camera.npz" not in result["evidence"]
@@ -354,13 +408,23 @@ if __name__ == "__main__":
     parser.add_argument("run", type=Path)
     parser.add_argument("--compare", type=Path)
     parser.add_argument(
+        "--allow-host-timing",
+        action="store_true",
+        help="Use recorded host paced deadlines and frame availability",
+    )
+    parser.add_argument(
         "--physics", action="store_true", help="Recompute physics from the recorded QEMU timing"
     )
     args = parser.parse_args()
-    record = audit(args.run, physics=args.physics)
+    record = audit(args.run, physics=args.physics, allow_host_timing=args.allow_host_timing)
     if args.compare:
-        other = audit(args.compare)
+        other = audit(args.compare, allow_host_timing=args.allow_host_timing)
         compare = ("settings", "plant", "terrain", "mode", "camera", "camera_seed", "policy_id")
+        if (record.get("engine", "icount"), record.get("camera_hz", 25)) != (
+            other.get("engine", "icount"),
+            other.get("camera_hz", 25),
+        ):
+            raise ValueError("Engine or camera frequency differs")
         if any(record.get(k) != other.get(k) for k in compare):
             raise ValueError("Initial conditions differ")
         with (

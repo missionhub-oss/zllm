@@ -73,6 +73,7 @@ def recording(directory):
             with np.load(directory / "camera.npz") as video:
                 trace["rgb"] = video["rgb"]
             trace["camera"] = archive["camera"]
+            trace["camera_hz"] = result.get("camera_hz", 25)
             trace["sample_ns"] = archive["sample_ns"]
     trace["metadata"] = {
         "git": result["git"],
@@ -124,6 +125,7 @@ def inset(rgb, trace, t):
 def sensor_movie(trace, path):
     if "rgb" not in trace:
         raise ValueError("The selected recording has no camera")
+    hz = trace["camera_hz"]
     cmd = [
         "ffmpeg",
         "-nostdin",
@@ -137,7 +139,7 @@ def sensor_movie(trace, path):
         "-s",
         f"{WIDTH}x{HEIGHT}",
         "-r",
-        "25",
+        str(hz),
         "-i",
         "-",
         "-an",
@@ -156,8 +158,8 @@ def sensor_movie(trace, path):
         str(path),
     ]
     with subprocess.Popen(cmd, stdin=subprocess.PIPE) as proc:
-        for t in np.arange(0, trace["time"][-1], 0.04):
-            pixels, _ = received(trace, t + 0.020)
+        for t in np.arange(0, trace["time"][-1], 1.0 / hz):
+            pixels, _ = received(trace, t + 0.5 / hz)
             proc.stdin.write(
                 pixels.tobytes() if pixels is not None else bytes(WIDTH * HEIGHT * 3)
             )

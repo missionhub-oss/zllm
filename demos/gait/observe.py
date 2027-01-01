@@ -78,7 +78,14 @@ def record(controller, plant, n, terrain=FLAT, camera=None):
         plant.dispatch(tx, command, now, delay, trace["command_due_ns"][i])
         if not np.isfinite(command).all():
             raise RuntimeError("Nonfinite control output")
-        plant.advance(controller.elapsed_ns, ground)
+        try:
+            plant.advance(controller.elapsed_ns, ground)
+        except RuntimeError as error:
+            error.add_note(
+                f"Tick {i + 1}: sample {now} ns, stop {controller.elapsed_ns} ns, "
+                f"command response {delay} ns, mechanical step {plant.steps}"
+            )
+            raise
         ground.measure(i)
         trace["time"][i] = d.time
         trace["clock_ns"][i] = controller.elapsed_ns

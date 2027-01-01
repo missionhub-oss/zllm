@@ -75,6 +75,8 @@ if __name__ == "__main__":
     parser.add_argument("--out", type=Path)
     parser.add_argument("--build-only", action="store_true")
     parser.add_argument("--no-video", action="store_true")
+    parser.add_argument("--camera-hz", type=int, choices=(25, 50), default=25)
+    parser.add_argument("--pipeline", action="store_true", help="Render during camera readout")
     add_arguments(parser, paired=True)
     args = parser.parse_args()
     terrain = from_args(args)
@@ -83,7 +85,9 @@ if __name__ == "__main__":
     run(python, HERE / "build.py", *options)
     if not args.build_only:
         out = args.out.resolve() if args.out else WORK / "runs" / f"ax650-{time.time_ns()}"
-        course = ["--terrain", args.terrain]
+        course = ["--terrain", args.terrain, "--camera-hz", str(args.camera_hz)]
+        if args.pipeline:
+            course.append("--pipeline")
         if args.camera:
             course += ["--camera", args.camera]
         if args.impair_camera:
