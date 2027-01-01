@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include <errno.h>
+#include <math.h>
 #include <stdint.h>
 #include <string.h>
 #include <zephyr/irq.h>
@@ -18,6 +19,13 @@ static struct zllm_tlog_ring trace;
 static K_SEM_DEFINE(start_walk, 0, 1);
 static K_SEM_DEFINE(frame_ready, 0, 1);
 DEVICE_MMIO_TOPLEVEL_STATIC(gateway, DT_NODELABEL(gateway));
+
+#ifdef HW_VISION_API
+BUILD_ASSERT(offsetof(struct hw_mailbox, camera) == 432);
+BUILD_ASSERT(sizeof(struct camera_log) == 80);
+static const char *const camera_modes[] = {"off", "monitor", "assist"};
+static uint32_t camera_mode;
+#endif
 
 #ifdef HW_MOTION_API
 static const char *const motion_names[HW_MOTIONS] = {"walk", "run", "track_walk", "track_run"};
@@ -85,6 +93,20 @@ static int walk_start(const struct shell *sh, size_t argc, char **argv)
     }
 #ifdef HW_MOTION_API
     uint32_t mode = 0;
+#ifdef HW_VISION_API
+    camera_mode = CAMERA_OFF;
+    if (argc == 3) {
+        while (camera_mode < ARRAY_SIZE(camera_modes) &&
+               strcmp(argv[2], camera_modes[camera_mode])) {
+            ++camera_mode;
+        }
+        if (camera_mode >= ARRAY_SIZE(camera_modes)) {
+            return -EINVAL;
+        }
+        --argc;
+    }
+    shell_print(sh, "Camera %s", camera_modes[camera_mode]);
+#endif
     if (argc > 2) {
         return -EINVAL;
     }
@@ -120,7 +142,7 @@ SHELL_STATIC_SUBCMD_SET_CREATE(walk_cmds,
     SHELL_SUBCMD_SET_END);
 SHELL_SUBCMD_ADD((zllm), gait, &walk_cmds, "Humanoid gait simulation", NULL, 0, 0);
 
-int main(void)
+static int control_loop(void)
 {
     struct hw_state state = {0};
     const struct hw_reference *plan = walk_reference;
@@ -158,6 +180,16 @@ int main(void)
     frames = hw_set_mode(&state, selected_motion);
     plan += reference_offset(selected_motion);
     link_io->frames = frames;
+#ifdef HW_VISION_API
+    if (camera_mode != CAMERA_OFF) {
+        int ret = perception_start();
+        if (ret) {
+            printk("Camera startup failed %d\n", ret);
+            hw_publish(&link_io->status, HW_ERROR);
+            return ret;
+        }
+    }
+#endif
 #endif
     hw_publish(&link_io->status, HW_RUNNING);
     for (uint32_t seq = 1; seq <= frames; ++seq) {
@@ -176,6 +208,16 @@ int main(void)
             hw_publish(&link_io->status, HW_ERROR);
             return -EIO;
         }
+#ifdef HW_VISION_API
+        struct camera_log log = {0};
+        if (camera_mode != CAMERA_OFF) {
+            perception_sample(&input, &log);
+            if (camera_mode == CAMERA_ASSIST) {
+                hw_set_view(&state, &log.view);
+            }
+        }
+        log.control_cpu = arch_curr_cpu()->id;
+#endif
         hw_control(&state, plan, &input, &output);
         if (write_gateway(&output)) {
             hw_publish(&link_io->status, HW_ERROR);
@@ -183,6 +225,11 @@ int main(void)
         }
         uint64_t end = k_cycle_get_64();
         link_io->observed = input;
+#ifdef HW_VISION_API
+        log.steer_mrad = (int32_t)roundf(state.steer * 1000.0f);
+        log.lift_um = (int32_t)roundf(state.clearance * 1000000.0f);
+        link_io->camera = log;
+#endif
         link_io->start_cycles = start;
         link_io->end_cycles = end;
         uint32_t us = k_cyc_to_us_ceil32(end - start);
@@ -194,4 +241,24 @@ int main(void)
     hw_publish(&link_io->status, HW_DONE);
     printk("zLLM gait complete  frames=%u\n", frames);
     return 0;
+}
+
+static K_THREAD_STACK_DEFINE(control_stack, 16384);
+static struct k_thread motor_worker;
+
+static void control_entry(void *a, void *b, void *c)
+{
+    control_loop();
+}
+
+int main(void)
+{
+    k_tid_t tid = k_thread_create(&motor_worker, control_stack,
+                                  K_THREAD_STACK_SIZEOF(control_stack), control_entry,
+                                  NULL, NULL, NULL, K_PRIO_PREEMPT(0), 0, K_FOREVER);
+    int ret = k_thread_cpu_pin(tid, 0);
+    if (!ret) {
+        k_thread_start(tid);
+    }
+    return ret;
 }

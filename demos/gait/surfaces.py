@@ -2,7 +2,8 @@ from xml.etree import ElementTree as ET
 
 import numpy as np
 from scipy.ndimage import gaussian_filter
-from track import FINISH_M, HALF_WIDTH
+
+from track import FINISH_M
 
 # Albedo, surface gloss and highlight width for the outdoor track.
 PALETTE = {
@@ -16,6 +17,9 @@ PALETTE = {
     "asphalt": ((77, 86, 93), 0.03, 0.10),
     "grass": ((89, 120, 84), 0.02, 0.10),
     "sill": ((220, 161, 45), 0.15, 0.20),
+    "sand": ((194, 170, 122), 0.03, 0.16),
+    "slate": ((53, 64, 75), 0.08, 0.15),
+    "clay": ((138, 79, 54), 0.02, 0.14),
 }
 ROAD = {
     "start": "concrete",
@@ -27,7 +31,7 @@ ROAD = {
 }
 
 
-def dress_track(root):
+def dress_track(root, terrain):
     assets = root.find("asset")
     world = root.find("worldbody")
     for key, (rgb, gloss, shine) in PALETTE.items():
@@ -70,13 +74,13 @@ def dress_track(root):
                     "0.63 0.57 0.49 1",
                 )[shade],
             )
-        elif name.endswith("_log"):
-            g.set("rgba", "0.71 0.30 0.07 1")
+        elif name.startswith("floor_obstacles_log"):
+            g.set("rgba", terrain.bar_color)
         elif "bollard" in name:
             g.set("rgba", "0.93 0.28 0.04 1")
         else:
             if "_sill_" in name:
-                key = "sill"
+                key = terrain.bump_material
             g.set("material", "surface_" + key)
     decor = {"contype": "0", "conaffinity": "0"}
     ET.SubElement(
@@ -86,12 +90,12 @@ def dress_track(root):
         type="plane",
         size="0 0 0.05",
         pos="0 0 -0.085",
-        material="surface_grass",
+        material="surface_" + terrain.verge,
         **decor,
     )
     for g in list(world.findall("geom")):
         name = g.get("name", "")
-        if not name.startswith("floor_") or g.get("type") != "box":
+        if not terrain.stripe or not name.startswith("floor_") or g.get("type") != "box":
             continue
         center = np.fromstring(g.get("pos"), sep=" ")
         length, _, half = np.fromstring(g.get("size"), sep=" ")
@@ -104,10 +108,10 @@ def dress_track(root):
                 "geom",
                 name=f"trim_{name}_{side}",
                 type="box",
-                pos=f"{x} {side * (HALF_WIDTH - 0.022)} {z}",
+                pos=f"{x} {side * (terrain.half_width - 0.022)} {z}",
                 quat=g.get("quat"),
                 size=f"{length} 0.024 0.020",
-                rgba="0.93 0.91 0.80 1",
+                rgba=terrain.stripe,
                 **decor,
             )
     for row in range(2):
@@ -118,8 +122,8 @@ def dress_track(root):
                 "geom",
                 name=f"paint_end_{row}_{cell}",
                 type="box",
-                pos=f"{FINISH_M + (row - 0.5) * 0.1} {(cell - 8.5) * 0.1} 0.0005",
-                size="0.05 0.05 0.0005",
+                pos=f"{FINISH_M + (row - 0.5) * 0.1} {(cell - 8.5) * terrain.half_width / 9} 0.0005",
+                size=f"0.05 {terrain.half_width / 18} 0.0005",
                 rgba=f"{v} {v} {v} 1",
                 **decor,
             )
@@ -160,7 +164,7 @@ def texture(key, width, height):
         value += 11 * noise(21) + 7 * noise((3, 12)) + 6 * noise(1)
         if key == "mud":
             value += 11 * np.tanh(6 * noise((9, 24)))
-    elif key == "grass":
+    elif key in ("grass", "sand", "slate", "clay"):
         value += 15 * noise((1.2, 0.5)) + 7 * noise(9) + 4 * noise(28)
     elif key == "sill":
         value -= 120 * ((x + y) % 128 < 58)

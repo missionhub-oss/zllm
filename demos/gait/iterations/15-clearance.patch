@@ -1,0 +1,21 @@
+diff --git v14/control.c v15/control.c
+index 5c9bc75..7888c3d 100644
+--- v14/control.c
++++ v15/control.c
+@@ -141,6 +141,16 @@ static void adapt_step(struct hw_state *s, const struct hw_reference *ref,
+                                       : smooth(1.0f - phase / 0.62f);
+         }
+         float rise = 0.125f * fabsf(grade) * envelope;
++        if (running(s->mode)) {
++            /* A low hip and a tilted sole both reduce clearance at the outside toe. */
++            float toward = side ? s->body_roll : -s->body_roll;
++            float u = side == stance ? phase - 1.0f : phase;
++            float tilt = clampf(toward - 0.060f, 0.0f, 0.11f) * fade *
++                         smooth((u + 0.10f) / 0.24f) * smooth((0.76f - u) / 0.30f);
++            rise += 0.19f * tilt;
++            delta[2] -= 0.45f * tilt;
++            out->q[j + 3] += (side ? -0.60f : 0.60f) * tilt;
++        }
+         if (side != stance && s->clearance > 0.00001f) {
+             rise += fade * s->clearance * smooth((phase - 0.10f) / 0.35f) *
+                     smooth((0.90f - phase) / 0.32f);

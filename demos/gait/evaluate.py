@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 
 import numpy as np
+
 from build import CONFIG
 from contacts import FEATURES
 from reference import evaluate_gait, evaluate_single_cycle, load_reference
@@ -63,11 +64,45 @@ def track_metrics(trace, stations):
     hits = trace["feature_contacts"]
     return {
         "sections": metrics,
+        "peak_center_m": float(np.max(abs(q[:, 1]))),
+        "mean_center_m": float(np.mean(abs(q[:, 1]))),
         "touched": {name: bool((hits & (1 << i)).any()) for i, name in enumerate(FEATURES)},
         "mud_sink_m": float(-np.min(q[:, 29:37])),
         "pebble_shift_m": np.linalg.norm(
             (q[-1, 37:] - q[0, 37:]).reshape(-1, 7)[:, :2], axis=1
         ).tolist(),
+    }
+
+
+def visual_metrics(trace, terrain):
+    # Only evaluate ground truth after the complete trial.
+    views = trace["camera"]
+    fresh = views[np.diff(views[:, 0], prepend=0) > 0]
+    ticks = np.searchsorted(trace["sample_ns"] // 1000, fresh[:, 1])
+    q = trace["qpos"][np.maximum(ticks - 1, 0)]
+    w, x, y, z = q[:, 3:7].T
+    yaw = np.arctan2(2 * (x * y + w * z), 1 - 2 * (y * y + z * z))
+    valid = (fresh[:, 4] >= 5) & (np.abs(yaw) < 0.40)
+    error = abs(fresh[valid, 2] + 1000 * q[valid, 1] / np.cos(yaw[valid]))
+    seen = fresh[:, 6] == 1
+    hit = np.zeros(len(fresh), bool)
+    errors = []
+    counts = []
+    for _, position, skew, _ in terrain.bars:
+        slope = skew / (terrain.half_width - 0.07)
+        denom = np.cos(yaw) - slope * np.sin(yaw)
+        distance = (position + slope * q[:, 1] - q[:, 0]) / np.maximum(denom, 0.1)
+        delta = abs(distance - fresh[:, 7] / 1000)
+        match = seen & (delta <= CONFIG["vision"]["bar_tolerance_m"])
+        counts.append(int(match.sum()))
+        hit |= match
+        errors.extend(delta[match])
+    return {
+        "lane_error_mm_p50": float(np.median(error)) if len(error) else None,
+        "lane_error_mm_p95": float(np.percentile(error, 95)) if len(error) else None,
+        "bar_frames_per_obstacle": counts,
+        "unmatched_bar_frames": int((seen & ~hit).sum()),
+        "matched_bar_error_mm_p50": float(np.median(errors) * 1000) if errors else None,
     }
 
 
@@ -126,6 +161,8 @@ def evaluate(trace, task, mode="walk", terrain=None):
         result["course"] = course
     if mode.startswith("track_"):
         result["track"] = track_metrics(trace, terrain.stations)
+        if "camera" in trace:
+            result["vision_metrics"] = visual_metrics(trace, terrain)
     if "energy" in trace:
         result.update(
             energy_j=float(trace["energy"][-1]),

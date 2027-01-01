@@ -1,14 +1,16 @@
 import time
 
 import numpy as np
+
 from bridge import PERIOD_NS, Board
 from build import CONFIG
+from camera import FIELDS
 from contacts import GroundLog
 from sensors import PORT_FRAMES, REPORT_WORDS
 from terrain import FLAT
 
 
-def record(controller, plant, n, terrain=FLAT):
+def record(controller, plant, n, terrain=FLAT, camera=None):
     m, d = plant.model, plant.data
     trace = {
         key: np.empty((n, width))
@@ -43,6 +45,9 @@ def record(controller, plant, n, terrain=FLAT):
         command_due_ns=np.empty((n, 22, 2), np.uint64),
         applied_ns=np.empty((n, 22, 2), np.uint64),
     )
+    if camera is not None:
+        columns = len(FIELDS) if isinstance(controller, Board) else 10
+        trace["camera"] = np.zeros((n, columns), "<i4")
     if plant.electric:
         trace.update(
             current=np.empty((n, 22)),
@@ -58,6 +63,9 @@ def record(controller, plant, n, terrain=FLAT):
     start = time.monotonic_ns()
     for i in range(n):
         now = controller.elapsed_ns
+        trace["sample_ns"][i] = now
+        if camera is not None:
+            camera.capture(controller, trace, i, d.qpos)
         rx, tx = trace["report"][i], trace["can_tx"][i]
         obs, command = trace["input"][i], trace["command"][i]
         plant.measure(now, rx)
@@ -65,13 +73,14 @@ def record(controller, plant, n, terrain=FLAT):
         trace["can_arrival_ns"][i] = telemetry["arrival"]
         trace["motor_sample_ns"][i] = telemetry["sample"]
         us, ticks, delay = controller.exchange(i, rx, tx, obs)
+        if camera is not None:
+            camera.observe(controller, trace, i)
         plant.dispatch(tx, command, now, delay, trace["command_due_ns"][i])
         if not np.isfinite(command).all():
             raise RuntimeError("Nonfinite control output")
         plant.advance(controller.elapsed_ns, ground)
         ground.measure(i)
         trace["time"][i] = d.time
-        trace["sample_ns"][i] = now
         trace["clock_ns"][i] = controller.elapsed_ns
         trace["wall_ns"][i] = time.monotonic_ns() - start
         trace["guest_cycles"][i] = ticks

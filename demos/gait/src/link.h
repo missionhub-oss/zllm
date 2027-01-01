@@ -3,9 +3,12 @@
 #define ZLLM_GAIT_LINK_H
 
 #include "walk.h"
+#ifdef HW_VISION_API
+#include "perception.h"
+#endif
 
 enum {
-    HW_ABI = 0x574c4b32,
+    HW_ABI = 0x574c4b33,
     HW_IDLE = 1,
     HW_RUNNING = 2,
     HW_DONE = 3,
@@ -25,6 +28,9 @@ struct hw_mailbox {
     char policy_id[65];
     /* Published by Zephyr for independent replay after the command leaves the gateway. */
     struct hw_input observed;
+#ifdef HW_VISION_API
+    struct camera_log camera;
+#endif
 };
 
 static inline uint32_t hw_read(const uint32_t *value)

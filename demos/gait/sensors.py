@@ -2,8 +2,9 @@ import ctypes as ct
 
 import mujoco as mj
 import numpy as np
-from build import WORK
 from vqf import VQF
+
+from build import WORK
 
 DT_NS = 500_000
 PORT_FRAMES = 48

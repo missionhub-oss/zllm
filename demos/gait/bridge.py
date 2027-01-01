@@ -11,11 +11,16 @@ from contextlib import ExitStack
 from pathlib import Path
 
 import numpy as np
+
 from build import MOTIONS
 
-ABI = 0x574C4B32
+ABI = 0x574C4B33
 PAGE_OFFSET = 0x10000000
 IO_SIZE = 1 << 20
+CAMERA_PORT = 0x102000
+CAMERA_DMA = 0x200000
+CAMERA_SLOT = 0x10000
+CAMERA_REPORT = 432
 TRACE_OFFSET = 4096
 HEADER = struct.Struct("<6I2Q65s")
 PERIOD_NS = 4_000_000
@@ -24,7 +29,7 @@ START_NS = 500_000_000
 
 
 class Native:
-    def __init__(self, work, reference, mode="walk", *, timing=None):
+    def __init__(self, work, reference, mode="walk", *, timing=None, camera="off"):
         self.transport = work / "transport.so"
         self.library = ct.CDLL(str(work / "control.so"))
         self.library.hw_control.argtypes = [ct.c_void_p] * 4
@@ -43,6 +48,19 @@ class Native:
         self.timing = timing
         self.clocks = {"source": "offline fixed step"}
         self.elapsed_ns = 0
+        self.camera = camera
+        self.view = np.zeros(10, "<i4")
+        if camera != "off":
+            self.library.hw_set_view.argtypes = [ct.c_void_p] * 2
+            self.library.hw_set_view.restype = None
+            self.library.hw_see.argtypes = [ct.c_void_p] * 3
+            self.library.hw_see.restype = None
+
+    def see(self, sequence, captured_us, pixels, sample):
+        if sample.dtype != np.float32 or sample.shape != (81,) or not sample.flags.c_contiguous:
+            raise ValueError("Expected one complete device observation")
+        self.view[:2] = sequence, captured_us
+        self.library.hw_see(pixels.ctypes.data, sample.ctypes.data, self.view.ctypes.data)
 
     def exchange(self, index, report, tx, obs):
         if not hasattr(self, "frames"):
@@ -69,13 +87,17 @@ class Native:
         return (time.monotonic_ns() - before) / 1000, 0, 0
 
     def apply(self, obs, out):
+        if self.camera == "assist":
+            self.library.hw_set_view(self.state, self.view.ctypes.data)
         self.library.hw_control(
             self.state, self.reference.ctypes.data, obs.ctypes.data, out.ctypes.data
         )
 
 
 class Board:
-    def __init__(self, stack: ExitStack, work, run, binary, frames, policy_id, mode="walk"):
+    def __init__(
+        self, stack: ExitStack, work, run, binary, frames, policy_id, mode="walk", camera="off"
+    ):
         self.io = ct.CDLL(str(work / "transport.so"))
         common = [ct.c_void_p, ct.c_void_p, ct.c_uint32, ct.c_void_p]
         self.io.hw_submit.argtypes = common + [ct.c_uint32]
@@ -87,7 +109,7 @@ class Board:
         with (tmp / "ram").open("w+b") as ram:
             ram.truncate(2 << 30)
             self.mapping = stack.enter_context(
-                mmap.mmap(ram.fileno(), IO_SIZE + 4096, offset=PAGE_OFFSET)
+                mmap.mmap(ram.fileno(), CAMERA_DMA + 2 * CAMERA_SLOT, offset=PAGE_OFFSET)
             )
         self.pointer = ct.addressof(ct.c_char.from_buffer(self.mapping))
         self.port = self.pointer + IO_SIZE
@@ -170,6 +192,8 @@ class Board:
         # Give the UART an event loop turn for each byte before the idle CPUs
         # can advance the virtual clock directly to the first sensor deadline.
         command = "zllm gait start" + ("" if mode == "walk" else " " + mode)
+        if camera != "off":
+            command = f"zllm gait start {mode} {camera}"
         for n, byte in enumerate((command + "\r").encode("ascii"), 1):
             self.proc.stdin.write(bytes([byte]))
             self.proc.stdin.flush()
@@ -181,6 +205,28 @@ class Board:
         self.clocks["start_icount"] = self.query("query-replay")["icount"]
         self.clocks["virtual_start_ns"] = self.origin
         self.elapsed_ns = 0
+
+    def publish_frame(self, number, captured_us, pixels):
+        height, width, channels = pixels.shape
+        if channels != 3 or pixels.dtype != np.uint8 or pixels.nbytes > CAMERA_SLOT - 20:
+            raise ValueError("Expected packed RGB888")
+        start = CAMERA_PORT + 20
+        self.mapping[start : start + pixels.nbytes] = memoryview(pixels).cast("B")
+        struct.pack_into(
+            "<4I", self.mapping, CAMERA_PORT + 4, captured_us, width, height, pixels.nbytes
+        )
+        struct.pack_into("<I", self.mapping, CAMERA_PORT, number)
+
+    def camera_report(self, log, previous, frames):
+        log[:] = np.frombuffer(self.mapping, "<i4", 20, CAMERA_REPORT)
+        sequence, slot = int(log[0]), int(log[18])
+        if sequence and sequence != previous:
+            if not 1 <= sequence <= len(frames) or slot not in (0, 1):
+                raise RuntimeError("Invalid DMA completion")
+            start = CAMERA_DMA + slot * CAMERA_SLOT
+            pixels = frames[sequence - 1]
+            if self.mapping[start : start + pixels.nbytes] != memoryview(pixels).cast("B"):
+                raise RuntimeError(f"Camera DMA mismatch at frame {sequence}")
 
     def _stop(self):
         self.proc.stdin.close()

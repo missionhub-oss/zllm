@@ -1,0 +1,75 @@
+diff --git v12-field/control.c v13/control.c
+index 99aa7d0..724e526 100644
+--- v12-field/control.c
++++ v13/control.c
+@@ -20,7 +20,7 @@ size_t hw_state_size(void)
+
+ int hw_use_compass(uint32_t mode)
+ {
+-    return mode == HW_TRACK_WALK;
++    return mode == HW_WALK || mode == HW_TRACK_WALK;
+ }
+
+ uint32_t hw_set_mode(struct hw_state *state, uint32_t mode)
+@@ -249,14 +249,22 @@ static void lateral_recovery(struct hw_state *s, const struct hw_reference *ref,
+ {
+     float t = ((int)s->tick - HW_STAND - HW_TRANSFER) / (float)timing.ticks;
+     float fade = smooth((t + 0.5f) / 0.68f) * smooth((timing.steps + 1.5f - t) / 0.68f);
+-    s->body_roll += 0.15f * (roll - s->body_roll);
+-    float predicted = s->body_roll + 0.12f * s->roll_rate;
+-    float excursion = predicted - clampf(predicted, -0.060f, 0.060f);
+-    float target = clampf(-0.65f * excursion, -0.16f, 0.16f);
++    /* During flight respond to sustained lean, ignoring brief impact rates. */
++    int run = running(s->mode);
++    s->body_roll += (run ? 0.052f : 0.15f) * (roll - s->body_roll);
++    float predicted = run ? s->body_roll : s->body_roll + 0.12f * s->roll_rate;
++    float band = run ? 0.037f : 0.060f;
++    float excursion = predicted - clampf(predicted, -band, band);
++    float target = clampf((run ? -1.55f : -0.65f) * excursion, -0.16f, 0.16f);
+     s->lateral_step += 0.16f * (target - s->lateral_step);
+     for (int side = 0; side < 2; ++side) {
+         float load = side ? 1.0f - ref->left_load : ref->left_load;
+-        s->held_roll[side] = load < 0.25f ? s->lateral_step : 0.95f * s->held_roll[side];
++        float placement = s->lateral_step;
++        if (run) {
++            /* The feet pass close together. Limit inward travel on either side. */
++            placement = side ? fminf(placement, 0.018f) : fmaxf(placement, -0.018f);
++        }
++        s->held_roll[side] = load < 0.25f ? placement : 0.95f * s->held_roll[side];
+         float shift = fade * s->held_roll[side];
+         out->q[6 * side] += 0.70710678f * shift;
+         out->q[6 * side + 1] += 0.70710678f * shift;
+@@ -353,9 +361,8 @@ void hw_control(struct hw_state *state, const struct hw_reference *plan,
+     if (idx >= HW_STAND && idx < timing.end) {
+         if (running(state->mode)) {
+             running_feedback(state, target, input, output, timing, pitch);
+-        } else {
+-            lateral_recovery(state, target, output, timing, roll);
+         }
++        lateral_recovery(state, target, output, timing, roll);
+     }
+     /* Leave room for servo tracking error inside the mechanical ankle limits. */
+     for (int j = 4; j < 12; j += 6) {
+diff --git v12-field/preview.c v13/preview.c
+index 26c346c..c01b7ee 100644
+--- v12-field/preview.c
++++ v13/preview.c
+@@ -168,8 +168,7 @@ static void targets(int i)
+         double ax = a0[0] + (a1[0] - a0[0]) * smooth(ux) + a0[1] * tangent;
+         double arch = pow(sin(pi * u), 2);
+         ax -= arch * full * 0.004 * (1 - u);
+-        double clearance = timing.steps == HW_TRACK_STEPS ? 0.022 : 0.011;
+-        double az = min_ankle_z(sw_pitch, 0.015 * arch) + clearance * pow(arch, 0.65);
++        double az = min_ankle_z(sw_pitch, 0.015 * arch) + 0.022 * pow(arch, 0.65);
+         sole_from_ankle(ax, az, sw_pitch, sw_xz);
+     }
+
+@@ -238,6 +237,8 @@ static void flight_foot(struct pose *p, int step, double time)
+     double ax = x0 + (x1 - x0) * smooth(progress);
+     double az = 0.100 + amp * (0.037 * arch + 0.021 * 4 * arch * (1 - arch));
+     az = fmax(az, min_ankle_z(angle, 0.0) + 0.008 * amp * arch);
++    /* Keep the outer toe clear as the trailing foot starts to swing. */
++    az += 0.004 * amp * smooth((u - 0.14) / 0.16) * smooth((0.59 - u) / 0.24);
+     double sole_xz[2];
+     sole_from_ankle(ax, az, angle, sole_xz);
+     p->foot[side][0] = sole_xz[0];

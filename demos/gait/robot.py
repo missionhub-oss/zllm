@@ -4,6 +4,7 @@ from xml.etree import ElementTree as ET
 
 import mujoco as mj
 import numpy as np
+
 from terrain import FLAT
 
 ASSETS = "https://github.com/HybridRobotics/berkeley-humanoid-lite-assets.git"
@@ -43,7 +44,44 @@ def vector(values):
     return " ".join(format(x, ".15g") for x in values)
 
 
-def make_scene(assets, *, visual=True, friction=0.85, terrain=FLAT):
+def mount_camera(base):
+    head = ET.SubElement(base, "body", name="head", pos="0.033 0 0.404")
+    ET.SubElement(
+        head,
+        "geom",
+        name="head_housing",
+        type="box",
+        size="0.033 0.051 0.029",
+        mass="0.031",
+        rgba="0.19 0.23 0.27 1",
+    )
+    tilt = np.deg2rad(38)
+    axis = np.array([np.cos(tilt), 0, -np.sin(tilt)])
+    lens = np.array([0.034, 0, -0.008])
+    ET.SubElement(
+        head,
+        "geom",
+        name="head_lens",
+        type="cylinder",
+        size="0.018 0.011",
+        pos=vector(lens),
+        zaxis=vector(axis),
+        mass="0.004",
+        rgba="0.03 0.08 0.11 1",
+    )
+    ET.SubElement(
+        head,
+        "camera",
+        name="front",
+        mode="fixed",
+        pos=vector(lens + 0.012 * axis),
+        xyaxes=vector([0, -1, 0, np.sin(tilt), 0, np.cos(tilt)]),
+        fovy="70",
+        resolution="160 120",
+    )
+
+
+def make_scene(assets, *, visual=True, friction=0.85, terrain=FLAT, camera=True):
     root = ET.parse(assets / "mjcf/berkeley_humanoid_lite.xml").getroot()
     root.find("compiler").set("meshdir", str(assets / "meshes") if visual else ".")
     for mesh in root.findall("asset/mesh"):
@@ -54,6 +92,8 @@ def make_scene(assets, *, visual=True, friction=0.85, terrain=FLAT):
         if "pos" in node.attrib:
             node.set("pos", vector(np.fromstring(node.get("pos"), sep=" ") - [-0.01, 0, 0.45]))
     base.set("pos", "0 0 0.41")
+    if camera:
+        mount_camera(base)
     # The electrical model supplies drivetrain friction, not MuJoCo's dry friction.
     root.find("default/default/joint").set("frictionloss", "0")
     for joint in root.findall(".//worldbody//joint"):
@@ -63,6 +103,7 @@ def make_scene(assets, *, visual=True, friction=0.85, terrain=FLAT):
     root.find("default/default").remove(root.find("default/default/position"))
     for motor in root.findall("actuator/motor"):
         motor.attrib.pop("forcerange")
+    magnetic = getattr(terrain, "magnetic_heading", 0.0)
     ET.SubElement(
         root,
         "option",
@@ -71,7 +112,7 @@ def make_scene(assets, *, visual=True, friction=0.85, terrain=FLAT):
         cone="elliptic",
         impratio="5",
         tolerance="1e-10",
-        magnetic="0 0.000024 -0.000037",
+        magnetic=vector([0.000024 * np.sin(magnetic), 0.000024 * np.cos(magnetic), -0.000037]),
     )
     world = root.find("worldbody")
     for side in SIDES:
@@ -142,21 +183,27 @@ def make_scene(assets, *, visual=True, friction=0.85, terrain=FLAT):
         if terrain.kind == "track":
             from surfaces import dress_track
 
-            dress_track(root)
+            dress_track(root, terrain)
         else:
             for floor in ground:
                 floor.set("material", "ground")
+        light = getattr(terrain, "illumination", 1.0)
         ET.SubElement(
             world,
             "light",
             pos="2 -2 4",
             dir="0.15 0.35 -1",
             type="directional",
-            diffuse="0.65 0.65 0.65",
+            diffuse=vector([0.65 * light] * 3),
         )
         view = ET.SubElement(root, "visual")
         ET.SubElement(view, "global", offwidth="1920", offheight="1080")
-        ET.SubElement(view, "headlight", ambient="0.46 0.46 0.46", diffuse="0.42 0.42 0.42")
+        ET.SubElement(
+            view,
+            "headlight",
+            ambient=vector([0.46 * light] * 3),
+            diffuse=vector([0.42 * light] * 3),
+        )
         ET.SubElement(view, "rgba", haze="0.77 0.81 0.84 1")
     else:
         root.remove(root.find("asset"))

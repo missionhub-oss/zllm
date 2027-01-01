@@ -9,7 +9,7 @@ from pathlib import Path
 
 from build import CONFIG, HERE, ROOT, WORK, digest
 from evaluate import criteria
-from run import course_for_seed, trial, write_json
+from run import camera_options, course_for_seed, trial, write_json
 from terrain import FLAT, add_arguments, from_args, load_course, mixed_course
 from verify import audit
 
@@ -25,6 +25,8 @@ def run_one(out, seed, frozen, qemu):
             terrain=load_course(course),
             gait=frozen["gait"],
             tx_phase_us=frozen["tx_phase_us"],
+            camera=frozen["camera"],
+            impair_camera=frozen["impair_camera"],
         )
         data = audit(out)
         if (
@@ -39,6 +41,8 @@ def run_one(out, seed, frozen, qemu):
             or data["terrain"] != course
             or data["mode"] != frozen["mode"]
             or data["settings"]["tx_phase_us"] != frozen["tx_phase_us"]
+            or data["camera"] != frozen["camera"]
+            or data["camera_seed"] != (seed if frozen["impair_camera"] else None)
         ):
             raise RuntimeError("Build or setup changed within a frozen batch")
         return {
@@ -67,9 +71,17 @@ def run_one(out, seed, frozen, qemu):
                 "median_flight_ms",
                 "mean_speed_m_s",
                 "running_pass",
+                "video",
+                "vision_metrics",
+                "motion_checks",
+                "control_us_p99",
             )
             if key in data
-        } | {"record": digest(out / "result.json")}
+        } | {
+            "record": digest(out / "result.json"),
+            "peak_center_m": data.get("track", {}).get("peak_center_m"),
+            "mean_center_m": data.get("track", {}).get("mean_center_m"),
+        }
     except (
         AssertionError,
         OSError,
@@ -83,10 +95,22 @@ def run_one(out, seed, frozen, qemu):
         return failure
 
 
-def batch(out, suite, jobs, qemu, terrain=FLAT, gait="walk", tx_phase_us=None):
+def batch(
+    out,
+    suite,
+    jobs,
+    qemu,
+    terrain=FLAT,
+    gait="walk",
+    tx_phase_us=None,
+    camera=None,
+    impair_camera=False,
+):
     protocol = CONFIG["evaluation"]
     long_route = terrain and terrain.kind == "track"
     first = CONFIG["track"]["first_test_seed"] if long_route else protocol["first_test_seed"]
+    if getattr(terrain, "variation", None) is not None:
+        first = CONFIG["vision"]["first_test_seed"]
     seeds = (
         list(range(first, first + protocol["test_count"]))
         if suite == "test"
@@ -94,6 +118,7 @@ def batch(out, suite, jobs, qemu, terrain=FLAT, gait="walk", tx_phase_us=None):
     )
     out.mkdir(parents=True, exist_ok=False)
     build = json.loads((WORK / "build.json").read_text())
+    camera, impair_camera = camera_options(terrain, build, camera, impair_camera)
     binary = (qemu or WORK / "build-qemu/qemu-system-aarch64").resolve()
     if not binary.is_file() or build.get("elf") != digest(WORK / "firmware/zephyr/zephyr.elf"):
         raise ValueError("Build QEMU and the Zephyr firmware first")
@@ -101,6 +126,8 @@ def batch(out, suite, jobs, qemu, terrain=FLAT, gait="walk", tx_phase_us=None):
     frozen = {
         "suite": suite,
         "gait": gait,
+        "camera": camera,
+        "impair_camera": impair_camera,
         "tx_phase_us": CONFIG["gateway"]["tx_phase_us"] if tx_phase_us is None else tx_phase_us,
         "mode": mode,
         "seeds": seeds,
@@ -171,6 +198,8 @@ if __name__ == "__main__":
         from_args(args),
         args.gait,
         args.tx_phase_us,
+        args.camera,
+        args.impair_camera,
     )
     if summary["errors"] or not summary.get("accepted", True):
         raise SystemExit(1)

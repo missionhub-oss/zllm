@@ -1,6 +1,6 @@
 # zLLM Gait
 
-在 QEMU 的 AX650 主板上运行 Zephyr。演示固件复用 zLLM 的 Shell 和 TLG1 遥测，使用 C17 控制 Berkeley Humanoid Lite 的 22 个关节。启动实验后，机器人自行站立、迈步、减速和停止。所有结果来自仿真。
+在 QEMU 的 AX650 主板上运行 Zephyr。CPU 0 以 250 Hz 控制 Berkeley Humanoid Lite 的 22 个关节，CPU 1 读取头部相机，结合 IMU 和测距数据估计道路方向及横向凸起。两条线程都执行 C17 代码。固件复用 zLLM 的 Shell 和 TLG1 遥测。实验会记录原始像素、传感器、关节命令以及结果。所有数据来自仿真。
 
 ## 运行
 
@@ -9,14 +9,36 @@
 ```sh
 brew install uv python@3.12 cmake ninja dtc pkg-config glib pixman ffmpeg node
 export ZEPHYR_SDK_INSTALL_DIR="$HOME/.tools/zephyr-sdk-1.0.1"
-python3.12 demos/gait/demo.py --out .walk-work/runs/gait
+python3.12 demos/gait/demo.py --terrain field --seed 104 --gait both --out .walk-work/runs/gait
 ```
 
 [入口程序](demo.py) 创建 Python 环境，按 [版本配置](experiment.toml) 准备 Zephyr、QEMU 与 [主板补丁](patches/ax650x-clock.patch)，从 [机器人模型仓库](https://github.com/HybridRobotics/berkeley-humanoid-lite-assets/tree/fc90fedd008b1e56a22e3c5221548d6b24f49707) 获取固定版本的 MJCF 与网格。模型加载规则在 [robot.py](robot.py)。Python 依赖在 [requirements.txt](requirements.txt)，三维回放依赖在 [web/package-lock.json](web/package-lock.json)。工具将源码依赖、中间产物和实验输出放在 Git 忽略的 `.walk-work/` 下。
 
-打开输出目录中的 `gait.html` 可以旋转视角、暂停和拖动进度条。浏览器不支持 WebGL 2 时播放同次实验的录像。直接播放 `gait.mp4` 可以查看 1080p、60 帧的原速侧面视频。无需启动网站服务。已有实验目录会保留，再次运行时使用新的输出路径或省略 `--out`。
+打开 `gait.html` 可以切换步行和跑步、旋转视角、暂停和拖动进度条。支持 WebGL 2 的浏览器还可以点「头部」查看相机录像。手机可以直接播放 `walk/gait.mp4` 和 `run/gait.mp4`。录像以每秒 60 帧跟拍全身，左上角同步显示 Zephyr 已收到的相机画面。青色短线标记固件检测的横向特征，琥珀色边框表示上次曝光距今超过 120 毫秒。已有实验目录会保留，再次运行时使用新的输出路径或省略 `--out`。
 
 已有本地环境时，可以设置 `ZEPHYR_BASE` 指向 Zephyr `v4.5.0-rc2` 的 west 工作区源码目录，设置 `WALK_QEMU` 指向由本补丁构建的 `qemu-system-aarch64`。默认按 [QEMU 固定提交](https://github.com/processmission/qemu/commit/2011cb7c9eb33f5d8b19e52688a5bdd7f4f91738) 构建。Linux 无显示环境可以设置 `MUJOCO_GL=egl` 并安装 EGL 驱动。仅需要运行评测时可传 `--no-video`。
+
+## 头部相机与十次随机测试
+
+[相机驱动与识别原理](camera.md) 说明光学模型、外设地址、双缓冲、时间戳、识别方法和断帧处理。构建程序依次应用 [时钟与网关补丁](patches/ax650x-clock.patch) 和 [相机补丁](patches/ax650x-camera.patch)。使用本地 QEMU 时同样需要这两份补丁。
+
+`field` 把山坡、泥地、碎石、湿滑路面、木地板、橡胶、土路和障碍物重新排列。每个坡道保留连续的上坡、坡顶和下坡。仿真还会随机改变路宽、路肩、标线、立柱间距、横杆材质和斜放角度、照明、磁场方向、摩擦与初始姿态。摄像头不接收地图、随机种子和材质编号。`trail` 保留路段顺序，改变各段参数。`track` 使用下表的固定布局。这三种场景默认开启视觉反馈。
+
+完成上面的构建后，运行以下命令进行十次连续独立测试。使用 `--draw` 可以在新目录按原顺序重新执行同一组试验。
+
+```sh
+export TMPDIR="$PWD/.walk-work"
+export PYTHONDONTWRITEBYTECODE=1
+PY="$PWD/.walk-work/venv/bin/python"
+DEMO="$PWD/demos/gait"
+OUT="$PWD/.walk-work/runs/field10"
+"$PY" "$DEMO/challenge.py" --out "$OUT"
+"$PY" "$DEMO/challenge.py" --draw "$OUT/draw.json" --out "$OUT-repeat"
+```
+
+[测试程序](challenge.py) 先记录 Git 提交、固件、QEMU、策略、配置和评分规则，再从系统随机源抽取十个互异种子。步行和跑步交替各五次，每次重新启动 QEMU、传感器、电气模型和 MuJoCo。每次都独立复算所有像素与物理过程。失败和执行错误保留在 `trials.jsonl`，不补测。
+
+十次测试的 `completed` 要求完成路线、通过姿态检查、没有错过 4 毫秒控制周期和 250 微秒发送时段、没有 DMA 错误或溢出，图像首次用于控制的延迟第 99 百分位不超过 24 毫秒。跑步还需满足速度和各段腾空检查。`success` 对步行额外要求通过独立人体曲线检查。两种计数分别以 9 次为通过线，见 `summary.json`。仿真测试不能替代真机验收。
 
 ## 16 米综合跑道
 
@@ -69,13 +91,13 @@ OUT="$PWD/.walk-work/runs/track_run"
 
 身体前方的四束测距光线每 20 毫秒采样一次。光线与机器人和环境的实际几何体求交，量程为 40 至 1500 毫米，模拟 1.5 毫米标准差的测量噪声，量化到 1 毫米，延迟 4 毫秒后写入外设寄存器。固件结合 IMU 姿态估算前方高差，比较远近测量并过滤遮挡。跑步时还用髋、膝编码器估计骨盆相对支撑踝的位置，按误差改变下一脚的落点。开发阶段使用 GPT 6.3 Astra 和 Gemini 4 Neon。运行过程中只执行 C 控制代码。
 
-长程步行使用三轴磁力计校正航向，VQF 融合陀螺仪、加速度计和磁场采样。场地按磁东向布置。仿真设定的磁场向量为 `(0, 24, -37)` 微特斯拉，采样频率 50 Hz，量化间隔 0.05 微特斯拉，每轴零偏和噪声标准差分别为 0.04 和 0.12 微特斯拉。模型没有模拟电机磁干扰和附近钢结构造成的局部畸变。跑步和短程步行使用六轴惯性估计，以站稳后的朝向为基准。[固件策略](policy/control.c) 的 `hw_use_compass` 选择姿态报告类型，构建程序从同源 C 库读取该选择。网关用报告首字的最高位标识磁场融合状态。固件收到错误的报告类型时拒绝发送控制命令。
+步行使用 VQF 融合陀螺仪、加速度计和磁场采样，跑步使用六轴惯性估计。两者均以站稳后的朝向为基准。默认磁场向量为 `(0, 24, -37)` 微特斯拉，`field` 随机旋转水平分量。磁力计采样频率 50 Hz，量化间隔 0.05 微特斯拉，每轴零偏和噪声标准差分别为 0.04 和 0.12 微特斯拉。模型没有模拟电机磁干扰和附近钢结构造成的局部畸变。[固件策略](policy/control.c) 的 `hw_use_compass` 选择姿态报告类型。网关用报告首字的最高位标识磁场融合状态。固件收到错误的报告类型时拒绝发送控制命令。
 
 验收以通过终点线、最大横向偏移不超过 65 厘米、没有跌倒和身体触地、在终点区连续站稳 3 秒为基础。双脚必须在每段路面分别累计接触至少 50 毫秒，碰到立柱会判定失败。步行限时从起步算 45 秒。跑步还要求从起步到越过终点线的平均速度不低于 0.58 米每秒，左右脚分别至少 12 次在对侧脚离地后落地，并且每一段都有有效腾空。每次有效腾空须连续至少 12 毫秒，按每 0.5 毫秒的物理接触记录核对。同脚反弹不计入。人体参考数据来自平地步行，跑步单独评测。
 
 单次结果中 `motion_pass` 表示是否完成路线，`posture_pass` 表示姿态检查。步行的 `gait_pass` 采用独立人体参考，跑步的 `running_pass` 采用速度和腾空检查。`success` 要求对应的检查同时通过。`result.json` 中的 `track` 包含各段实际摩擦、脚底滑移速度、泥地沉降和松动石子的位移。速度按接触点相对地面的切向速度计算，同一只脚有多个接触点时按法向力加权。统计排除法向力不足 20 牛的轻触。
 
-### 整条跑道的独立复测
+### 固定布局的百次回归评测
 
 下面的命令使用同一份固件。两组测试使用配对的 100 个种子，从 82001 到 82100，随机化姿态、摩擦、电池、电机、编码器、通信延迟和负载。每次试验都会重新启动主板。先保存全部种子、轨迹、控制代码和固件摘要，再启动首个试验。按 [实验配置](experiment.toml) 统计，单项至少 95 次成功且没有执行错误才通过。保留未通过和提前停止的记录。测试程序按完整验收结果返回退出码，行走通过率与人体步态通过率分开统计。
 
@@ -88,7 +110,7 @@ OUT="$PWD/.walk-work/runs/track_run"
 "$PY" "$DEMO/test_io.py" .walk-work/runs/track_run --out .walk-work/runs/track_faults
 ```
 
-`--physics` 以记录中的初始条件、随机种子、QEMU 虚拟时钟及命令延迟重新初始化 MuJoCo 和全部传感器。复算时重新执行主机上的同源 C 控制器，逐项检查关节命令、原始采样、自由基座运动、石子、泥地和接触记录。精确比较适用于相同的主机与依赖版本。常规 `verify.py` 可单独核验原始报文和指令。
+`--physics` 以记录中的初始条件、随机种子、QEMU 虚拟时钟及命令延迟重新初始化 MuJoCo 和全部传感器。复算时重新执行主机上的同源 C 控制器，逐项检查关节命令、原始采样、相机像素、自由基座运动、石子、泥地和接触记录。精确比较适用于相同的主机、图形驱动和依赖版本。常规 `verify.py` 用记录的原始像素重算识别结果和控制命令。
 
 ## 上坡和下坡
 
@@ -143,6 +165,11 @@ flowchart LR
     S --> D
     S -->|关节反馈| G
     M --> I["加速度计与陀螺仪<br/>VQF 姿态估计"]
+    M --> C["头部光学相机 25 Hz"]
+    C -->|RGB888| A["QEMU 相机接收器"]
+    A -->|DMA 与中断| V1["Zephyr 视频驱动与 CPU 1"]
+    G -->|曝光时的姿态与测距| V1
+    V1 -->|道路方向、纹理与凸起候选| Z
     I --> G
     G -->|中断与寄存器| Z
     M --> V["独立评测与回放"]
@@ -156,7 +183,7 @@ flowchart LR
 
 ### 通信与时钟
 
-使用 `m5stack_ai_pyramid/ax8850/smp` 板级定义和 `ax650x-pyramid` 机型，固定 8 个 Cortex-A55、2 GiB RAM、GICv2 和 24 MHz 通用定时器。控制程序使用一个 Zephyr 线程。UART0 只承担 `zllm gait start`、`zllm gait status` 和启动日志。
+使用 `m5stack_ai_pyramid/ax8850/smp` 板级定义和 `ax650x-pyramid` 机型，固定 8 个 Cortex A55、2 GiB RAM、GICv2 和 24 MHz 通用定时器。运动与图像线程分别绑定逻辑 CPU 0 和 CPU 1。UART0 只承担 `zllm gait start`、`zllm gait status` 和启动日志。
 
 在 `0x2f000000` 上增加可选的仿真外设，使用 SPI 200 通知固件。该网关代表外接 CAN 和 IMU 适配器，四路总线分别连接左右腿和左右臂。帧经过 QEMU 的四个 `CanBusState`，Zephyr 从 MMIO 队列收发。[报文编码](src/frames.c) 参考 [Berkeley 底层协议](https://github.com/HybridRobotics/berkeley-humanoid-lite-lowlevel/tree/652777cc7c49884e7cd7ddfada758dc1979bf627) 和 [电机固件](https://github.com/T-K-233/recoil-motor-controller-besc/tree/3571ab60a05951561abbab2e27c816b67b315bb0)。PDO2 携带位置与速度，PDO3 携带位置与力矩，SDO 读取母线电压。左右腿沿用公开的电机方向，手臂采用模型坐标，真机需要校准。
 
@@ -189,7 +216,7 @@ DEMO="$PWD/demos/gait"
 * [核验程序](verify.py) 检查记录摘要、时钟顺序、固件标识、TLG1、原始编码器计数、IMU 样本和双向 CAN 报文，在主机重新执行同一份 C 算法并比较关节指令。[故障测试](test_io.py) 从一次真实仿真记录中冻结 IMU 更新、舍弃一帧 CAN 反馈，检查固件是否拒绝异常样本。
 * [评测程序](evaluate.py) 分别报告行走、支撑姿态与人体步态。任务要求站立 2 秒，在起步后 15 秒内前进至少 5 米，最大横向偏移不超过 25 厘米，停稳 3 秒。站立膝屈角第 95 百分位不超过 12°。在同脚着地间隔的 35% 至 45% 区间，要求各周期平均膝屈角的中位数不超过 15°，髋屈角中位数不超过 3°。
 * [人体评价](reference/README.md) 使用 Horst 等人的 [57 人实测数据](https://data.mendeley.com/datasets/svx74xcrjr/2)。按身高与性别分成 45 人参考组和 12 人留出组。按 `sqrt(0.90 / 0.41)` 换算周期后，比较九条矢状面曲线、支撑比例、对侧摆臂和对称性。0.90 米是成人腿长的近似值。记录保留原始秒数。每侧至少 8 个完整周期，总体指标和至少 80% 的周期均通过才算步态通过。综合分数用于诊断，不能替代通过率。
-* 三项都通过才计入完整成功率。冻结实验采用 100 个独立种子，至少 95 次完整成功且无执行错误才通过。测试输出包含失败记录。`test` 在未通过时返回非零退出码。
+* 三项都通过才计入完整成功率。`batch.py test` 的百次回归要求至少 95 次完整成功且无执行错误。测试输出包含失败记录，未通过时返回非零退出码。十次随机测试使用上文单独列出的规则。
 
 ## 实验产物
 
@@ -197,6 +224,7 @@ DEMO="$PWD/demos/gait"
 | --- | --- |
 | `config.json`、`result.json` | UTC 时间、Git 提交、工作目录状态、固件及策略标识、物理参数、耗时、验收结果与文件摘要 |
 | `trace.npz` | 每个控制窗口的输入、输出、关节姿态、触地、功率、能耗、CAN 帧、采样及到达时间 |
+| `camera.npz` | 相机开启时的 RGB888 原始画面、曝光和送达时刻对应的控制周期 |
 | `samples.npz` | 每 0.5 毫秒留存 22 轴的相电流、母线电压、温度、编码器原始码和地面接触，每毫秒留存 IMU 样本，每 20 毫秒留存四束测距和磁力计原始码 |
 | `uart.log`、`zephyr.tlg` | 主板启动、固件标识、Shell 启动命令、每个控制周期的 Zephyr 遥测 |
 | `gait.json` | 各通道误差、支撑时间、周期分数和失败项 |

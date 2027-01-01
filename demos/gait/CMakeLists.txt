@@ -19,3 +19,7 @@ target_include_directories(app PRIVATE "${WALK_POLICY_DIR}" "${ZLLM_ROOT}/src/ru
 target_sources(app PRIVATE src/main.c src/reference.S src/frames.c "${WALK_POLICY_DIR}/control.c"
   "${ZLLM_ROOT}/src/shell/shell_root.c" "${ZLLM_ROOT}/src/runtime/zllm_tlog.c")
 target_compile_options(app PRIVATE -O3 -ffp-contract=off)
+if(EXISTS "${WALK_POLICY_DIR}/vision.c")
+  target_sources(app PRIVATE src/camera.c src/perception.c "${WALK_POLICY_DIR}/vision.c")
+  target_include_directories(app PRIVATE "${ZEPHYR_BASE}/drivers/video")
+endif()

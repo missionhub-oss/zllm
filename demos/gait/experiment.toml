@@ -2,6 +2,7 @@
 repo = "https://github.com/processmission/qemu.git"
 revision = "2011cb7c9eb33f5d8b19e52688a5bdd7f4f91738"
 patch = "patches/ax650x-clock.patch"
+camera_patch = "patches/ax650x-camera.patch"
 configure = ["--target-list=aarch64-softmmu", "--disable-docs", "--disable-werror",
              "--disable-slirp", "--disable-gtk", "--disable-sdl", "--disable-vnc",
              "--disable-capstone", "--disable-user"]
@@ -53,6 +54,13 @@ first_test_seed = 82001
 max_lateral_m = 0.65
 walking_s = 45.0
 min_contact_s = 0.050
+
+[vision]
+first_test_seed = 83001
+bar_tolerance_m = 0.15
+max_latency_ms = 24
+final_trials = 10
+minimum_completions = 9
 
 [gateway]
 tx_phase_us = 250

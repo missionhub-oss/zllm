@@ -1,14 +1,55 @@
 import unittest
+from dataclasses import asdict
 from itertools import pairwise
 from xml.etree import ElementTree as ET
 
 import mujoco as mj
 import numpy as np
-from terrain import FLAT, Terrain, mixed_course
+
+from terrain import FLAT, Terrain, load_course, mixed_course
 from track import FINISH_M, Track
 
 
 class TerrainTest(unittest.TestCase):
+    def test_shuffled_sections_match_collision_geometry(self):
+        layouts = set()
+        for seed in (101, 102, 103, 104, 105, 106):
+            course = Track.field(seed)
+            self.assertEqual(load_course(asdict(course)), course)
+            self.assertEqual(course, Track.field(seed))
+            self.assertEqual(course.names, [name for _, name, _ in course.stations])
+            self.assertEqual(len(course.names), 12)
+            layouts.add(tuple(course.names))
+            for (_, _, p), (_, _, q) in pairwise(course.sections):
+                np.testing.assert_allclose(p[-1], q[0], atol=1e-12)
+            root = ET.Element("mujoco")
+            course.add_ground(ET.SubElement(root, "worldbody"))
+            model = mj.MjModel.from_xml_string(ET.tostring(root, encoding="unicode"))
+            data = mj.MjData(model)
+            mj.mj_forward(model, data)
+            for name, x, _, height in course.bars:
+                bar = data.geom("floor_obstacles_" + name)
+                hit = np.empty(1, np.int32)
+                distance = mj.mj_ray(
+                    model,
+                    data,
+                    np.array([x, 0.0, 0.4]),
+                    np.array([0.0, 0.0, -1.0]),
+                    None,
+                    True,
+                    -1,
+                    hit,
+                )
+                self.assertEqual(hit[0], bar.id)
+                self.assertAlmostEqual(0.4 - distance, height, places=8)
+            for name, low, high in (
+                ("soil_0", 8.4, 9.7),
+                ("pebble_0", 6.95, 8.4),
+            ):
+                offset = course.offsets["mud" if name == "soil_0" else "gravel"]
+                self.assertTrue(low + offset < data.body(name).xpos[0] < high + offset)
+        self.assertEqual(len(layouts), 6)
+
     def test_contact_surface(self):
         courses = [
             FLAT,

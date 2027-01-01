@@ -1,0 +1,610 @@
+diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
+index e0712a8..c30ed22 100644
+--- a/hw/arm/Kconfig
++++ b/hw/arm/Kconfig
+@@ -46,6 +46,7 @@ config AX650X_PYRAMID
+     select AX650X_DWMAC_GLUE
+     select AX650X_HWSPINLOCK
+     select AX650X_SDHCI
++    select AX650X_WALK_CAM
+     select AX650X_WALK_GW
+     select CAN_BUS
+     select DEVICE_TREE
+diff --git a/hw/arm/ax650x.c b/hw/arm/ax650x.c
+index ca279ff..423680d 100644
+--- a/hw/arm/ax650x.c
++++ b/hw/arm/ax650x.c
+@@ -24,6 +24,7 @@
+ #include "hw/core/qdev-properties.h"
+ #include "hw/core/sysbus.h"
+ #include "hw/intc/arm_gic.h"
++#include "hw/misc/ax650x-walk-cam.h"
+ #include "hw/misc/ax650x-walk-gw.h"
+ #include "hw/sd/ax650x-sdhci.h"
+ #include "hw/sd/sd.h"
+@@ -74,6 +75,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(AX650XPyramidState, AX650X_PYRAMID_MACHINE)
+ #define AX650X_TIMER_CLOCK_HZ        24000000
+ #define AX650X_PMU_IRQ_BASE          80
+ #define AX650X_SYNC_IRQ              200
++#define AX650X_WALK_CAM_IRQ          201
+ #define AX650X_GIC_MAINT_PPI         9
+ #define AX650X_GIC_PPI_FLAGS         0xff04
+
+@@ -83,6 +85,7 @@ struct AX650XPyramidState {
+     ARMCPU *cpus[AX650X_NUM_CPUS];
+     DeviceState *gic;
+     AX650XWalkGwState *walk_gw;
++    AX650XWalkCamState *walk_cam;
+     MemoryRegion gic_cpu_alias;
+     MemoryRegion uart0_ext;
+     QEMUTimer *sync_timer;
+@@ -531,6 +534,26 @@ static void ax650x_create_walk_gw(AX650XPyramidState *s)
+     s->walk_gw = AX650X_WALK_GW(dev);
+ }
+
++static void ax650x_create_walk_cam(AX650XPyramidState *s)
++{
++    MachineState *machine = MACHINE(s);
++    DeviceState *dev;
++    SysBusDevice *sbd;
++
++    dev = qdev_new(TYPE_AX650X_WALK_CAM);
++    object_property_add_child(OBJECT(machine), "walk-cam", OBJECT(dev));
++    object_property_set_link(OBJECT(dev), "ram", OBJECT(machine->ram),
++                             &error_fatal);
++    qdev_prop_set_uint64(dev, "ram-base", AX650X_RAM_BASE);
++
++    sbd = SYS_BUS_DEVICE(dev);
++    sysbus_realize_and_unref(sbd, &error_fatal);
++    sysbus_mmio_map(sbd, 0, AX650X_WALK_CAM_BASE);
++    sysbus_connect_irq(sbd, 0,
++                       qdev_get_gpio_in(s->gic, AX650X_WALK_CAM_IRQ));
++    s->walk_cam = AX650X_WALK_CAM(dev);
++}
++
+ static void ax650x_pyramid_init(MachineState *machine)
+ {
+     AX650XPyramidState *s = AX650X_PYRAMID_MACHINE(machine);
+@@ -548,6 +571,9 @@ static void ax650x_pyramid_init(MachineState *machine)
+     ax650x_create_emmc(s);
+     ax650x_dwmac_create(s->gic);
+     ax650x_create_walk_gw(s);
++    if (s->walk_gw) {
++        ax650x_create_walk_cam(s);
++    }
+
+     serial_mm_init(sysmem, AX650X_UART0_BASE, 2,
+                    qdev_get_gpio_in(s->gic, AX650X_UART0_IRQ),
+@@ -596,6 +622,9 @@ static void ax650x_set_sync_deadline(Object *obj, Visitor *v,
+     if (s->walk_gw) {
+         ax650x_walk_gw_sync(s->walk_gw);
+     }
++    if (s->walk_cam) {
++        ax650x_walk_cam_sync(s->walk_cam);
++    }
+     timer_mod_ns(s->sync_timer, deadline);
+     qemu_irq_pulse(qdev_get_gpio_in(s->gic, AX650X_SYNC_IRQ));
+ }
+diff --git a/hw/misc/Kconfig b/hw/misc/Kconfig
+index 51abff3..ef338ba 100644
+--- a/hw/misc/Kconfig
++++ b/hw/misc/Kconfig
+@@ -412,6 +412,9 @@ config AX650X_DWMAC_GLUE
+ config AX650X_HWSPINLOCK
+     bool
+
++config AX650X_WALK_CAM
++    bool
++
+ config AX650X_WALK_GW
+     bool
+     select CAN_BUS
+diff --git a/hw/misc/ax650x-walk-cam.c b/hw/misc/ax650x-walk-cam.c
+new file mode 100644
+index 0000000..f0d5816
+--- /dev/null
++++ b/hw/misc/ax650x-walk-cam.c
+@@ -0,0 +1,417 @@
++/*
++ * AXERA AX650X external camera DMA peripheral
++ *
++ * Scans an external simulation RGB888 frame staging area in guest RAM on
++ * machine sync boundaries and delivers frames into the Zephyr camera DMA pool
++ * after a DMA delay measured on the virtual clock.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/misc/ax650x-walk-cam.h"
++#include "qapi/error.h"
++#include "qemu/atomic.h"
++#include "qemu/bitops.h"
++#include "qemu/bswap.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++
++/* MMIO register offsets */
++#define AX650X_CAM_REG_ID               0x00
++#define AX650X_CAM_REG_CTRL             0x04
++#define AX650X_CAM_REG_STATUS           0x08
++#define AX650X_CAM_REG_DMA_ADDR_LO      0x0c
++#define AX650X_CAM_REG_DMA_ADDR_HI      0x10
++#define AX650X_CAM_REG_DMA_CAP          0x14
++#define AX650X_CAM_REG_FRAME_SEQ        0x18
++#define AX650X_CAM_REG_CAPTURED_US      0x1c
++#define AX650X_CAM_REG_DATA_LEN         0x20
++#define AX650X_CAM_REG_DROPPED          0x24
++#define AX650X_CAM_REG_DIM              0x28
++
++#define AX650X_CAM_ID_VALUE             0x43414d31U
++#define AX650X_CAM_DIM_VALUE            ((AX650X_WALK_CAM_HEIGHT << 16) | \
++                                         AX650X_WALK_CAM_WIDTH)
++
++#define AX650X_CAM_CTRL_ENABLE          BIT(0)
++
++#define AX650X_CAM_STATUS_DONE          BIT(0)
++#define AX650X_CAM_STATUS_ERROR         BIT(1)
++#define AX650X_CAM_STATUS_MASK          (AX650X_CAM_STATUS_DONE | \
++                                         AX650X_CAM_STATUS_ERROR)
++
++/* External staging area offsets relative to RAM offset 0x10102000 */
++#define AX650X_CAM_SHM_SEQ              0x00
++#define AX650X_CAM_SHM_CAPTURED_US      0x04
++#define AX650X_CAM_SHM_WIDTH            0x08
++#define AX650X_CAM_SHM_HEIGHT           0x0c
++#define AX650X_CAM_SHM_BYTES            0x10
++#define AX650X_CAM_SHM_DATA             0x14
++
++#define AX650X_CAM_DMA_DELAY_NS         (500LL * SCALE_US)
++
++QEMU_BUILD_BUG_ON(AX650X_CAM_SHM_DATA + AX650X_WALK_CAM_FRAME_BYTES >
++                  AX650X_WALK_CAM_SHM_SIZE);
++QEMU_BUILD_BUG_ON(AX650X_WALK_CAM_DMA_POOL_END <=
++                  AX650X_WALK_CAM_DMA_POOL_BASE);
++
++static uint8_t *ax650x_walk_cam_ram_ptr(AX650XWalkCamState *s)
++{
++    uint64_t ram_size;
++    uint64_t pool_end_off;
++
++    if (!s->ram || !memory_region_is_ram(s->ram)) {
++        return NULL;
++    }
++    if (AX650X_WALK_CAM_DMA_POOL_BASE < s->ram_base) {
++        return NULL;
++    }
++
++    ram_size = memory_region_size(s->ram);
++    pool_end_off = AX650X_WALK_CAM_DMA_POOL_END - s->ram_base;
++    if (ram_size < AX650X_WALK_CAM_SHM_OFFSET + AX650X_WALK_CAM_SHM_SIZE ||
++        ram_size < pool_end_off) {
++        return NULL;
++    }
++
++    return memory_region_get_ram_ptr(s->ram);
++}
++
++static void ax650x_walk_cam_update_irq(AX650XWalkCamState *s)
++{
++    qemu_set_irq(s->irq, (s->status & AX650X_CAM_STATUS_MASK) != 0);
++}
++
++static bool ax650x_walk_cam_target_valid(uint64_t addr, uint32_t cap,
++                                         uint32_t bytes)
++{
++    if (cap < bytes) {
++        return false;
++    }
++    if (addr < AX650X_WALK_CAM_DMA_POOL_BASE ||
++        addr >= AX650X_WALK_CAM_DMA_POOL_END) {
++        return false;
++    }
++    if ((uint64_t)cap > AX650X_WALK_CAM_DMA_POOL_END - addr) {
++        return false;
++    }
++
++    return true;
++}
++
++static void ax650x_walk_cam_dma_done(void *opaque)
++{
++    AX650XWalkCamState *s = AX650X_WALK_CAM(opaque);
++    uint8_t *ram;
++    hwaddr dst_offset;
++
++    if (!s->transfer_active || !(s->ctrl & AX650X_CAM_CTRL_ENABLE)) {
++        s->transfer_active = false;
++        s->pending_valid = false;
++        return;
++    }
++
++    s->transfer_active = false;
++
++    if (!s->pending_valid ||
++        !ax650x_walk_cam_target_valid(s->pending_dst_addr, s->pending_dst_cap,
++                                      s->pending_bytes)) {
++        s->pending_valid = false;
++        s->status |= AX650X_CAM_STATUS_ERROR;
++        ax650x_walk_cam_update_irq(s);
++        return;
++    }
++
++    ram = ax650x_walk_cam_ram_ptr(s);
++    if (!ram) {
++        s->pending_valid = false;
++        s->status |= AX650X_CAM_STATUS_ERROR;
++        ax650x_walk_cam_update_irq(s);
++        return;
++    }
++
++    dst_offset = s->pending_dst_addr - s->ram_base;
++    memcpy(ram + dst_offset, s->pending_frame, AX650X_WALK_CAM_FRAME_BYTES);
++    memory_region_set_dirty(s->ram, dst_offset, AX650X_WALK_CAM_FRAME_BYTES);
++    smp_wmb();
++
++    s->frame_seq = s->pending_seq;
++    s->captured_us = s->pending_captured_us;
++    s->data_len = s->pending_bytes;
++    s->pending_valid = false;
++    s->status |= AX650X_CAM_STATUS_DONE;
++    ax650x_walk_cam_update_irq(s);
++}
++
++void ax650x_walk_cam_sync(AX650XWalkCamState *s)
++{
++    uint8_t *ram;
++    uint8_t *shm;
++    uint32_t seq;
++    uint32_t captured_us;
++    uint32_t width;
++    uint32_t height;
++    uint32_t bytes;
++    uint64_t dst_addr;
++    uint32_t dst_cap;
++    bool format_ok;
++    bool target_ok;
++
++    if (!(s->ctrl & AX650X_CAM_CTRL_ENABLE)) {
++        return;
++    }
++
++    ram = ax650x_walk_cam_ram_ptr(s);
++    if (!ram) {
++        return;
++    }
++
++    shm = ram + AX650X_WALK_CAM_SHM_OFFSET;
++    seq = le32_to_cpu(qatomic_load_acquire(
++        (uint32_t *)(shm + AX650X_CAM_SHM_SEQ)));
++    if (seq == 0 || seq == s->last_seq) {
++        return;
++    }
++
++    s->last_seq = seq;
++
++    if (s->transfer_active || (s->status & AX650X_CAM_STATUS_MASK)) {
++        s->dropped_frames++;
++        return;
++    }
++
++    captured_us = ldl_le_p(shm + AX650X_CAM_SHM_CAPTURED_US);
++    width = ldl_le_p(shm + AX650X_CAM_SHM_WIDTH);
++    height = ldl_le_p(shm + AX650X_CAM_SHM_HEIGHT);
++    bytes = ldl_le_p(shm + AX650X_CAM_SHM_BYTES);
++
++    dst_addr = ((uint64_t)s->dma_addr_hi << 32) | s->dma_addr_lo;
++    dst_cap = s->dma_cap;
++
++    format_ok = (width == AX650X_WALK_CAM_WIDTH) &&
++                (height == AX650X_WALK_CAM_HEIGHT) &&
++                (bytes == AX650X_WALK_CAM_FRAME_BYTES);
++    target_ok = format_ok &&
++                ax650x_walk_cam_target_valid(dst_addr, dst_cap, bytes);
++
++    s->pending_seq = seq;
++    s->pending_captured_us = captured_us;
++    s->pending_bytes = bytes;
++    s->data_len = 0;
++    s->pending_dst_addr = dst_addr;
++    s->pending_dst_cap = dst_cap;
++    s->pending_valid = target_ok;
++
++    if (s->pending_valid) {
++        memcpy(s->pending_frame, shm + AX650X_CAM_SHM_DATA,
++               AX650X_WALK_CAM_FRAME_BYTES);
++    }
++
++    s->transfer_active = true;
++    timer_mod_ns(s->dma_timer,
++                 qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
++                 AX650X_CAM_DMA_DELAY_NS);
++}
++
++static uint64_t ax650x_walk_cam_read(void *opaque, hwaddr offset,
++                                     unsigned int size)
++{
++    AX650XWalkCamState *s = AX650X_WALK_CAM(opaque);
++
++    switch (offset) {
++    case AX650X_CAM_REG_ID:
++        return AX650X_CAM_ID_VALUE;
++    case AX650X_CAM_REG_CTRL:
++        return s->ctrl;
++    case AX650X_CAM_REG_STATUS:
++        return s->status;
++    case AX650X_CAM_REG_DMA_ADDR_LO:
++        return s->dma_addr_lo;
++    case AX650X_CAM_REG_DMA_ADDR_HI:
++        return s->dma_addr_hi;
++    case AX650X_CAM_REG_DMA_CAP:
++        return s->dma_cap;
++    case AX650X_CAM_REG_FRAME_SEQ:
++        return s->frame_seq;
++    case AX650X_CAM_REG_CAPTURED_US:
++        return s->captured_us;
++    case AX650X_CAM_REG_DATA_LEN:
++        return s->data_len;
++    case AX650X_CAM_REG_DROPPED:
++        return s->dropped_frames;
++    case AX650X_CAM_REG_DIM:
++        return AX650X_CAM_DIM_VALUE;
++    default:
++        qemu_log_mask(LOG_GUEST_ERROR,
++                      "%s: bad read offset 0x%" HWADDR_PRIx "\n",
++                      __func__, offset);
++        return 0;
++    }
++}
++
++static void ax650x_walk_cam_write(void *opaque, hwaddr offset,
++                                  uint64_t value, unsigned int size)
++{
++    AX650XWalkCamState *s = AX650X_WALK_CAM(opaque);
++    uint32_t val = (uint32_t)value;
++
++    switch (offset) {
++    case AX650X_CAM_REG_CTRL:
++        if (val & AX650X_CAM_CTRL_ENABLE) {
++            s->ctrl = AX650X_CAM_CTRL_ENABLE;
++        } else {
++            s->ctrl = 0;
++            if (s->dma_timer) {
++                timer_del(s->dma_timer);
++            }
++            s->transfer_active = false;
++            s->pending_valid = false;
++            s->status = 0;
++            ax650x_walk_cam_update_irq(s);
++        }
++        break;
++    case AX650X_CAM_REG_STATUS:
++        s->status &= ~(val & AX650X_CAM_STATUS_MASK);
++        ax650x_walk_cam_update_irq(s);
++        break;
++    case AX650X_CAM_REG_DMA_ADDR_LO:
++        s->dma_addr_lo = val;
++        break;
++    case AX650X_CAM_REG_DMA_ADDR_HI:
++        s->dma_addr_hi = val;
++        break;
++    case AX650X_CAM_REG_DMA_CAP:
++        s->dma_cap = val;
++        break;
++    default:
++        qemu_log_mask(LOG_GUEST_ERROR,
++                      "%s: bad write offset 0x%" HWADDR_PRIx
++                      " value 0x%" PRIx32 "\n",
++                      __func__, offset, val);
++        break;
++    }
++}
++
++static const MemoryRegionOps ax650x_walk_cam_ops = {
++    .read = ax650x_walk_cam_read,
++    .write = ax650x_walk_cam_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = {
++        .min_access_size = 4,
++        .max_access_size = 4,
++        .unaligned = false,
++    },
++    .impl = {
++        .min_access_size = 4,
++        .max_access_size = 4,
++        .unaligned = false,
++    },
++};
++
++static void ax650x_walk_cam_reset(DeviceState *dev)
++{
++    AX650XWalkCamState *s = AX650X_WALK_CAM(dev);
++
++    if (s->dma_timer) {
++        timer_del(s->dma_timer);
++    }
++
++    s->ctrl = 0;
++    s->status = 0;
++    s->dma_addr_lo = 0;
++    s->dma_addr_hi = 0;
++    s->dma_cap = 0;
++    s->frame_seq = 0;
++    s->captured_us = 0;
++    s->data_len = 0;
++    s->dropped_frames = 0;
++    s->last_seq = 0;
++
++    s->transfer_active = false;
++    s->pending_valid = false;
++    s->pending_seq = 0;
++    s->pending_captured_us = 0;
++    s->pending_bytes = 0;
++    s->pending_dst_addr = 0;
++    s->pending_dst_cap = 0;
++    if (s->pending_frame) {
++        memset(s->pending_frame, 0, AX650X_WALK_CAM_FRAME_BYTES);
++    }
++
++    ax650x_walk_cam_update_irq(s);
++}
++
++static void ax650x_walk_cam_realize(DeviceState *dev, Error **errp)
++{
++    AX650XWalkCamState *s = AX650X_WALK_CAM(dev);
++
++    if (!ax650x_walk_cam_ram_ptr(s)) {
++        error_setg(errp,
++                   "ax650x-walk-cam requires guest RAM covering staging "
++                   "0x%" PRIx64 "..0x%" PRIx64 " and DMA pool "
++                   "0x%" PRIx64 "..0x%" PRIx64,
++                   (uint64_t)AX650X_WALK_CAM_SHM_OFFSET,
++                   (uint64_t)(AX650X_WALK_CAM_SHM_OFFSET +
++                              AX650X_WALK_CAM_SHM_SIZE),
++                   (uint64_t)AX650X_WALK_CAM_DMA_POOL_BASE,
++                   (uint64_t)AX650X_WALK_CAM_DMA_POOL_END);
++        return;
++    }
++
++    s->pending_frame = g_malloc0(AX650X_WALK_CAM_FRAME_BYTES);
++    s->dma_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
++                                ax650x_walk_cam_dma_done, s);
++}
++
++static void ax650x_walk_cam_unrealize(DeviceState *dev)
++{
++    AX650XWalkCamState *s = AX650X_WALK_CAM(dev);
++
++    if (s->dma_timer) {
++        timer_free(s->dma_timer);
++        s->dma_timer = NULL;
++    }
++    g_clear_pointer(&s->pending_frame, g_free);
++}
++
++static void ax650x_walk_cam_init(Object *obj)
++{
++    AX650XWalkCamState *s = AX650X_WALK_CAM(obj);
++    SysBusDevice *sbd = SYS_BUS_DEVICE(obj);
++
++    memory_region_init_io(&s->iomem, obj, &ax650x_walk_cam_ops, s,
++                          TYPE_AX650X_WALK_CAM, AX650X_WALK_CAM_MMIO_SIZE);
++    sysbus_init_mmio(sbd, &s->iomem);
++    sysbus_init_irq(sbd, &s->irq);
++}
++
++static const Property ax650x_walk_cam_properties[] = {
++    DEFINE_PROP_LINK("ram", AX650XWalkCamState, ram,
++                     TYPE_MEMORY_REGION, MemoryRegion *),
++    DEFINE_PROP_UINT64("ram-base", AX650XWalkCamState, ram_base,
++                       AX650X_WALK_CAM_RAM_BASE),
++};
++
++static void ax650x_walk_cam_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    dc->desc = "AX650X external camera DMA peripheral";
++    dc->realize = ax650x_walk_cam_realize;
++    dc->unrealize = ax650x_walk_cam_unrealize;
++    device_class_set_legacy_reset(dc, ax650x_walk_cam_reset);
++    device_class_set_props(dc, ax650x_walk_cam_properties);
++}
++
++static const TypeInfo ax650x_walk_cam_types[] = {
++    {
++        .name = TYPE_AX650X_WALK_CAM,
++        .parent = TYPE_SYS_BUS_DEVICE,
++        .instance_size = sizeof(AX650XWalkCamState),
++        .instance_init = ax650x_walk_cam_init,
++        .class_init = ax650x_walk_cam_class_init,
++    },
++};
++DEFINE_TYPES(ax650x_walk_cam_types)
+diff --git a/hw/misc/meson.build b/hw/misc/meson.build
+index 876184f..fe6f8f6 100644
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -252,6 +252,8 @@ system_ss.add(when: 'CONFIG_AX650X_DWMAC_GLUE',
+               if_true: files('ax650x-dwmac-glue.c'))
+ system_ss.add(when: 'CONFIG_AX650X_HWSPINLOCK',
+               if_true: files('ax650x-hwspinlock.c'))
++system_ss.add(when: 'CONFIG_AX650X_WALK_CAM',
++              if_true: files('ax650x-walk-cam.c'))
+ system_ss.add(when: 'CONFIG_AX650X_WALK_GW',
+               if_true: files('ax650x-walk-gw.c'))
+
+diff --git a/include/hw/misc/ax650x-walk-cam.h b/include/hw/misc/ax650x-walk-cam.h
+new file mode 100644
+index 0000000..2a66821
+--- /dev/null
++++ b/include/hw/misc/ax650x-walk-cam.h
+@@ -0,0 +1,67 @@
++/*
++ * AXERA AX650X external camera DMA peripheral
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_MISC_AX650X_WALK_CAM_H
++#define HW_MISC_AX650X_WALK_CAM_H
++
++#include "hw/core/irq.h"
++#include "hw/core/sysbus.h"
++#include "qemu/timer.h"
++#include "system/memory.h"
++
++#define TYPE_AX650X_WALK_CAM "ax650x-walk-cam"
++OBJECT_DECLARE_SIMPLE_TYPE(AX650XWalkCamState, AX650X_WALK_CAM)
++
++#define AX650X_WALK_CAM_BASE            0x2f001000ULL
++#define AX650X_WALK_CAM_MMIO_SIZE       0x1000
++
++#define AX650X_WALK_CAM_RAM_BASE        0x100000000ULL
++#define AX650X_WALK_CAM_SHM_OFFSET      0x10102000ULL
++#define AX650X_WALK_CAM_SHM_SIZE        0x10000ULL
++
++#define AX650X_WALK_CAM_DMA_POOL_BASE   0x110200000ULL
++#define AX650X_WALK_CAM_DMA_POOL_END    0x110220000ULL
++
++#define AX650X_WALK_CAM_WIDTH           160U
++#define AX650X_WALK_CAM_HEIGHT          120U
++#define AX650X_WALK_CAM_BPP             3U
++#define AX650X_WALK_CAM_FRAME_BYTES     (AX650X_WALK_CAM_WIDTH * \
++                                         AX650X_WALK_CAM_HEIGHT * \
++                                         AX650X_WALK_CAM_BPP)
++
++struct AX650XWalkCamState {
++    SysBusDevice parent_obj;
++
++    MemoryRegion iomem;
++    MemoryRegion *ram;
++    uint64_t ram_base;
++    qemu_irq irq;
++    QEMUTimer *dma_timer;
++
++    uint32_t ctrl;
++    uint32_t status;
++    uint32_t dma_addr_lo;
++    uint32_t dma_addr_hi;
++    uint32_t dma_cap;
++    uint32_t frame_seq;
++    uint32_t captured_us;
++    uint32_t data_len;
++    uint32_t dropped_frames;
++    uint32_t last_seq;
++
++    bool transfer_active;
++    bool pending_valid;
++    uint32_t pending_seq;
++    uint32_t pending_captured_us;
++    uint32_t pending_bytes;
++    uint64_t pending_dst_addr;
++    uint32_t pending_dst_cap;
++    uint8_t *pending_frame;
++};
++
++void ax650x_walk_cam_sync(AX650XWalkCamState *s);
++
++#endif /* HW_MISC_AX650X_WALK_CAM_H */

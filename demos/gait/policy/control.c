@@ -8,6 +8,11 @@ static float clampf(float v, float lo, float hi)
     return v < lo ? lo : (v > hi ? hi : v);
 }
 
+static int running(uint32_t mode)
+{
+    return mode == HW_RUN || mode == HW_TRACK_RUN;
+}
+
 size_t hw_state_size(void)
 {
     return sizeof(struct hw_state);
@@ -15,7 +20,7 @@ size_t hw_state_size(void)
 
 int hw_use_compass(uint32_t mode)
 {
-    return mode == HW_TRACK_WALK;
+    return mode == HW_WALK || mode == HW_TRACK_WALK;
 }
 
 uint32_t hw_set_mode(struct hw_state *state, uint32_t mode)
@@ -31,6 +36,46 @@ static float smooth(float x)
 {
     x = clampf(x, 0.0f, 1.0f);
     return x * x * (3.0f - 2.0f * x);
+}
+
+void hw_set_view(struct hw_state *state, const struct hw_view *view)
+{
+    state->view = *view;
+}
+
+static void visual_feedback(struct hw_state *s, const struct hw_input *in, float yaw_error)
+{
+    const struct hw_view *v = &s->view;
+    float target = 0, rise = 0;
+    if (v->sequence && in->elapsed_us - v->captured_us <= HW_VIEW_TIMEOUT_US) {
+        if (v->pairs >= 5) {
+            float aim = v->direction_mrad * 0.001f - yaw_error + v->center_mm * 0.0005f;
+            float limit = v->surface == HW_ROUGH ? 0.095f : 0.15f;
+            target = clampf(aim, -limit, limit);
+        }
+        if (v->captured_us != s->previous_frame_us) {
+            uint32_t gap = v->captured_us - s->previous_frame_us;
+            /* Require two consistent images before carrying a ridge below the lens. */
+            if (gap <= HW_VIEW_TIMEOUT_US && v->hazard == HW_RIDGE && v->range_mm < 600 &&
+                s->ridge_mm > 0 && v->range_mm <= s->ridge_mm + 25 &&
+                v->range_mm >= s->ridge_mm - 130) {
+                s->clearance_until = v->captured_us +
+                    (running(s->mode) ? 1100000u : 1600000u);
+            }
+            s->ridge_mm = v->hazard == HW_RIDGE ? v->range_mm : 0;
+            s->previous_frame_us = v->captured_us;
+        }
+        if (in->elapsed_us < s->clearance_until) {
+            rise = 0.005f;
+        } else if (v->surface == HW_ROUGH) {
+            rise = 0.0015f;
+        }
+    } else {
+        s->clearance_until = 0;
+        s->ridge_mm = 0;
+    }
+    s->steer += clampf(0.014f * (target - s->steer), -0.0007f, 0.0007f);
+    s->clearance += clampf(0.08f * (rise - s->clearance), -0.00016f, 0.00016f);
 }
 
 /* Shorten the higher leg without moving the ankle forward or changing sole pitch. */
@@ -78,6 +123,10 @@ static void adapt_step(struct hw_state *s, const struct hw_reference *ref,
     float excursion = predicted - clampf(predicted, -0.025f, 0.025f);
     float placement = fade * clampf(-0.60f * excursion, -0.15f, 0.15f);
     float lean = 0.20f * fmaxf(grade, 0.0f);
+    /* Arrest backward rotation with a shorter step and a supporting hip correction. */
+    float backward = running(s->mode) ?
+        fade * clampf(-s->body_pitch - 0.04f, 0.0f, 0.14f) : 0.0f;
+    placement += 0.40f * backward;
     for (int side = 0; side < 2; ++side) {
         int j = side * 6 + 2;
         float support = side ? 1.0f - ref->left_load : ref->left_load;
@@ -92,6 +141,20 @@ static void adapt_step(struct hw_state *s, const struct hw_reference *ref,
                                       : smooth(1.0f - phase / 0.62f);
         }
         float rise = 0.125f * fabsf(grade) * envelope;
+        if (running(s->mode)) {
+            /* A low hip and a tilted sole both reduce clearance at the outside toe. */
+            float toward = side ? s->body_roll : -s->body_roll;
+            float u = side == stance ? phase - 1.0f : phase;
+            float tilt = clampf(toward - 0.060f, 0.0f, 0.11f) * fade *
+                         smooth((u + 0.10f) / 0.24f) * smooth((0.76f - u) / 0.30f);
+            rise += 0.19f * tilt;
+            delta[2] -= 0.45f * tilt;
+            out->q[j + 3] += (side ? -0.60f : 0.60f) * tilt;
+        }
+        if (side != stance && s->clearance > 0.00001f) {
+            rise += fade * s->clearance * smooth((phase - 0.10f) / 0.35f) *
+                    smooth((0.90f - phase) / 0.32f);
+        }
         if (rise > 0.0f) {
             raise_ankle(ref->q[j] + ref->pitch, ref->q[j + 1], rise, delta);
         }
@@ -107,6 +170,7 @@ static void adapt_step(struct hw_state *s, const struct hw_reference *ref,
                                         : smooth((phase - 0.70f) / 0.30f);
         float shift = (1.0f - support + 0.30f * support * transfer) * placement;
         out->q[j] += shift - lean;
+        out->q[j] -= 0.40f * load * backward;
         out->q[j + 2] -= shift;
     }
 }
@@ -200,14 +264,22 @@ static void lateral_recovery(struct hw_state *s, const struct hw_reference *ref,
 {
     float t = ((int)s->tick - HW_STAND - HW_TRANSFER) / (float)timing.ticks;
     float fade = smooth((t + 0.5f) / 0.68f) * smooth((timing.steps + 1.5f - t) / 0.68f);
-    s->body_roll += 0.15f * (roll - s->body_roll);
-    float predicted = s->body_roll + 0.12f * s->roll_rate;
-    float excursion = predicted - clampf(predicted, -0.060f, 0.060f);
-    float target = clampf(-0.65f * excursion, -0.16f, 0.16f);
+    /* During flight respond to sustained lean, ignoring brief impact rates. */
+    int run = running(s->mode);
+    s->body_roll += (run ? 0.052f : 0.15f) * (roll - s->body_roll);
+    float predicted = run ? s->body_roll : s->body_roll + 0.12f * s->roll_rate;
+    float band = run ? 0.037f : 0.060f;
+    float excursion = predicted - clampf(predicted, -band, band);
+    float target = clampf((run ? -1.55f : -0.65f) * excursion, -0.16f, 0.16f);
     s->lateral_step += 0.16f * (target - s->lateral_step);
     for (int side = 0; side < 2; ++side) {
         float load = side ? 1.0f - ref->left_load : ref->left_load;
-        s->held_roll[side] = load < 0.25f ? s->lateral_step : 0.95f * s->held_roll[side];
+        float placement = s->lateral_step;
+        if (run) {
+            /* The feet pass close together. Limit inward travel on either side. */
+            placement = side ? fminf(placement, 0.018f) : fmaxf(placement, -0.018f);
+        }
+        s->held_roll[side] = load < 0.25f ? placement : 0.95f * s->held_roll[side];
         float shift = fade * s->held_roll[side];
         out->q[6 * side] += 0.70710678f * shift;
         out->q[6 * side + 1] += 0.70710678f * shift;
@@ -237,10 +309,9 @@ void hw_control(struct hw_state *state, const struct hw_reference *plan,
     float pitch = (float)asin(clampf(2.0f * (w * y - z * x), -1.0f, 1.0f));
     float yaw = (float)atan2(2.0f * (w * z + x * y), 1.0f - 2.0f * (y * y + z * z));
 
-    /* The calibrated course runs along magnetic east. In inertial mode keep
-     * the settled startup heading instead. */
+    /* Establish a local heading independently of the course azimuth. */
     if (idx < HW_STAND - HW_HZ / 2) {
-        state->heading = hw_use_compass(state->mode) ? 0.0f : yaw;
+        state->heading = yaw;
     }
     if (idx < HW_HZ / 4) {
         return;
@@ -252,6 +323,11 @@ void hw_control(struct hw_state *state, const struct hw_reference *plan,
         e_yaw -= 6.2831853f;
     } else if (e_yaw < -3.1415926f) {
         e_yaw += 6.2831853f;
+    }
+    if (idx >= HW_STAND && idx < timing.end) {
+        visual_feedback(state, input, e_yaw);
+        e_yaw += state->steer * smooth((idx - HW_STAND) / 120.0f) *
+                 smooth((timing.end - idx) / 160.0f);
     }
 
     float droll = input->gyro[0];
@@ -298,11 +374,10 @@ void hw_control(struct hw_state *state, const struct hw_reference *plan,
     }
     adapt_step(state, target, input, output, pitch);
     if (idx >= HW_STAND && idx < timing.end) {
-        if (state->mode == HW_RUN || state->mode == HW_TRACK_RUN) {
+        if (running(state->mode)) {
             running_feedback(state, target, input, output, timing, pitch);
-        } else if (state->mode == HW_TRACK_WALK) {
-            lateral_recovery(state, target, output, timing, roll);
         }
+        lateral_recovery(state, target, output, timing, roll);
     }
     /* Leave room for servo tracking error inside the mechanical ankle limits. */
     for (int j = 4; j < 12; j += 6) {

@@ -3,6 +3,7 @@
 #define ZLLM_GAIT_POLICY_H
 
 #include <stdint.h>
+#include "vision.h"
 
 enum {
     HW_AXES = 22,
@@ -25,6 +26,7 @@ enum {
 #define HW_MOTION_API 1
 #define HW_RANGE_API 1
 #define HW_COMPASS_API 1
+#define HW_VISION_API 1
 
 struct hw_schedule {
     int ticks;
@@ -94,8 +96,14 @@ struct hw_state {
     float body_roll;
     float lateral_step;
     float held_roll[2];
+    struct hw_view view;
+    uint32_t clearance_until;
+    uint32_t previous_frame_us;
+    int32_t ridge_mm;
+    float steer, clearance;
 };
 
+void hw_set_view(struct hw_state *state, const struct hw_view *view);
 uint32_t hw_set_mode(struct hw_state *state, uint32_t mode);
 int hw_use_compass(uint32_t mode);
 void hw_control(struct hw_state *state, const struct hw_reference *plan,

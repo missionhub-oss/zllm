@@ -12,6 +12,8 @@ const slider = document.querySelector('#timeline');
 const reset = document.querySelector('#reset');
 const selector = document.querySelector('#gaits');
 const label = document.querySelector('#label');
+const sensor = document.querySelector('#sensor');
+const front = document.querySelector('#front');
 const modeButtons = [...selector.querySelectorAll('button')];
 function chooseMotion(change) {
   const paired = clip.trials.length === 2;
@@ -169,17 +171,22 @@ const camera = new THREE.PerspectiveCamera(30, 1, 0.01, 60);
 camera.up.set(0, 0, 1);
 const orbit = new OrbitControls(camera, renderer.domElement);
 orbit.minDistance = 0.55;
-orbit.maxDistance = moving.length ? 32 : clip.track.length ? 10 : 6;
+const hasCourse = clip.track.some(item => item.name.startsWith('floor_'));
+const longCourse = clip.track.some(item => item.name === 'floor_start_0');
+orbit.maxDistance = longCourse ? 32 : hasCourse ? 10 : 6;
 orbit.enablePan = false;
 orbit.maxPolarAngle = Math.PI * 0.5;
 orbit.target.set(0, 0, 0.35);
 const buttons = [...document.querySelectorAll('[data-angle]')];
 let angle = 0;
 function view(deg) {
+  sensor.pause();
+  sensor.hidden = true;
+  front.setAttribute('aria-pressed', 'false');
   angle = deg;
   const a = THREE.MathUtils.degToRad(deg);
-  const r = Math.max(clip.track.length ? 2.65 : 2.25, 1.20 / camera.aspect);
-  camera.position.copy(orbit.target).add(new THREE.Vector3(r * Math.sin(a), -r * Math.cos(a), moving.length ? 0.55 : 0.18));
+  const r = Math.max(hasCourse ? 2.65 : 2.25, 1.20 / camera.aspect);
+  camera.position.copy(orbit.target).add(new THREE.Vector3(r * Math.sin(a), -r * Math.cos(a), longCourse ? 0.55 : 0.18));
   buttons.forEach(b => b.setAttribute('aria-pressed', String(Number(b.dataset.angle) === deg)));
   orbit.update();
 }
@@ -187,7 +194,7 @@ function resize() {
   camera.aspect = stage.clientWidth / stage.clientHeight;
   camera.updateProjectionMatrix();
   renderer.setSize(stage.clientWidth, stage.clientHeight);
-  if (angle !== null) view(angle);
+  if (angle !== null && sensor.hidden) view(angle);
 }
 window.addEventListener('resize', resize);
 resize();
@@ -198,10 +205,25 @@ orbit.addEventListener('start', () => {
 });
 
 let playing = true, frame = 0, then = performance.now();
+function syncSensor() {
+  if (sensor.hidden || !sensor.readyState) return;
+  const t = frame / clip.fps;
+  if (Math.abs(sensor.currentTime - t) > (playing ? 0.08 : 0.01)) sensor.currentTime = t;
+  if (playing && sensor.paused && !sensor.ended) sensor.play().catch(() => setPlaying(false));
+  if (!playing) sensor.pause();
+}
+front.onclick = () => {
+  sensor.hidden = false;
+  front.setAttribute('aria-pressed', 'true');
+  buttons.forEach(b => b.setAttribute('aria-pressed', 'false'));
+  syncSensor();
+};
+sensor.onloadeddata = syncSensor;
 function setPlaying(value) {
   playing = value;
   then = performance.now();
   playIcon(playing);
+  syncSensor();
 }
 chooseMotion(trial => {
   motion = unpack(trial.motion);
@@ -210,6 +232,9 @@ chooseMotion(trial => {
   slider.max = String(last);
   slider.value = '0';
   frame = 0;
+  front.hidden = !trial.sensor;
+  if (trial.sensor) sensor.src = 'data:video/mp4;base64,' + trial.sensor;
+  else if (!sensor.hidden) view(angle ?? 0);
   setPlaying(true);
 });
 play.onclick = () => {
@@ -234,6 +259,11 @@ function draw(now) {
   then = now;
   const i = Math.floor(frame);
   slider.value = String(i);
+  if (!sensor.hidden) {
+    syncSensor();
+    requestAnimationFrame(draw);
+    return;
+  }
   parts.forEach((p, j) => {
     const offset = (i * parts.length + j) * 7;
     p.position.fromArray(motion, offset);

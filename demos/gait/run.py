@@ -10,14 +10,17 @@ from pathlib import Path
 
 import mujoco as mj
 import numpy as np
+from scipy.spatial.transform import Rotation
+
 from bridge import PERIOD_NS, Board, Native
 from build import CONFIG, HERE, ROOT, WORK, digest, reference_path
+from camera import FIELDS, CameraStream
 from evaluate import evaluate
 from observe import record
 from robot import JOINTS, SIDES, fetch, make_scene
-from scipy.spatial.transform import Rotation
 from sensors import Instruments
 from terrain import FLAT, add_arguments, from_args
+from track import Track
 
 
 def write_json(path, value):
@@ -48,8 +51,10 @@ def conditions(seed):
     return params
 
 
-def initialize(assets, params, ref, terrain=FLAT):
-    xml = make_scene(assets, visual=False, friction=params["friction"], terrain=terrain)
+def initialize(assets, params, ref, terrain=FLAT, *, camera=True):
+    xml = make_scene(
+        assets, visual=False, friction=params["friction"], terrain=terrain, camera=camera
+    )
     model = mj.MjModel.from_xml_string(xml)
     model.body("base").mass[0] += params["payload_kg"]
     data = mj.MjData(model)
@@ -57,6 +62,7 @@ def initialize(assets, params, ref, terrain=FLAT):
     mj.mj_resetData(model, data)
     idx = np.array([model.actuator(name).id for name in JOINTS])
     data.qpos[7 + idx] = ref[0, :22]
+    data.qpos[1] = params.get("initial_lateral_m", 0.0)
     initial = np.radians(
         [params["initial_roll_deg"], params["initial_pitch_deg"], params["initial_yaw_deg"]]
     )
@@ -75,8 +81,22 @@ def initialize(assets, params, ref, terrain=FLAT):
 
 def course_for_seed(terrain, seed):
     if terrain.kind == "track":
+        if terrain.variation is not None:
+            terrain = Track.field(seed) if terrain.order is not None else Track.varied(seed)
         return replace(terrain, friction_scale=conditions(seed)["friction"] / 0.85)
     return terrain
+
+
+def camera_options(terrain, build, camera, impair):
+    supported = "vision.c" in build["sources"]
+    if camera is None:
+        camera = "assist" if terrain and terrain.kind == "track" and supported else "off"
+    if camera != "off" and not supported:
+        raise ValueError("The selected firmware lacks camera support")
+    if impair and camera == "off":
+        raise ValueError("Camera timing variation requires an active sensor")
+    varied = getattr(terrain, "variation", None) is not None
+    return camera, impair or (varied and camera != "off")
 
 
 def trial(
@@ -88,6 +108,8 @@ def trial(
     terrain=FLAT,
     gait="walk",
     tx_phase_us=None,
+    camera=None,
+    impair_camera=False,
 ):
     started = time.monotonic()
     out.mkdir(parents=True, exist_ok=False)
@@ -98,7 +120,12 @@ def trial(
     build = json.loads((WORK / "build.json").read_text())
     binary = (qemu or WORK / "build-qemu/qemu-system-aarch64").resolve()
     terrain = course_for_seed(terrain, seed)
+    if getattr(terrain, "variation", None) is not None:
+        rng = np.random.default_rng([seed, 650, 3])
+        params["initial_lateral_m"] = rng.uniform(-0.12, 0.12)
+        params["initial_yaw_deg"] = rng.uniform(-3.0, 3.0)
     mode = "track_" + gait if terrain.kind == "track" else gait
+    camera, impair_camera = camera_options(terrain, build, camera, impair_camera)
     path = reference_path(mode)
     if path.name not in build["sources"]:
         raise RuntimeError(
@@ -112,9 +139,10 @@ def trial(
             raise RuntimeError(f"Rebuild the modified library {name}")
     if backend == "qemu" and build.get("elf") != digest(WORK / "firmware/zephyr/zephyr.elf"):
         raise RuntimeError("Rebuild the walking firmware first")
-    model, data, idx = initialize(assets, params, reference, terrain)
+    mounted = "vision.c" in build["sources"]
+    model, data, idx = initialize(assets, params, reference, terrain, camera=mounted)
     (out / "scene.xml").write_text(
-        make_scene(assets, friction=params["friction"], terrain=terrain)
+        make_scene(assets, friction=params["friction"], terrain=terrain, camera=mounted)
     )
     compass = mode in build.get("compass_modes", [])
     plant = Instruments(
@@ -129,6 +157,8 @@ def trial(
         "settings": params,
         "terrain": asdict(terrain),
         "mode": mode,
+        "camera": camera,
+        "camera_seed": seed if impair_camera else None,
         "compass": compass,
         "started_utc": datetime.now(UTC).isoformat(),
         "git": subprocess.check_output(
@@ -149,12 +179,21 @@ def trial(
         info["qemu_source"] = CONFIG["qemu"]["revision"] if not qemu else None
     write_json(out / "config.json", info)
     with ExitStack() as stack:
+        stream = None
+        if camera != "off":
+            stream = CameraStream(out / "scene.xml", len(reference), info["camera_seed"])
+            stack.callback(stream.camera.close)
         if backend == "qemu":
-            ctl = Board(stack, WORK, out, binary, len(reference), build["policy_id"], mode)
+            ctl = Board(
+                stack, WORK, out, binary, len(reference), build["policy_id"], mode, camera
+            )
         else:
-            ctl = Native(WORK, reference, mode)
-        trace, support = record(ctl, plant, len(reference), terrain)
+            ctl = Native(WORK, reference, mode, camera=camera)
+        trace, support = record(ctl, plant, len(reference), terrain, stream)
         info["clocks"] = ctl.clocks
+    if stream is not None:
+        info["camera_fields"] = FIELDS[: trace["camera"].shape[1]]
+        info["video"] = stream.save(out, trace)
     info["wall_s"] = time.monotonic() - started
     info["control_frames"] = len(trace["time"])
     info["missed_deadlines"] = int(trace["clock_ns"][-1] // PERIOD_NS - len(trace["time"]))
@@ -185,6 +224,7 @@ def trial(
             "gait.json",
             "zephyr.tlg",
             "uart.log",
+            "camera.npz",
         )
         if (out / name).exists()
     }
@@ -211,4 +251,6 @@ if __name__ == "__main__":
         from_args(args),
         args.gait,
         args.tx_phase_us,
+        args.camera,
+        args.impair_camera,
     )

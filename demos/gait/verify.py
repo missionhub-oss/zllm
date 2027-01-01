@@ -4,8 +4,10 @@ from pathlib import Path
 from xml.etree import ElementTree as ET
 
 import numpy as np
+
 from bridge import PERIOD_NS, SHELL_NS, START_NS, Native
 from build import CONFIG, HERE, WORK, digest, reference_path
+from camera import FIELDS, HEIGHT, WIDTH, CameraStream, schedule, statistics
 from contacts import flight_events
 from evaluate import evaluate
 from sensors import DT_NS
@@ -145,15 +147,68 @@ def check_measurements(directory, arrays, range_enabled, compass):
         )
 
 
+def check_camera(directory, result, arrays, controller):
+    log = arrays["camera"]
+    times = arrays["sample_ns"]
+    if log.shape != (len(times), len(FIELDS)) or tuple(result["camera_fields"]) != FIELDS:
+        raise ValueError("Invalid camera telemetry layout")
+    with np.load(directory / "camera.npz") as video:
+        rgb, exposure, delivery = video["rgb"], video["exposure"], video["delivery"]
+    due, ready, lost = schedule(len(controller.reference), result["camera_seed"])
+    n = int(np.searchsorted(due, times[-1], side="right"))
+    if rgb.shape != (n, HEIGHT, WIDTH, 3) or rgb.dtype != np.uint8:
+        raise ValueError("Incomplete RGB888 recording")
+    np.testing.assert_array_equal(exposure, np.searchsorted(times, due[:n]))
+    scheduled = np.searchsorted(times, ready[:n])
+    scheduled[(scheduled == len(times)) | lost[:n]] = -1
+    np.testing.assert_array_equal(delivery, scheduled)
+    if result["video"] != statistics(arrays, n, int(lost[:n].sum())):
+        raise ValueError("Inconsistent camera metrics")
+    np.testing.assert_array_equal(log[:, 15], 0)
+    np.testing.assert_array_equal(log[:, 13:15], 0)
+    published = np.flatnonzero((delivery >= 0) & (delivery + 1 < len(times)))
+    first = delivery[published] + 1
+    sequences = np.zeros(len(times), "<i4")
+    sequences[first] = published + 1
+    np.testing.assert_array_equal(log[:, 0], np.maximum.accumulate(sequences))
+    np.testing.assert_array_equal(log[first, 12], 1)
+    np.testing.assert_array_equal(log[first, 18], np.arange(len(first)) % 2)
+    capture_us = times[exposure[published]] // 1000
+    np.testing.assert_array_equal(log[first, 1], capture_us)
+    np.testing.assert_array_equal(log[first, 10], capture_us)
+    clocks = result["clocks"]
+    complete = log[first, 19].astype(np.int64) * clocks["tick_ns"] - clocks["virtual_start_ns"]
+    if np.any(complete < times[first - 1] + 500000 - 50) or np.any(complete > times[first]):
+        raise ValueError("Vision completed outside the DMA and control interval")
+    if np.any(log[first, 11] <= 0) or np.any(log[first, 11] >= 4000):
+        raise ValueError("Invalid vision processing time")
+    if controller.camera == "monitor":
+        np.testing.assert_array_equal(log[:, 16:18], 0)
+    expected = np.zeros_like(log[:, :10])
+    for i, tick, stop in zip(published, first, np.r_[first[1:], len(times)]):
+        controller.see(
+            i + 1, int(times[exposure[i]] // 1000), rgb[i], arrays["input"][exposure[i]]
+        )
+        expected[tick:stop] = controller.view
+    np.testing.assert_array_equal(expected, log[:, :10])
+    return expected
+
+
 def replay_physics(directory, result, arrays, terrain, plan, mode):
     from observe import record
-    from robot import fetch
+    from robot import fetch, make_scene
     from run import initialize
     from sensors import Instruments
 
     params = result["settings"]
     assets = fetch(WORK / "src/berkeley")
-    model, data, indices = initialize(assets, params, plan, terrain)
+    mounted = "vision.c" in result["build"]["sources"]
+    model, data, indices = initialize(assets, params, plan, terrain, camera=mounted)
+    scene = ET.parse(directory / "scene.xml").getroot()
+    scene.find("compiler").set("meshdir", str(assets / "meshes"))
+    expected = make_scene(assets, friction=params["friction"], terrain=terrain, camera=mounted)
+    if ET.tostring(scene, encoding="unicode") != expected:
+        raise ValueError("Optical scene differs from the physical setup")
     plant = Instruments(
         params,
         model,
@@ -166,10 +221,22 @@ def replay_physics(directory, result, arrays, terrain, plan, mode):
     )
     # Only the two timing arrays enter the new simulation. Recompute every sensor sample.
     timing = arrays["clock_ns"], arrays["response_ns"]
-    controller = Native(WORK, plan, mode, timing=timing)
-    trace, contact = record(controller, plant, len(plan), terrain)
+    camera = result.get("camera", "off")
+    controller = Native(WORK, plan, mode, timing=timing, camera=camera)
+    stream = None
+    if camera != "off":
+        stream = CameraStream(directory / "scene.xml", len(plan), result["camera_seed"])
+    try:
+        trace, contact = record(controller, plant, len(plan), terrain, stream)
+    finally:
+        if stream:
+            stream.camera.close()
+    if stream:
+        with np.load(directory / "camera.npz") as video:
+            np.testing.assert_array_equal(stream.pixels[: stream.count], video["rgb"])
+        np.testing.assert_array_equal(trace["camera"][:, :10], arrays["camera"][:, :10])
     for key, values in trace.items():
-        if key not in ("wall_ns", "control_us", "guest_cycles"):
+        if key not in ("wall_ns", "control_us", "guest_cycles", "camera"):
             np.testing.assert_array_equal(values, arrays[key], err_msg=key)
     with np.load(directory / "samples.npz") as raw:
         np.testing.assert_array_equal(raw["support"], contact & 7)
@@ -235,8 +302,16 @@ def audit(directory, *, replay=True, physics=False):
     np.testing.assert_array_equal(entries[:, 3] & 0xFFFF, 9)
     uart = (directory / "uart.log").read_text()
     mode = result.get("mode", "walk")
-    if mode != json.loads((directory / "config.json").read_text()).get("mode", "walk"):
+    configuration = json.loads((directory / "config.json").read_text())
+    if mode != configuration.get("mode", "walk"):
         raise ValueError("Motion differs from the launch configuration")
+    camera = result.get("camera", "off")
+    if any(configuration.get(k) != result.get(k) for k in ("camera", "camera_seed")):
+        raise ValueError("Camera settings differ from the launch configuration")
+    if camera != "off" and (
+        f"Camera {camera}" not in uart or "camera.npz" not in result["evidence"]
+    ):
+        raise ValueError("Missing camera mode or recording")
     if mode != "walk" and f"Motion {mode}" not in uart:
         raise ValueError("Missing firmware mode selection")
     if f"policy={result['policy_id']}" not in uart or "zllm gait start" not in uart:
@@ -252,9 +327,13 @@ def audit(directory, *, replay=True, physics=False):
         if digest(path) != result["build"]["sources"][path.name]:
             raise ValueError("Motion reference mismatch")
         plan = np.fromfile(path, "<f4").reshape(-1, 70)
-        controller = Native(WORK, plan, mode)
+        controller = Native(WORK, plan, mode, camera=camera)
+        if camera != "off":
+            views = check_camera(directory, result, arrays, controller)
         commands = np.empty_like(arrays["command"])
-        for sample, command in zip(arrays["input"], commands):
+        for i, (sample, command) in enumerate(zip(arrays["input"], commands)):
+            if camera != "off":
+                controller.view[:] = views[i]
             controller.apply(sample, command)
         np.testing.assert_allclose(commands, arrays["command"], atol=3e-5, rtol=1e-5)
     terrain = load_course(result["terrain"]) if "terrain" in result else None
@@ -281,7 +360,8 @@ if __name__ == "__main__":
     record = audit(args.run, physics=args.physics)
     if args.compare:
         other = audit(args.compare)
-        if any(record.get(k) != other.get(k) for k in ("settings", "plant", "terrain", "mode")):
+        compare = ("settings", "plant", "terrain", "mode", "camera", "camera_seed", "policy_id")
+        if any(record.get(k) != other.get(k) for k in compare):
             raise ValueError("Initial conditions differ")
         with (
             np.load(args.run / "trace.npz") as left,
@@ -307,6 +387,7 @@ if __name__ == "__main__":
                 "feature_contacts",
                 "current",
                 "energy",
+                "camera",
             ):
                 if key in left:
                     np.testing.assert_array_equal(left[key], right[key], err_msg=key)
@@ -316,5 +397,12 @@ if __name__ == "__main__":
         ):
             for key in left.files:
                 np.testing.assert_array_equal(left[key], right[key], err_msg=key)
+        if record.get("camera", "off") != "off":
+            with (
+                np.load(args.run / "camera.npz") as left,
+                np.load(args.compare / "camera.npz") as right,
+            ):
+                for key in ("rgb", "exposure", "delivery"):
+                    np.testing.assert_array_equal(left[key], right[key], err_msg=key)
     method = " and physics" if args.physics else ""
     print(f"Verified {record['control_frames']} frames{method} for {record['policy_id']}")

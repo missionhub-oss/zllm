@@ -83,7 +83,11 @@ if __name__ == "__main__":
     run(python, HERE / "build.py", *options)
     if not args.build_only:
         out = args.out.resolve() if args.out else WORK / "runs" / f"ax650-{time.time_ns()}"
-        course = ["--terrain", terrain.kind]
+        course = ["--terrain", args.terrain]
+        if args.camera:
+            course += ["--camera", args.camera]
+        if args.impair_camera:
+            course += ["--impair-camera"]
         if args.slope_deg is not None:
             course += ["--slope-deg", str(args.slope_deg)]
         if args.start_m is not None:

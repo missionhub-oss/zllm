@@ -124,16 +124,24 @@ FLAT = Terrain()
 
 
 def add_arguments(parser, *, batch=False, paired=False):
-    kinds = (*KINDS, "track", "mixed") if batch else (*KINDS, "track")
+    kinds = (*KINDS, "track", "trail", "field")
+    if batch:
+        kinds += ("mixed",)
     gaits = ("walk", "run", "both") if paired else ("walk", "run")
     parser.add_argument("--gait", choices=gaits, default="walk")
     parser.add_argument("--tx-phase-us", choices=(0, 250), type=int)
     parser.add_argument("--terrain", choices=kinds, default="flat")
     parser.add_argument("--slope-deg", type=float)
     parser.add_argument("--start-m", type=float)
+    parser.add_argument("--camera", choices=("off", "monitor", "assist"))
+    parser.add_argument("--impair-camera", action="store_true")
 
 
 def from_args(args):
+    if args.terrain in ("trail", "field"):
+        if args.slope_deg is not None or args.start_m is not None:
+            raise ValueError("The trail selects slope and obstacle locations from its seed")
+        return Track.field(0) if args.terrain == "field" else Track.varied(0)
     if args.terrain == "track":
         return Track(
             8.0 if args.slope_deg is None else args.slope_deg,

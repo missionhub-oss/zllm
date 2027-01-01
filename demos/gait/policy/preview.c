@@ -168,8 +168,7 @@ static void targets(int i)
         double ax = a0[0] + (a1[0] - a0[0]) * smooth(ux) + a0[1] * tangent;
         double arch = pow(sin(pi * u), 2);
         ax -= arch * full * 0.004 * (1 - u);
-        double clearance = timing.steps == HW_TRACK_STEPS ? 0.022 : 0.011;
-        double az = min_ankle_z(sw_pitch, 0.015 * arch) + clearance * pow(arch, 0.65);
+        double az = min_ankle_z(sw_pitch, 0.015 * arch) + 0.022 * pow(arch, 0.65);
         sole_from_ankle(ax, az, sw_pitch, sw_xz);
     }
 
@@ -238,6 +237,8 @@ static void flight_foot(struct pose *p, int step, double time)
     double ax = x0 + (x1 - x0) * smooth(progress);
     double az = 0.100 + amp * (0.037 * arch + 0.021 * 4 * arch * (1 - arch));
     az = fmax(az, min_ankle_z(angle, 0.0) + 0.008 * amp * arch);
+    /* Keep the outer toe clear as the trailing foot starts to swing. */
+    az += 0.004 * amp * smooth((u - 0.14) / 0.16) * smooth((0.59 - u) / 0.24);
     double sole_xz[2];
     sole_from_ankle(ax, az, angle, sole_xz);
     p->foot[side][0] = sole_xz[0];

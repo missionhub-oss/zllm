@@ -29,6 +29,21 @@
 		interrupts = <GIC_SPI 200 IRQ_TYPE_EDGE IRQ_DEFAULT_PRIORITY>;
 		status = "okay";
 	};
+
+	camera_dma: memory@110200000 {
+		compatible = "zephyr,memory-region";
+		reg = <0x1 0x10200000 0x0 DT_SIZE_K(128)>;
+		zephyr,memory-region = "CAMERA_DMA";
+		zephyr,memory-attr = <DT_MEM_ARM64_MMU_NORMAL_NC>;
+	};
+
+	front_camera: camera@2f001000 {
+		compatible = "zllm,ax650x-camera";
+		reg = <0x0 0x2f001000 0x0 0x1000>;
+		interrupts = <GIC_SPI 201 IRQ_TYPE_LEVEL 0xb0>;
+		memory-region = <&camera_dma>;
+		status = "okay";
+	};
 };
 
 &uart0 {

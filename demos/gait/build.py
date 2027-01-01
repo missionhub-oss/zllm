@@ -12,6 +12,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import mujoco as mj
+
 from robot import JOINTS, REVISION, fetch, make_scene
 
 HERE = Path(__file__).resolve().parent
@@ -69,13 +70,19 @@ def build_qemu():
         != spec["revision"]
     ):
         raise RuntimeError("Unexpected QEMU revision in " + str(source))
-    patch = HERE / spec["patch"]
-    if subprocess.run(
-        ["git", "apply", "--reverse", "--check", patch],
-        cwd=source,
-        check=False,
-        stderr=subprocess.DEVNULL,
-    ).returncode:
+    patches = [HERE / spec[key] for key in ("patch", "camera_patch")]
+    # The second patch extends the same machine initialization as the first.
+    for applied in range(len(patches), 0, -1):
+        if not subprocess.run(
+            ["git", "apply", "--reverse", "--check", patches[applied - 1]],
+            cwd=source,
+            check=False,
+            stderr=subprocess.DEVNULL,
+        ).returncode:
+            break
+    else:
+        applied = 0
+    for patch in patches[applied:]:
         run("git", "apply", "--check", patch, cwd=source)
         run("git", "apply", patch, cwd=source)
     if not (target / "build.ninja").exists():
@@ -92,7 +99,7 @@ def build(policy, zephyr, with_qemu, native_only):
         build_qemu()
     assets = fetch(WORK / "src/berkeley")
     xml = WORK / "physics.xml"
-    xml.write_text(make_scene(assets, visual=False))
+    xml.write_text(make_scene(assets, visual=False, camera=(policy / "vision.c").exists()))
     model = mj.MjModel.from_xml_path(str(xml))
     if tuple(model.joint(i + 1).name for i in range(22)) != JOINTS[12:] + JOINTS[:12]:
         raise ValueError("The joint order is inconsistent with the C planner")
@@ -124,7 +131,8 @@ def build(policy, zephyr, with_qemu, native_only):
         WORK / "preview",
     )
     shared = cc + ["-shared", "-fPIC"]
-    run(*shared, policy / "control.c", "-lm", "-o", WORK / "control.so")
+    vision = [policy / "vision.c"] if (policy / "vision.c").exists() else []
+    run(*shared, policy / "control.c", *vision, "-lm", "-o", WORK / "control.so")
     reference, paths = make_references(xml, mjdir)
     run(
         *shared,
@@ -149,6 +157,8 @@ def build(policy, zephyr, with_qemu, native_only):
     inputs = {
         name: digest(policy / name) for name in ("preview.c", "walk.h", "control.c", "servo.c")
     }
+    if vision:
+        inputs.update({name: digest(policy / name) for name in ("vision.c", "vision.h")})
     inputs.update({path.name: digest(path) for path in paths})
     policy_id = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
     lib = ct.CDLL(str(WORK / "control.so"))
@@ -167,6 +177,21 @@ def build(policy, zephyr, with_qemu, native_only):
         "started_utc": stamp,
         "experiment": digest(HERE / "experiment.toml"),
         "qemu_patch": digest(HERE / CONFIG["qemu"]["patch"]),
+        "camera_patch": digest(HERE / CONFIG["qemu"]["camera_patch"]),
+        "firmware_sources": {
+            str(path.relative_to(HERE)): digest(path)
+            for path in sorted(
+                [
+                    *HERE.glob("src/*.[ch]"),
+                    *HERE.glob("dts/bindings/**/*.yaml"),
+                    HERE / "dts/bindings/vendor-prefixes.txt",
+                    HERE / "src/reference.S",
+                    HERE / "app.overlay",
+                    HERE / "prj.conf",
+                    HERE / "CMakeLists.txt",
+                ]
+            )
+        },
         "drive": digest(HERE / "drive/drive.c"),
         "bus": digest(HERE / "drive/network.c"),
         "codec": digest(HERE / "src/frames.c"),

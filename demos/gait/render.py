@@ -11,11 +11,13 @@ from xml.etree import ElementTree as ET
 
 import mujoco as mj
 import numpy as np
-from build import HERE, WORK, digest, run
 from PIL import Image
-from robot import fetch
 from scipy.ndimage import gaussian_filter1d
 from scipy.spatial.transform import Rotation
+
+from build import HERE, WORK, digest, run
+from camera import FIELDS, HEIGHT, WIDTH
+from robot import fetch
 from surfaces import apply_textures
 
 
@@ -23,7 +25,7 @@ def track(model):
     parts = []
     for g in range(model.ngeom):
         geom = model.geom(g)
-        if not geom.name.startswith(("floor_", "trim_", "surround", "paint_")):
+        if not geom.name.startswith(("floor_", "trim_", "surround", "paint_", "head_")):
             continue
         material = int(model.geom_matid[g])
         parts.append(
@@ -63,6 +65,15 @@ def recording(directory):
             raise ValueError(f"Recording mismatch in {name}")
     with np.load(directory / "trace.npz") as archive:
         trace = {key: archive[key] for key in ("time", "qpos", "ground_z") if key in archive}
+        if result.get("camera", "off") != "off":
+            if digest(directory / "camera.npz") != result["evidence"]["camera.npz"]:
+                raise ValueError("Camera archive differs from the run")
+            if tuple(result["camera_fields"]) != FIELDS[: archive["camera"].shape[1]]:
+                raise ValueError("Unsupported camera report format")
+            with np.load(directory / "camera.npz") as video:
+                trace["rgb"] = video["rgb"]
+            trace["camera"] = archive["camera"]
+            trace["sample_ns"] = archive["sample_ns"]
     trace["metadata"] = {
         "git": result["git"],
         "policy": result["policy_id"],
@@ -73,7 +84,95 @@ def recording(directory):
         "trace": result["evidence"]["trace.npz"],
         "scene": result["evidence"]["scene.xml"],
     }
+    if "rgb" in trace:
+        trace["metadata"]["camera"] = result["evidence"]["camera.npz"]
     return trace
+
+
+def received(trace, t):
+    i = max(0, np.searchsorted(trace["sample_ns"], round(t * 1e9), side="right") - 1)
+    log = trace["camera"][i]
+    if not log[0]:
+        return None, log
+    return trace["rgb"][log[0] - 1], log
+
+
+def inset(rgb, trace, t):
+    image, log = received(trace, t)
+    if image is None:
+        return
+    h, w = rgb.shape[:2]
+    width = min(round(w * 0.28), h // 2)
+    height = width * HEIGHT // WIDTH
+    margin = max(6, min(h, w) // 24)
+    border = max(2, margin // 10)
+    x, y = margin, margin
+    color = (237, 166, 53) if t * 1e6 - log[1] > 120000 else (245, 248, 250)
+    edge = border + max(1, border // 2)
+    rgb[y - edge : y + height + edge, x - edge : x + width + edge] = (30, 46, 55)
+    rgb[y - border : y + height + border, x - border : x + width + border] = color
+    rgb[y : y + height, x : x + width] = Image.fromarray(image).resize(
+        (width, height), Image.Resampling.NEAREST
+    )
+    if log[6] == 1 and t * 1e6 - log[1] <= 120000:
+        row = y + log[8] * height // HEIGHT
+        for col in (x + width * 3 // 8, x + width * 9 // 16):
+            rgb[row - 1 : row + border + 1, col - 1 : col + width // 16 + 1] = (14, 78, 70)
+            rgb[row : row + border, col : col + width // 16] = (42, 249, 200)
+
+
+def sensor_movie(trace, path):
+    if "rgb" not in trace:
+        raise ValueError("The selected recording has no camera")
+    cmd = [
+        "ffmpeg",
+        "-nostdin",
+        "-loglevel",
+        "error",
+        "-y",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb24",
+        "-s",
+        f"{WIDTH}x{HEIGHT}",
+        "-r",
+        "25",
+        "-i",
+        "-",
+        "-an",
+        "-c:v",
+        "libx264",
+        "-crf",
+        "13",
+        "-pix_fmt",
+        "yuv420p",
+        "-movflags",
+        "+faststart",
+        "-metadata",
+        "title=zLLM Gait onboard camera",
+        "-metadata",
+        "comment=" + json.dumps(trace["metadata"], separators=(",", ":")),
+        str(path),
+    ]
+    with subprocess.Popen(cmd, stdin=subprocess.PIPE) as proc:
+        for t in np.arange(0, trace["time"][-1], 0.04):
+            pixels, _ = received(trace, t + 0.020)
+            proc.stdin.write(
+                pixels.tobytes() if pixels is not None else bytes(WIDTH * HEIGHT * 3)
+            )
+        proc.stdin.close()
+        if proc.wait():
+            raise RuntimeError("Camera encoding failed")
+
+
+def embedded_camera(trace):
+    if "rgb" not in trace:
+        return None
+    with tempfile.TemporaryDirectory(dir=WORK) as tmp:
+        film = Path(tmp) / "front.mp4"
+        sensor_movie(trace, film)
+        return base64.b64encode(film.read_bytes()).decode("ascii")
 
 
 def playback_model(path):
@@ -117,9 +216,12 @@ def video(model, trace, path, width, height, fps, azimuth, cover_time):
     model.vis.global_.fovy = 30
     model.vis.quality.shadowsize = 2048
     model.vis.quality.offsamples = 4
+    model.vis.headlight.ambient[:] *= 0.84
+    model.vis.headlight.diffuse[:] *= 0.72
+    model.light_diffuse[:] *= 0.88
     camera = mj.MjvCamera()
     pieces = track(model)
-    ramps = bool(pieces)
+    ramps = any(part["name"].startswith("floor_") for part in pieces)
     long_track = any(part["name"] == "floor_start_0" for part in pieces)
     if long_track:
         model.vis.map.znear = 0.001
@@ -191,6 +293,8 @@ def video(model, trace, path, width, height, fps, azimuth, cover_time):
             model.light_pos[0, :2] = position[:2] + [1.4, -1.0]
             renderer.update_scene(data, camera=camera, scene_option=opt)
             rgb = renderer.render()
+            if "rgb" in trace and not trace.get("world_only"):
+                inset(rgb, trace, frame / fps)
             if frame == cover:
                 Image.fromarray(rgb).save(path.with_suffix(".png"))
             proc.stdin.write(rgb.tobytes())
@@ -268,6 +372,7 @@ def web_page(model, recordings, path, fps):
                 "follow": packed(follow, "<f4"),
                 "metadata": trace["metadata"],
                 "video": fallback_video(model, trace, film, fps),
+                "sensor": embedded_camera(trace),
             }
         )
     html = (web / "index.html").read_text().replace("/*MOTION*/", json.dumps(payload))
@@ -341,6 +446,7 @@ if __name__ == "__main__":
     parser.add_argument("--fps", type=int, default=60)
     parser.add_argument("--azimuth", type=float)
     parser.add_argument("--cover-time", type=float, default=6.2)
+    parser.add_argument("--view", choices=("combined", "world", "sensor"), default="combined")
     args = parser.parse_args()
     args.output.parent.mkdir(exist_ok=True, parents=True)
     os.environ["TMPDIR"] = str(WORK)
@@ -349,9 +455,16 @@ if __name__ == "__main__":
     if args.with_run and args.output.suffix != ".html":
         parser.error("--with-run needs an HTML output")
     poses = recording(args.run)
+    if args.view != "combined" and args.output.suffix != ".mp4":
+        parser.error("--view selects the MP4 layout")
+    if args.view == "sensor":
+        sensor_movie(poses, args.output)
+        raise SystemExit(0)
+    poses["world_only"] = args.view == "world"
     scene = playback_model(args.run / "scene.xml")
     if args.azimuth is None:
-        args.azimuth = 110 if scene.nq > 29 else (96 if track(scene) else 111)
+        ramps = any(item["name"].startswith("floor_") for item in track(scene))
+        args.azimuth = 110 if scene.nq > 29 else (96 if ramps else 111)
     if args.output.suffix == ".html":
         recordings = [(poses, args.run / "gait.mp4")]
         if args.with_run:
