@@ -1,0 +1,38 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+
+/ {
+	cpus {
+		riscv,isa-base = "rv64i";
+		riscv,isa-extensions = "i", "m", "a", "f", "d", "c", "v",
+				       "zicsr", "zifencei", "zicntr",
+				       "zba", "zbb", "zbs", "zfhmin", "zfa",
+				       "zicbop", "zicbom", "zicboz", "zicond",
+				       "zihintpause", "zihintntl", "zawrs",
+				       "zvfhmin", "zvbb", "zvkb", "zvkt", "zkt";
+	};
+
+	/*
+	 * 2 GiB QEMU virt RAM layout (0x80000000 .. 0x100000000):
+	 *   ram0      : 0x80000000 .. 0x88000000 (128 MiB, Zephyr kernel)
+	 *   llm_arena : 0x88000000 .. 0xd0000000 (1152 MiB, KV cache and scratch)
+	 *   llm_model : 0xd0000000 .. 0xff000000 (752 MiB, preloaded model weights)
+	 *   reserved  : 0xff000000 .. 0x100000000 (16 MiB, firmware and DTB)
+	 */
+	llm_arena: memory@88000000 {
+		compatible = "zephyr,memory-region";
+		reg = <0x88000000 0x48000000>;
+		zephyr,memory-region = "LLM_ARENA";
+		status = "okay";
+	};
+
+	llm_model: memory@d0000000 {
+		compatible = "zephyr,memory-region";
+		reg = <0xd0000000 0x2f000000>;
+		zephyr,memory-region = "LLM_MODEL";
+		status = "okay";
+	};
+};
+
+&ram0 {
+	reg = <0x80000000 0x08000000>;
+};

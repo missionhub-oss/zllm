@@ -232,6 +232,127 @@ jobs:
             -O build/twister-arm64 \
             --inline-logs -v
 
+  riscv64-rva23:
+    name: RISC-V 64 (qemu_riscv64 RVA23S64 + RVV 1.0)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: workspace/zllm
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: workspace/zllm/west.yml
+
+      - name: Restore Zephyr SDK cache (riscv64)
+        id: cache-sdk
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/zephyr-sdk-${{ env.ZEPHYR_SDK_VERSION }}
+          key: zephyr-sdk-${{ env.ZEPHYR_SDK_VERSION }}-riscv64-v1
+
+      - name: Install Zephyr SDK (riscv64 + hosttools)
+        if: steps.cache-sdk.outputs.cache-hit != 'true'
+        run: |
+          SDK_DIR="$HOME/zephyr-sdk-${ZEPHYR_SDK_VERSION}"
+          BASE_URL="https://github.com/zephyrproject-rtos/sdk-ng/releases/download/v${ZEPHYR_SDK_VERSION}"
+          wget -q "${BASE_URL}/zephyr-sdk-${ZEPHYR_SDK_VERSION}_linux-x86_64_minimal.tar.xz"
+          tar -xf "zephyr-sdk-${ZEPHYR_SDK_VERSION}_linux-x86_64_minimal.tar.xz" -C "$HOME"
+          rm -f "zephyr-sdk-${ZEPHYR_SDK_VERSION}_linux-x86_64_minimal.tar.xz"
+          "${SDK_DIR}/setup.sh" -t riscv64-zephyr-elf -h -c
+
+      - name: Save Zephyr SDK cache (riscv64)
+        if: steps.cache-sdk.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/zephyr-sdk-${{ env.ZEPHYR_SDK_VERSION }}
+          key: zephyr-sdk-${{ env.ZEPHYR_SDK_VERSION }}-riscv64-v1
+
+      - name: Ensure host build tools and west
+        run: |
+          MISSING=()
+          command -v cmake >/dev/null 2>&1 || MISSING+=(cmake)
+          command -v ninja >/dev/null 2>&1 || MISSING+=(ninja-build)
+          command -v dtc >/dev/null 2>&1 || MISSING+=(device-tree-compiler)
+          if [ "${#MISSING[@]}" -gt 0 ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends "${MISSING[@]}"
+          fi
+          python3 -m pip install --quiet west
+
+      - name: Restore West workspace cache
+        id: cache-west
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            workspace/.west
+            workspace/zephyr
+            workspace/modules
+          key: west-zllm-${{ hashFiles('workspace/zllm/west.yml') }}-v2
+
+      - name: Fetch Zephyr via West
+        if: steps.cache-west.outputs.cache-hit != 'true'
+        working-directory: workspace
+        run: |
+          west init -l zllm
+          west update --narrow -o=--depth=1
+
+      - name: Save West workspace cache
+        if: steps.cache-west.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            workspace/.west
+            workspace/zephyr
+            workspace/modules
+          key: west-zllm-${{ hashFiles('workspace/zllm/west.yml') }}-v2
+
+      - name: Install Zephyr Python build and Twister dependencies
+        run: |
+          python3 -m pip install --quiet -r workspace/zephyr/scripts/requirements-base.txt
+          python3 -m pip install --quiet -r workspace/zephyr/scripts/requirements-build-test.txt
+          python3 -m pip install --quiet -r workspace/zephyr/scripts/requirements-run-test.txt
+
+      - name: Build zLLM app and Ztest (qemu_riscv64 RVA23S64 + RVV 1.0)
+        working-directory: workspace
+        run: |
+          export ZEPHYR_SDK_INSTALL_DIR="$HOME/zephyr-sdk-${ZEPHYR_SDK_VERSION}"
+          west build -p always -b qemu_riscv64/qemu_virt_riscv64/smp \
+            -d build/app_riscv64 zllm
+          west build -p always -b qemu_riscv64/qemu_virt_riscv64/smp \
+            -d build/ztest_riscv64 zllm/tests/zephyr/zllm
+
+      - name: Run 20 Ztest cases on QEMU RVA23S64 (VLEN 128, VLEN 256, scalar fallback)
+        working-directory: workspace
+        run: |
+          SDK_DIR="$HOME/zephyr-sdk-${ZEPHYR_SDK_VERSION}"
+          QEMU_BIN=""
+          for candidate in \
+            "${SDK_DIR}"/hosttools/sysroots/*/usr/bin/qemu-system-riscv64 \
+            "${SDK_DIR}"/hosttools/usr/bin/qemu-system-riscv64 \
+            "$(command -v qemu-system-riscv64 2>/dev/null || true)"; do
+            if [ -x "${candidate}" ] && "${candidate}" -cpu help 2>/dev/null | grep -qw rva23s64; then
+              QEMU_BIN="${candidate}"
+              break
+            fi
+          done
+          if [ -z "${QEMU_BIN}" ]; then
+            echo "No qemu-system-riscv64 with rva23s64 support found" >&2
+            exit 1
+          fi
+          for cpu in "rva23s64,pmp=on,vlen=128" "rva23s64,pmp=on,vlen=256" "rv64,pmp=on,v=false"; do
+            python3 zllm/scripts/qemu/run_qemu_ci.py \
+              --qemu "${QEMU_BIN}" \
+              --machine virt-riscv64-rva23 \
+              --cpu "$cpu" \
+              --elf build/ztest_riscv64/zephyr/zephyr.elf \
+              --expect-passed 20 \
+              --require-cpu-tests
+          done
+
   rk3588-build:
     name: RK3588 Build (rock_5b_plus + atk_dlrk3588)
     runs-on: ubuntu-24.04
@@ -571,28 +692,31 @@ jobs:
           path: ~/.cache/ccache
           key: pm-qemu-ccache-${{ steps.pm-qemu.outputs.sha }}-${{ github.run_id }}
 
-      - name: Run 24 Ztest cases (CPU + 3-core RKNPU2 + full suites) on rock-5b-plus
+      - name: Run 29 Ztest cases (CPU + 3-core RKNPU2 + full suites) on rock-5b-plus
         run: |
           python3 scripts/qemu/run_qemu_ci.py \
             --qemu "$HOME/pm-qemu-bin/qemu-system-aarch64" \
             --machine rock-5b-plus \
             --elf artifacts/rk3588/zephyr.elf \
-            --expect-passed 24 \
+            --expect-passed 29 \
+            --require-cpu-tests \
             --require-npu
 
-      - name: Run 24 Ztest cases (CPU + 3-core RKNPU2 + full suites) on rock-5b
+      - name: Run 29 Ztest cases (CPU + 3-core RKNPU2 + full suites) on rock-5b
         run: |
           python3 scripts/qemu/run_qemu_ci.py \
             --qemu "$HOME/pm-qemu-bin/qemu-system-aarch64" \
             --machine rock-5b \
             --elf artifacts/rk3588/zephyr.elf \
-            --expect-passed 24 \
+            --expect-passed 29 \
+            --require-cpu-tests \
             --require-npu
 
-      - name: Run 15 Ztest cases (8-core Cortex-A55 SMP + full suites) on ax650x-pyramid
+      - name: Run 20 Ztest cases (8-core Cortex-A55 SMP + full suites) on ax650x-pyramid
         run: |
           python3 scripts/qemu/run_qemu_ci.py \
             --qemu "$HOME/pm-qemu-bin/qemu-system-aarch64" \
             --machine ax650x-pyramid \
             --elf artifacts/ax8850/zephyr.elf \
-            --expect-passed 15
+            --expect-passed 20 \
+            --require-cpu-tests

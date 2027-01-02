@@ -9,6 +9,7 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "cpu_ops.h"
 #include "llm_engine.h"
 
 static inline float fp16_to_f32_portable(uint16_t h)
@@ -58,36 +59,7 @@ static inline float rd_f32_le(const uint8_t *p)
 
 void quantize_x_q8_0_arm64(const float *x, int8_t *xq, float *xs, uint64_t K)
 {
-	uint64_t nb = K / 32ULL;
-
-	for (uint64_t b = 0ULL; b < nb; ++b) {
-		const float *xb = x + b * 32ULL;
-		int8_t *qb = xq + b * 32ULL;
-		float amax = 0.0f;
-
-		for (uint32_t j = 0U; j < 32U; ++j) {
-			float a = fabsf(xb[j]);
-
-			if (a > amax) {
-				amax = a;
-			}
-		}
-		float d = amax / 127.0f;
-		float id = (d > 0.0f) ? (1.0f / d) : 0.0f;
-
-		xs[b] = d;
-		for (uint32_t j = 0U; j < 32U; ++j) {
-			float s = xb[j] * id;
-			int q = (int)(s >= 0.0f ? (s + 0.5f) : (s - 0.5f));
-
-			if (q < -127) {
-				q = -127;
-			} else if (q > 127) {
-				q = 127;
-			}
-			qb[j] = (int8_t)q;
-		}
-	}
+	zllm_cpu_quantize_q8_32(x, xq, xs, NULL, (uint32_t)K);
 }
 
 void dequant_row_q8_0_arm64(const void *row_ptr, float *out, uint64_t K, uint32_t is_fp16)

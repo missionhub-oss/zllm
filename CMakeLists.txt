@@ -17,6 +17,7 @@ target_include_directories(app PRIVATE
   src/models
   src/arch
   src/arch/arm64
+  src/arch/riscv
   src/arch/x86_64
   src/socs/rk3588
   src/socs/ax8850
@@ -58,6 +59,46 @@ if(CONFIG_ARM64)
     src/arch/arm64/cpu_ops_arm64.c
     src/arch/arm64/kernels_arm64.S
   )
+elseif(CONFIG_RISCV)
+  target_sources(app PRIVATE
+    src/arch/riscv/rvv_runtime.c
+    src/arch/riscv/cpu_ops_riscv.c
+    src/arch/riscv/kernels_riscv.c
+  )
+  set_source_files_properties(
+    src/arch/riscv/rvv_runtime.c
+    src/arch/riscv/cpu_ops_riscv.c
+    src/arch/riscv/kernels_riscv.c
+    PROPERTIES COMPILE_OPTIONS "-fno-lto"
+  )
+  if(CONFIG_ZLLM_RISCV_RVV)
+    target_sources(app PRIVATE
+      src/arch/riscv/cpu_ops_rvv.c
+      src/arch/riscv/kernels_rvv.c
+    )
+    set(ZLLM_RISCV_RVV_MARCH
+      "rv64imafdcv_zba_zbb_zbs_zfhmin_zfa_zicbop_zicond_zihintpause_zvbb_zvfhmin_zicsr_zifencei")
+    set_source_files_properties(
+      src/arch/riscv/cpu_ops_rvv.c
+      src/arch/riscv/kernels_rvv.c
+      PROPERTIES COMPILE_OPTIONS "-march=${ZLLM_RISCV_RVV_MARCH};-fno-lto"
+    )
+    if(CONFIG_ZLLM_RISCV_RVV_CTX_HOOK)
+      zephyr_include_directories(src/arch/riscv/include)
+      target_sources(app PRIVATE
+        src/arch/riscv/rvv_context.c
+        src/arch/riscv/rvv_context.S
+      )
+      set_source_files_properties(
+        src/arch/riscv/rvv_context.c
+        PROPERTIES COMPILE_OPTIONS "-fno-lto"
+      )
+      set_source_files_properties(
+        src/arch/riscv/rvv_context.S
+        PROPERTIES COMPILE_OPTIONS "-march=rv64imafdcv_zicsr_zifencei;-fno-lto"
+      )
+    endif()
+  endif()
 else()
   target_sources(app PRIVATE
     src/arch/x86_64/cpu_ops_x86_64.c
@@ -155,6 +196,19 @@ target_sources_ifdef(CONFIG_ZLLM_JEV app PRIVATE
 if(CONFIG_ZLLM_JEV AND CONFIG_ARM64)
   set_source_files_properties(src/guard/zllm_jev.c PROPERTIES
     COMPILE_OPTIONS "-mgeneral-regs-only")
+elseif(CONFIG_ZLLM_JEV AND CONFIG_RISCV)
+  set(ZLLM_RISCV_JEV_FLAGS
+    -march=rv64gc -fno-tree-vectorize -fno-tree-slp-vectorize -fno-lto
+    -ffixed-f0 -ffixed-f1 -ffixed-f2 -ffixed-f3
+    -ffixed-f4 -ffixed-f5 -ffixed-f6 -ffixed-f7
+    -ffixed-f8 -ffixed-f9 -ffixed-f10 -ffixed-f11
+    -ffixed-f12 -ffixed-f13 -ffixed-f14 -ffixed-f15
+    -ffixed-f16 -ffixed-f17 -ffixed-f18 -ffixed-f19
+    -ffixed-f20 -ffixed-f21 -ffixed-f22 -ffixed-f23
+    -ffixed-f24 -ffixed-f25 -ffixed-f26 -ffixed-f27
+    -ffixed-f28 -ffixed-f29 -ffixed-f30 -ffixed-f31)
+  set_source_files_properties(src/guard/zllm_jev.c PROPERTIES
+    COMPILE_OPTIONS "${ZLLM_RISCV_JEV_FLAGS}")
 elseif(CONFIG_ZLLM_JEV AND CONFIG_X86_64)
   set_source_files_properties(src/guard/zllm_jev.c PROPERTIES
     COMPILE_OPTIONS "-mno-sse;-mno-sse2;-mno-mmx;-mno-avx")

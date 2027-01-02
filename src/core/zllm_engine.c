@@ -791,7 +791,7 @@ static void print_graph_token(const struct zllm_model *m, uint32_t tok, bool flu
 	const char *s = graph_tok_piece(m, tok, &len);
 
 	if (s && len > 0U) {
-		/* Translate SentencePiece U+2581 (0xE2 0x96 0x81) to ASCII space. */
+		/* Translate SentencePiece U+2581 and GPT-2 byte-level space/newline. */
 		for (uint32_t i = 0U; i < len; ) {
 			if (i + 2U < len &&
 			    (uint8_t)s[i] == 0xE2U &&
@@ -799,6 +799,16 @@ static void print_graph_token(const struct zllm_model *m, uint32_t tok, bool flu
 			    (uint8_t)s[i + 2U] == 0x81U) {
 				putchar(' ');
 				i += 3U;
+			} else if (i + 1U < len &&
+				   (uint8_t)s[i] == 0xC4U &&
+				   (uint8_t)s[i + 1U] == 0xA0U) {
+				putchar(' ');
+				i += 2U;
+			} else if (i + 1U < len &&
+				   (uint8_t)s[i] == 0xC4U &&
+				   (uint8_t)s[i + 1U] == 0x8AU) {
+				putchar('\n');
+				i += 2U;
 			} else {
 				putchar((unsigned char)s[i]);
 				i++;
@@ -812,6 +822,46 @@ static void print_graph_token(const struct zllm_model *m, uint32_t tok, bool flu
 	}
 }
 
+static size_t graph_piece_match_len(const char *piece, size_t plen,
+				    const uint8_t *text, size_t avail)
+{
+	size_t pi = 0U;
+	size_t ti = 0U;
+
+	while (pi < plen && ti < avail) {
+		uint8_t c = (uint8_t)piece[pi];
+
+		if (c == 0xC4U && pi + 1U < plen && (uint8_t)piece[pi + 1U] == 0xA0U) {
+			if (text[ti] != ' ') {
+				return 0U;
+			}
+			pi += 2U;
+			ti += 1U;
+		} else if (c == 0xC4U && pi + 1U < plen && (uint8_t)piece[pi + 1U] == 0x8AU) {
+			if (text[ti] != '\n') {
+				return 0U;
+			}
+			pi += 2U;
+			ti += 1U;
+		} else if (c == 0xE2U && pi + 2U < plen &&
+			   (uint8_t)piece[pi + 1U] == 0x96U &&
+			   (uint8_t)piece[pi + 2U] == 0x81U) {
+			if (text[ti] != ' ') {
+				return 0U;
+			}
+			pi += 3U;
+			ti += 1U;
+		} else {
+			if (c != text[ti]) {
+				return 0U;
+			}
+			pi += 1U;
+			ti += 1U;
+		}
+	}
+	return (pi == plen) ? ti : 0U;
+}
+
 static uint32_t graph_encode_text(const uint8_t *text, uint32_t len,
 				  uint32_t *out_ids, uint32_t max_ids, void *user)
 {
@@ -821,30 +871,53 @@ static uint32_t graph_encode_text(const uint8_t *text, uint32_t len,
 	if (!m || !text || !out_ids || max_ids == 0U) {
 		return 0U;
 	}
-	/* Greedy longest-match against GGUF vocabulary with byte fallback. */
-	if (m->has_gguf && m->gguf.tok.tokens_kv && m->cfg.vocab_size > 0U) {
-		uint32_t pos = 0U;
-		uint32_t scan_cap = m->cfg.vocab_size;
+	/* Linear O(V) greedy longest match over GGUF string array with byte fallback. */
+	if (m->has_gguf && m->gguf.tok.tokens_kv &&
+	    m->gguf.tok.tokens_kv->type == ZLLM_GGUF_TYPE_ARRAY &&
+	    m->gguf.tok.tokens_kv->val.arr.elem_type == ZLLM_GGUF_TYPE_STRING &&
+	    m->cfg.vocab_size > 0U) {
+		const struct zllm_gguf_kv *kv = m->gguf.tok.tokens_kv;
+		const uint8_t *arr = kv->val.arr.data;
+		size_t arr_len = kv->val.arr.byte_len;
+		uint64_t arr_count = kv->val.arr.count;
 
-		if (scan_cap > 65536U) {
-			scan_cap = 65536U;
+		if (arr_count > m->cfg.vocab_size) {
+			arr_count = m->cfg.vocab_size;
 		}
+
+		uint32_t pos = 0U;
+
 		while (pos < len && n < max_ids) {
-			uint32_t best_len = 0U;
+			size_t best_len = 0U;
 			uint32_t best_id = text[pos] % m->cfg.vocab_size;
+			size_t off = 0U;
+			size_t avail = len - pos;
 
-			for (uint32_t id = 0U; id < scan_cap; ++id) {
-				uint32_t plen = 0U;
-				const char *p = graph_tok_piece(m, id, &plen);
+			for (uint64_t id = 0U; id < arr_count; ++id) {
+				if (off + 8U > arr_len) {
+					break;
+				}
+				uint64_t slen = 0U;
 
-				if (p && plen > best_len && pos + plen <= len &&
-				    memcmp(p, text + pos, plen) == 0) {
-					best_len = plen;
-					best_id = id;
+				memcpy(&slen, arr + off, sizeof(slen));
+				off += 8U;
+				if (slen > arr_len - off) {
+					break;
+				}
+				const char *p = (const char *)(arr + off);
+
+				off += (size_t)slen;
+				if (slen > 0U && slen <= 64U) {
+					size_t mlen = graph_piece_match_len(p, (size_t)slen,
+									    text + pos, avail);
+					if (mlen > best_len) {
+						best_len = mlen;
+						best_id = (uint32_t)id;
+					}
 				}
 			}
 			out_ids[n++] = best_id;
-			pos += (best_len > 0U) ? best_len : 1U;
+			pos += (best_len > 0U) ? (uint32_t)best_len : 1U;
 		}
 		return n;
 	}
