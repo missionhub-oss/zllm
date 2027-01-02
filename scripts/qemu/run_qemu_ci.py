@@ -11,6 +11,19 @@ import tempfile
 import time
 from pathlib import Path
 
+REQUIRED_CPU_TESTS = (
+    "test_cpu_rmsnorm",
+    "test_cpu_vec_and_attn",
+    "test_cpu_q8_quant_dequant",
+    "test_cpu_q8_matmul_w4",
+    "test_cpu_sampling",
+    "test_cpu_mini_transformer_bpe",
+    "test_cpu_quant_rounding_and_packed_q8",
+    "test_cpu_quant_formats_parity",
+    "test_cpu_vector_math_and_deltanet",
+    "test_cpu_backend_info",
+)
+
 REQUIRED_NPU_TESTS = (
     "test_rknpu_dcomp_codec",
     "test_npu_device_init_and_3core",
@@ -49,6 +62,7 @@ def build_qemu_cmd(
     elf: Path,
     tmp_dir: Path,
     accel: str = "tcg",
+    cpu: str | None = None,
 ) -> list[str]:
     if machine == "rock-5b-plus":
         return [
@@ -96,15 +110,30 @@ def build_qemu_cmd(
             "-no-reboot",
         ]
     if machine == "virt":
-        cpu = "host" if accel == "hvf" else "cortex-a76"
+        selected_cpu = cpu or ("host" if accel == "hvf" else "cortex-a76")
         return [
             qemu_bin,
             "-machine", "virt,gic-version=3",
-            "-cpu", cpu,
+            "-cpu", selected_cpu,
             "-accel", accel,
             "-smp", "4",
             "-m", "2G",
             "-nic", "none",
+            "-kernel", str(elf),
+            "-nographic",
+            "-monitor", "none",
+            "-no-reboot",
+        ]
+    if machine == "virt-riscv64-rva23":
+        selected_cpu = cpu or "rva23s64,pmp=on"
+        return [
+            qemu_bin,
+            "-machine", "virt",
+            "-cpu", selected_cpu,
+            "-accel", accel,
+            "-smp", "4",
+            "-m", "256M",
+            "-bios", "none",
             "-kernel", str(elf),
             "-nographic",
             "-monitor", "none",
@@ -118,6 +147,7 @@ def verify_output(
     expect_passed: int,
     require_npu: bool,
     require_subsystems: bool = True,
+    require_cpu_tests: bool = False,
 ) -> None:
     if "PROJECT EXECUTION FAILED" in output:
         raise RuntimeError("Ztest reported PROJECT EXECUTION FAILED")
@@ -149,6 +179,10 @@ def verify_output(
         raise RuntimeError(f"Failed Ztest cases: {', '.join(failed_names)}")
 
     passed_names = set(ZTEST_CASE_PASS_RE.findall(output))
+    if require_cpu_tests:
+        missing_cpu = [name for name in REQUIRED_CPU_TESTS if name not in passed_names]
+        if missing_cpu:
+            raise RuntimeError(f"Missing required CPU PASS entries: {', '.join(missing_cpu)}")
     if require_npu:
         missing = [name for name in REQUIRED_NPU_TESTS if name not in passed_names]
         if missing:
@@ -161,17 +195,19 @@ def verify_output(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run zllm Zephyr Ztest suites in QEMU")
-    parser.add_argument("--qemu", required=True, help="Path to qemu-system-aarch64")
+    parser.add_argument("--qemu", required=True, help="Path to qemu-system binary")
     parser.add_argument(
         "--machine",
         required=True,
-        choices=("rock-5b-plus", "rock-5b", "ax650x-pyramid", "virt"),
+        choices=("rock-5b-plus", "rock-5b", "ax650x-pyramid", "virt", "virt-riscv64-rva23"),
     )
     parser.add_argument("--elf", required=True, type=Path, help="Path to zephyr.elf")
     parser.add_argument("--timeout", type=int, default=180)
-    parser.add_argument("--expect-passed", type=int, default=15)
+    parser.add_argument("--expect-passed", type=int, default=19)
     parser.add_argument("--accel", choices=("tcg", "hvf"), default="tcg")
+    parser.add_argument("--cpu", default=None, help="Optional QEMU -cpu override")
     parser.add_argument("--require-npu", action="store_true")
+    parser.add_argument("--require-cpu-tests", action="store_true")
     parser.add_argument("--no-require-subsystems", action="store_true")
     args = parser.parse_args()
 
@@ -180,7 +216,9 @@ def main() -> int:
         return 2
 
     with tempfile.TemporaryDirectory() as td:
-        cmd = build_qemu_cmd(args.qemu, args.machine, args.elf, Path(td), accel=args.accel)
+        cmd = build_qemu_cmd(
+            args.qemu, args.machine, args.elf, Path(td), accel=args.accel, cpu=args.cpu
+        )
         print(f"[qemu-ci] machine={args.machine} cmd={' '.join(cmd)}", flush=True)
         proc = subprocess.Popen(
             cmd,
@@ -250,6 +288,7 @@ def main() -> int:
             args.expect_passed,
             args.require_npu,
             require_subsystems=not args.no_require_subsystems,
+            require_cpu_tests=args.require_cpu_tests,
         )
     except RuntimeError as exc:
         print(f"[qemu-ci] ERROR: {exc}", file=sys.stderr)

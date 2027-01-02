@@ -193,6 +193,41 @@ class TestRunQemuCi(unittest.TestCase):
             self.assertIn("2G", cmd)
             self.assertIn(str(elf), cmd)
 
+    def test_build_qemu_cmd_virt_riscv64_rva23(self):
+        with tempfile.TemporaryDirectory() as td:
+            elf = Path(td) / "zephyr.elf"
+            cmd = run_qemu_ci.build_qemu_cmd(
+                "qemu-system-riscv64",
+                "virt-riscv64-rva23",
+                elf,
+                Path(td),
+                cpu="rva23s64,pmp=on,vlen=256",
+            )
+            self.assertIn("virt", cmd)
+            self.assertIn("rva23s64,pmp=on,vlen=256", cmd)
+            self.assertIn("-bios", cmd)
+            self.assertIn("none", cmd)
+            self.assertIn("4", cmd)
+            self.assertIn(str(elf), cmd)
+
+    def test_verify_output_checks_required_cpu_tests(self):
+        lines = [
+            "SUITE PASS - 100.00% [zllm_cpu_operators]: pass = 10, fail = 0, skip = 0, total = 10",
+            "SUITE PASS - 100.00% [zllm_subsystems]: pass = 9, fail = 0, skip = 0, total = 9",
+        ]
+        lines.extend(
+            f" - PASS - [zllm_cpu_operators.{name}] duration = 0.010 seconds"
+            for name in run_qemu_ci.REQUIRED_CPU_TESTS
+        )
+        lines.extend(
+            f" - PASS - [zllm_subsystems.{name}] duration = 0.010 seconds"
+            for name in run_qemu_ci.REQUIRED_SUBSYSTEM_TESTS
+        )
+        lines.append("PROJECT EXECUTION SUCCESSFUL")
+        run_qemu_ci.verify_output(
+            "\n".join(lines), expect_passed=19, require_npu=False, require_cpu_tests=True
+        )
+
 
 class TestPackZaxb(unittest.TestCase):
     def test_build_tokenizer_section_bpe_roundtrip(self):
