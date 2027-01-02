@@ -21,6 +21,7 @@ REQUIRED_CPU_TESTS = (
     "test_cpu_quant_rounding_and_packed_q8",
     "test_cpu_quant_formats_parity",
     "test_cpu_vector_math_and_deltanet",
+    "test_cpu_rvv_context_preemption",
     "test_cpu_backend_info",
 )
 
@@ -203,7 +204,7 @@ def main() -> int:
     )
     parser.add_argument("--elf", required=True, type=Path, help="Path to zephyr.elf")
     parser.add_argument("--timeout", type=int, default=180)
-    parser.add_argument("--expect-passed", type=int, default=19)
+    parser.add_argument("--expect-passed", type=int, default=20)
     parser.add_argument("--accel", choices=("tcg", "hvf"), default="tcg")
     parser.add_argument("--cpu", default=None, help="Optional QEMU -cpu override")
     parser.add_argument("--require-npu", action="store_true")

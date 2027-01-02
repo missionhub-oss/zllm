@@ -325,7 +325,7 @@ jobs:
           west build -p always -b qemu_riscv64/qemu_virt_riscv64/smp \
             -d build/ztest_riscv64 zllm/tests/zephyr/zllm
 
-      - name: Run 19 Ztest cases on QEMU RVA23S64 (VLEN 128, VLEN 256, scalar fallback)
+      - name: Run 20 Ztest cases on QEMU RVA23S64 (VLEN 128, VLEN 256, scalar fallback)
         working-directory: workspace
         run: |
           SDK_DIR="$HOME/zephyr-sdk-${ZEPHYR_SDK_VERSION}"
@@ -339,7 +339,7 @@ jobs:
               --machine virt-riscv64-rva23 \
               --cpu "$cpu" \
               --elf build/ztest_riscv64/zephyr/zephyr.elf \
-              --expect-passed 19 \
+              --expect-passed 20 \
               --require-cpu-tests
           done
 
@@ -682,31 +682,31 @@ jobs:
           path: ~/.cache/ccache
           key: pm-qemu-ccache-${{ steps.pm-qemu.outputs.sha }}-${{ github.run_id }}
 
-      - name: Run 28 Ztest cases (CPU + 3-core RKNPU2 + full suites) on rock-5b-plus
+      - name: Run 29 Ztest cases (CPU + 3-core RKNPU2 + full suites) on rock-5b-plus
         run: |
           python3 scripts/qemu/run_qemu_ci.py \
             --qemu "$HOME/pm-qemu-bin/qemu-system-aarch64" \
             --machine rock-5b-plus \
             --elf artifacts/rk3588/zephyr.elf \
-            --expect-passed 28 \
+            --expect-passed 29 \
             --require-cpu-tests \
             --require-npu
 
-      - name: Run 28 Ztest cases (CPU + 3-core RKNPU2 + full suites) on rock-5b
+      - name: Run 29 Ztest cases (CPU + 3-core RKNPU2 + full suites) on rock-5b
         run: |
           python3 scripts/qemu/run_qemu_ci.py \
             --qemu "$HOME/pm-qemu-bin/qemu-system-aarch64" \
             --machine rock-5b \
             --elf artifacts/rk3588/zephyr.elf \
-            --expect-passed 28 \
+            --expect-passed 29 \
             --require-cpu-tests \
             --require-npu
 
-      - name: Run 19 Ztest cases (8-core Cortex-A55 SMP + full suites) on ax650x-pyramid
+      - name: Run 20 Ztest cases (8-core Cortex-A55 SMP + full suites) on ax650x-pyramid
         run: |
           python3 scripts/qemu/run_qemu_ci.py \
             --qemu "$HOME/pm-qemu-bin/qemu-system-aarch64" \
             --machine ax650x-pyramid \
             --elf artifacts/ax8850/zephyr.elf \
-            --expect-passed 19 \
+            --expect-passed 20 \
             --require-cpu-tests

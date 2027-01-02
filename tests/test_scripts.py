@@ -212,7 +212,7 @@ class TestRunQemuCi(unittest.TestCase):
 
     def test_verify_output_checks_required_cpu_tests(self):
         lines = [
-            "SUITE PASS - 100.00% [zllm_cpu_operators]: pass = 10, fail = 0, skip = 0, total = 10",
+            "SUITE PASS - 100.00% [zllm_cpu_operators]: pass = 11, fail = 0, skip = 0, total = 11",
             "SUITE PASS - 100.00% [zllm_subsystems]: pass = 9, fail = 0, skip = 0, total = 9",
         ]
         lines.extend(
@@ -225,7 +225,7 @@ class TestRunQemuCi(unittest.TestCase):
         )
         lines.append("PROJECT EXECUTION SUCCESSFUL")
         run_qemu_ci.verify_output(
-            "\n".join(lines), expect_passed=19, require_npu=False, require_cpu_tests=True
+            "\n".join(lines), expect_passed=20, require_npu=False, require_cpu_tests=True
         )
 
 

@@ -23,6 +23,9 @@
 #include "zllm_quant.h"
 #ifdef CONFIG_RISCV
 #include "rvv_runtime.h"
+#ifdef CONFIG_ZLLM_RISCV_RVV_CTX_HOOK
+#include "rvv_context.h"
+#endif
 #endif
 #ifdef CONFIG_LLM_DECODE_EXPERIMENTS
 #include "w4.h"
@@ -2065,6 +2068,199 @@ ZTEST(zllm_cpu_operators, test_cpu_quant_formats_parity)
 ZTEST(zllm_cpu_operators, test_cpu_vector_math_and_deltanet)
 {
 	zassert_equal(test_vector_math_and_deltanet(), 0);
+}
+
+#if defined(CONFIG_RISCV) && defined(CONFIG_ZLLM_RISCV_RVV_CTX_HOOK)
+struct rvv_preempt_worker_arg {
+	struct zllm_rvv_saved init_ctx;
+	struct zllm_rvv_saved out_ctx;
+	volatile uint32_t     ready;
+	volatile uint32_t     release;
+	float                 fp_scale;
+	float                 fp_out;
+};
+
+static struct k_thread g_rvv_t0;
+static struct k_thread g_rvv_t1;
+K_THREAD_STACK_DEFINE(g_rvv_s0, 4096);
+K_THREAD_STACK_DEFINE(g_rvv_s1, 4096);
+static struct rvv_preempt_worker_arg g_rvv_arg0;
+static struct rvv_preempt_worker_arg g_rvv_arg1;
+
+static void rvv_preempt_worker_entry(void *p1, void *p2, void *p3)
+{
+	ARG_UNUSED(p2);
+	ARG_UNUSED(p3);
+	struct rvv_preempt_worker_arg *arg = (struct rvv_preempt_worker_arg *)p1;
+
+	if (!zllm_riscv_rvv_enter()) {
+		arg->ready = 1U;
+		return;
+	}
+	zllm_riscv_rvv_hold_regs(&arg->init_ctx, &arg->out_ctx,
+				 &arg->ready, &arg->release,
+				 arg->fp_scale, &arg->fp_out);
+}
+
+static int test_rvv_context_preemption(void)
+{
+	if (!zllm_riscv_rvv_available()) {
+		if (zllm_riscv_rvv_ctx_save_count() != 0ULL ||
+		    zllm_riscv_rvv_ctx_restore_count() != 0ULL) {
+			return -EIO;
+		}
+		return 0;
+	}
+
+	uint32_t vlenb = zllm_riscv_rvv_vlen_bits() / 8U;
+	size_t reg_bytes = (size_t)vlenb * 32U;
+	uint64_t saves_before = zllm_riscv_rvv_ctx_save_count();
+	uint64_t restores_before = zllm_riscv_rvv_ctx_restore_count();
+
+	memset(&g_rvv_arg0, 0, sizeof(g_rvv_arg0));
+	memset(&g_rvv_arg1, 0, sizeof(g_rvv_arg1));
+
+	/* Worker 0: nonzero vstart, e32 m1 (vtype=0x10), vl=3, vxsat=1, vxrm=2. */
+	g_rvv_arg0.init_ctx.vstart = 2ULL;
+	g_rvv_arg0.init_ctx.vxsat = 1ULL;
+	g_rvv_arg0.init_ctx.vxrm = 2ULL;
+	g_rvv_arg0.init_ctx.vl = 3ULL;
+	g_rvv_arg0.init_ctx.vtype = 0x10ULL;
+	g_rvv_arg0.fp_scale = 3.5f;
+	for (size_t i = 0U; i < reg_bytes; ++i) {
+		g_rvv_arg0.init_ctx.vregs[i] = (uint8_t)((i * 37U + 0x11U) & 0xffU);
+	}
+
+	/* Worker 1: vill=1 (bit 63), vl=0, vstart=0, vxsat=0, vxrm=3. */
+	g_rvv_arg1.init_ctx.vstart = 0ULL;
+	g_rvv_arg1.init_ctx.vxsat = 0ULL;
+	g_rvv_arg1.init_ctx.vxrm = 3ULL;
+	g_rvv_arg1.init_ctx.vl = 0ULL;
+	g_rvv_arg1.init_ctx.vtype = 1ULL << 63;
+	g_rvv_arg1.fp_scale = -2.25f;
+	for (size_t i = 0U; i < reg_bytes; ++i) {
+		g_rvv_arg1.init_ctx.vregs[i] = (uint8_t)((i * 73U + 0xa5U) & 0xffU);
+	}
+
+	/*
+	 * Pin both workers to CPU 0 (same hart as the test thread) with preemptible
+	 * priorities lower than the controller so timer wakeups preempt them while
+	 * they hold live vector and FP state.
+	 */
+	int ctrl_prio = k_thread_priority_get(k_current_get());
+	int work_prio = (ctrl_prio < (CONFIG_NUM_PREEMPT_PRIORITIES - 2))
+			? (ctrl_prio + 1) : (CONFIG_NUM_PREEMPT_PRIORITIES - 2);
+	int rc;
+
+	k_tid_t t0 = k_thread_create(&g_rvv_t0, g_rvv_s0, K_THREAD_STACK_SIZEOF(g_rvv_s0),
+				     rvv_preempt_worker_entry, &g_rvv_arg0, NULL, NULL,
+				     work_prio, 0, K_FOREVER);
+	k_tid_t t1 = k_thread_create(&g_rvv_t1, g_rvv_s1, K_THREAD_STACK_SIZEOF(g_rvv_s1),
+				     rvv_preempt_worker_entry, &g_rvv_arg1, NULL, NULL,
+				     work_prio, 0, K_FOREVER);
+#ifdef CONFIG_SCHED_CPU_MASK
+	rc = k_thread_cpu_pin(t0, 0);
+	if (rc != 0) {
+		return rc;
+	}
+	rc = k_thread_cpu_pin(t1, 0);
+	if (rc != 0) {
+		return rc;
+	}
+#endif
+	k_thread_start(t0);
+	for (int iter = 0; iter < 50 && g_rvv_arg0.ready == 0U; ++iter) {
+		k_msleep(2);
+	}
+	if (g_rvv_arg0.ready == 0U) {
+		printf("[zllm-test] rvv worker0 did not become ready\n");
+		return -ETIMEDOUT;
+	}
+
+	/* Preempt worker 0, clobber live FPU + RVV on CPU 0, then start worker 1. */
+	static const float clobber_a[16] = {
+		1.0f, -2.0f, 3.0f, -4.0f, 5.0f, -6.0f, 7.0f, -8.0f,
+		9.0f, -10.0f, 11.0f, -12.0f, 13.0f, -14.0f, 15.0f, -16.0f,
+	};
+	volatile float sink = zllm_cpu_dot_f32(clobber_a, clobber_a, 16U);
+
+	(void)sink;
+	k_thread_start(t1);
+	for (int iter = 0; iter < 50 && g_rvv_arg1.ready == 0U; ++iter) {
+		k_msleep(2);
+	}
+	if (g_rvv_arg1.ready == 0U) {
+		printf("[zllm-test] rvv worker1 did not become ready\n");
+		return -ETIMEDOUT;
+	}
+
+	/* Clobber FPU + RVV again between timer preemptions before releasing both workers. */
+	sink = zllm_cpu_dot_f32(clobber_a, clobber_a, 16U);
+	(void)sink;
+	g_rvv_arg0.release = 1U;
+	g_rvv_arg1.release = 1U;
+
+	rc = k_thread_join(t0, K_SECONDS(5));
+	if (rc != 0) {
+		return rc;
+	}
+	rc = k_thread_join(t1, K_SECONDS(5));
+	if (rc != 0) {
+		return rc;
+	}
+
+	const struct rvv_preempt_worker_arg *args[2] = { &g_rvv_arg0, &g_rvv_arg1 };
+
+	for (int w = 0; w < 2; ++w) {
+		const struct zllm_rvv_saved *exp = &args[w]->init_ctx;
+		const struct zllm_rvv_saved *got = &args[w]->out_ctx;
+
+		if (got->vstart != exp->vstart || got->vxsat != exp->vxsat ||
+		    got->vxrm != exp->vxrm || got->vl != exp->vl || got->vtype != exp->vtype) {
+			printf("[zllm-test] rvv worker%d CSR mismatch: "
+			       "vstart=%llu/%llu vxsat=%llu/%llu vxrm=%llu/%llu vl=%llu/%llu vtype=%llx/%llx\n",
+			       w,
+			       (unsigned long long)got->vstart, (unsigned long long)exp->vstart,
+			       (unsigned long long)got->vxsat, (unsigned long long)exp->vxsat,
+			       (unsigned long long)got->vxrm, (unsigned long long)exp->vxrm,
+			       (unsigned long long)got->vl, (unsigned long long)exp->vl,
+			       (unsigned long long)got->vtype, (unsigned long long)exp->vtype);
+			return -EIO;
+		}
+		if (memcmp(got->vregs, exp->vregs, reg_bytes) != 0) {
+			printf("[zllm-test] rvv worker%d v0..v31 byte mismatch\n", w);
+			return -EIO;
+		}
+		float exp_fp = args[w]->fp_scale * args[w]->fp_scale;
+
+		if (fabsf(args[w]->fp_out - exp_fp) > 1e-5f) {
+			printf("[zllm-test] rvv worker%d vfmul.vv mismatch got=%.5f exp=%.5f\n",
+			       w, (double)args[w]->fp_out, (double)exp_fp);
+			return -EIO;
+		}
+	}
+
+	uint64_t saves_after = zllm_riscv_rvv_ctx_save_count();
+	uint64_t restores_after = zllm_riscv_rvv_ctx_restore_count();
+
+	printf("[zllm-test] rvv hook ctx preemption PASS: vlen=%u saves=+%llu restores=+%llu\n",
+	       vlenb * 8U,
+	       (unsigned long long)(saves_after - saves_before),
+	       (unsigned long long)(restores_after - restores_before));
+	if (saves_after <= saves_before || restores_after <= restores_before) {
+		return -EIO;
+	}
+	return 0;
+}
+#endif
+
+ZTEST(zllm_cpu_operators, test_cpu_rvv_context_preemption)
+{
+#if defined(CONFIG_RISCV) && defined(CONFIG_ZLLM_RISCV_RVV_CTX_HOOK)
+	zassert_equal(test_rvv_context_preemption(), 0);
+#else
+	zassert_true(true);
+#endif
 }
 
 ZTEST(zllm_cpu_operators, test_cpu_backend_info)
