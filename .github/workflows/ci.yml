@@ -329,9 +329,19 @@ jobs:
         working-directory: workspace
         run: |
           SDK_DIR="$HOME/zephyr-sdk-${ZEPHYR_SDK_VERSION}"
-          QEMU_BIN="$(find "${SDK_DIR}" -name qemu-system-riscv64 -type f 2>/dev/null | head -n 1)"
+          QEMU_BIN=""
+          for candidate in \
+            "${SDK_DIR}"/hosttools/sysroots/*/usr/bin/qemu-system-riscv64 \
+            "${SDK_DIR}"/hosttools/usr/bin/qemu-system-riscv64 \
+            "$(command -v qemu-system-riscv64 2>/dev/null || true)"; do
+            if [ -x "${candidate}" ] && "${candidate}" -cpu help 2>/dev/null | grep -qw rva23s64; then
+              QEMU_BIN="${candidate}"
+              break
+            fi
+          done
           if [ -z "${QEMU_BIN}" ]; then
-            QEMU_BIN="$(command -v qemu-system-riscv64)"
+            echo "No qemu-system-riscv64 with rva23s64 support found" >&2
+            exit 1
           fi
           for cpu in "rva23s64,pmp=on,vlen=128" "rva23s64,pmp=on,vlen=256" "rv64,pmp=on,v=false"; do
             python3 zllm/scripts/qemu/run_qemu_ci.py \
