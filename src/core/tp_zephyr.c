@@ -19,6 +19,9 @@
 #elif defined(CONFIG_LLM_AX8850) && defined(CONFIG_SMP)
 #include "ax8850.h"
 #endif
+#ifdef CONFIG_RISCV
+#include "rvv_runtime.h"
+#endif
 
 #define TP_WORKER_STACK_SIZE 8192
 #define TP_CACHE_LINE        128
@@ -290,6 +293,10 @@ static void tp_worker_entry(void *p1, void *p2, void *p3)
 	uint32_t tid = (uint32_t)(uintptr_t)p1;
 	uint64_t my_gen = 0;
 
+#ifdef CONFIG_RISCV
+	zllm_riscv_rvv_init();
+#endif
+
 	for (;;) {
 		k_sem_take(&g_worker_sems[tid], K_FOREVER);
 		/*
@@ -347,6 +354,10 @@ int tp_init(uint32_t max_threads)
 	uint32_t cpus = llm_ax8850_cpu_count();
 #else
 	uint32_t cpus = arch_num_cpus();
+#endif
+
+#ifdef CONFIG_RISCV
+	zllm_riscv_rvv_init();
 #endif
 
 	if (max_threads == 0 || max_threads > cpus) {

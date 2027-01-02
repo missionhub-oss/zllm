@@ -17,6 +17,24 @@ config LLM_AX8850
 	bool
 	default y if SOC_AX8850
 
+config ZLLM_RISCV_RVV
+	bool "Enable RISC-V RVV 1.0 and RVA23S64 vector operator kernels"
+	depends on RISCV
+	default y if RISCV_VECTOR || ZLLM_RISCV_RVV_COMPAT
+	help
+	  Compile the isolated RVV 1.0 and RVA23S64 vector kernel units and
+	  dispatch to them at runtime when the hart reports vector support.
+
+config ZLLM_RISCV_RVV_COMPAT
+	bool "Allow controlled RVV use on Zephyr kernels without CONFIG_RISCV_VECTOR"
+	depends on RISCV && !RISCV_VECTOR
+	default y if BOARD_QEMU_RISCV64 && !RISCV_VECTOR
+	help
+	  Enable vector execution on stock Zephyr kernels that lack kernel
+	  managed RVV context switching. Workers are pinned 1:1 to harts and
+	  zLLM owns vector register state exclusively. Disable once
+	  CONFIG_RISCV_VECTOR is enabled in Zephyr.
+
 config LLM_AXNPU
 	bool "AX8850 NPU via ivshmem-flat RPC to a companion Linux VM"
 	depends on LLM_AX8850
@@ -99,25 +117,25 @@ config LLM_PREFILL_BATCH
 
 config LLM_MODEL_PHYS_ADDR
 	hex "Physical address where .asmbin weights are preloaded" if !LLM_RK3588 && !LLM_AX8850
-	default $(dt_nodelabel_reg_addr_hex,llm_model) if LLM_RK3588 || LLM_AX8850
+	default $(dt_nodelabel_reg_addr_hex,llm_model) if LLM_RK3588 || LLM_AX8850 || $(dt_nodelabel_enabled,llm_model)
 	default 0x90000000 if BOARD_QEMU_CORTEX_A53
 	default 0x0
 
 config LLM_MODEL_MAX_SIZE
 	hex "Maximum reserved size of model region" if !LLM_RK3588 && !LLM_AX8850
-	default $(dt_nodelabel_reg_size_hex,llm_model) if LLM_RK3588 || LLM_AX8850
+	default $(dt_nodelabel_reg_size_hex,llm_model) if LLM_RK3588 || LLM_AX8850 || $(dt_nodelabel_enabled,llm_model)
 	default 0x30000000 if BOARD_QEMU_CORTEX_A53
 	default 0x0
 
 config LLM_ARENA_PHYS_ADDR
 	hex "Physical address of KV-cache and scratch arena" if !LLM_RK3588 && !LLM_AX8850
-	default $(dt_nodelabel_reg_addr_hex,llm_arena) if LLM_RK3588 || LLM_AX8850
+	default $(dt_nodelabel_reg_addr_hex,llm_arena) if LLM_RK3588 || LLM_AX8850 || $(dt_nodelabel_enabled,llm_arena)
 	default 0x48000000 if BOARD_QEMU_CORTEX_A53
 	default 0x0
 
 config LLM_ARENA_MAX_SIZE
 	hex "Maximum reserved size of arena region" if !LLM_RK3588 && !LLM_AX8850
-	default $(dt_nodelabel_reg_size_hex,llm_arena) if LLM_RK3588 || LLM_AX8850
+	default $(dt_nodelabel_reg_size_hex,llm_arena) if LLM_RK3588 || LLM_AX8850 || $(dt_nodelabel_enabled,llm_arena)
 	default 0x48000000 if BOARD_QEMU_CORTEX_A53
 	default 0x0
 

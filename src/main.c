@@ -41,7 +41,7 @@ static int run_app(const struct shell *sh, size_t argc, char **argv)
 		       CONFIG_BOARD, arch_num_cpus(), sys_clock_hw_cycles_per_sec());
 	} else if (IS_ENABLED(CONFIG_LLM_AUTO_BENCH)) {
 		printf("\n============================================================\n");
-		printf(" zLLM on Zephyr RTOS (ARM64 / x86-64 / RK3588 RKNPU2)\n");
+		printf(" zLLM on Zephyr RTOS (ARM64 / RISC-V / x86-64 / RK3588 RKNPU2)\n");
 		printf("============================================================\n");
 		printf("[boot] ready in %.2f ms | cpus=%u | cntfrq=%u Hz\n",
 		       zllm_cycles_to_ms(t_boot), arch_num_cpus(),
@@ -94,7 +94,11 @@ static int run_app(const struct shell *sh, size_t argc, char **argv)
 
 		printf("\n--- AUTO BENCH COMPLETE ---\n");
 		k_msleep(50);
+#ifdef CONFIG_POWEROFF
 		sys_poweroff();
+#elif defined(CONFIG_RISCV)
+		z_sys_poweroff();
+#endif
 	}
 
 	printf("commands: zllm <model|chat|device|bench|train|guard|app|session> | help\n\n");
