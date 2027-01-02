@@ -132,6 +132,12 @@ void zllm_riscv_rvv_init(void)
 		atomic_store_explicit(&g_rvv_state, -1, memory_order_release);
 		return;
 	}
+#if defined(CONFIG_ZLLM_RISCV_RVV_CTX_HOOK)
+	if (vlenb * 8UL > (unsigned long)CONFIG_ZLLM_RISCV_RVV_MAX_VLEN) {
+		atomic_store_explicit(&g_rvv_state, -1, memory_order_release);
+		return;
+	}
+#endif
 
 	g_rvv_vlen_bits = (uint32_t)(vlenb * 8UL);
 	atomic_store_explicit(&g_rvv_state, 1, memory_order_release);

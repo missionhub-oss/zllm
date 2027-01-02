@@ -83,6 +83,21 @@ elseif(CONFIG_RISCV)
       src/arch/riscv/kernels_rvv.c
       PROPERTIES COMPILE_OPTIONS "-march=${ZLLM_RISCV_RVV_MARCH};-fno-lto"
     )
+    if(CONFIG_ZLLM_RISCV_RVV_CTX_HOOK)
+      zephyr_include_directories(src/arch/riscv/include)
+      target_sources(app PRIVATE
+        src/arch/riscv/rvv_context.c
+        src/arch/riscv/rvv_context.S
+      )
+      set_source_files_properties(
+        src/arch/riscv/rvv_context.c
+        PROPERTIES COMPILE_OPTIONS "-fno-lto"
+      )
+      set_source_files_properties(
+        src/arch/riscv/rvv_context.S
+        PROPERTIES COMPILE_OPTIONS "-march=rv64imafdcv_zicsr_zifencei;-fno-lto"
+      )
+    endif()
   endif()
 else()
   target_sources(app PRIVATE

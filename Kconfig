@@ -30,10 +30,40 @@ config ZLLM_RISCV_RVV_COMPAT
 	depends on RISCV && !RISCV_VECTOR
 	default y if BOARD_QEMU_RISCV64 && !RISCV_VECTOR
 	help
-	  Enable vector execution on stock Zephyr kernels that lack kernel
-	  managed RVV context switching. Workers are pinned 1:1 to harts and
-	  zLLM owns vector register state exclusively. Disable once
-	  CONFIG_RISCV_VECTOR is enabled in Zephyr.
+	  Enable vector execution on stock Zephyr kernels that lack in-tree
+	  CONFIG_RISCV_VECTOR support. Combine with ZLLM_RISCV_RVV_CTX_HOOK to
+	  save and restore full RVV 1.0 thread state through Zephyr tracing
+	  hooks without modifying the kernel tree.
+
+config ZLLM_RISCV_RVV_CTX_HOOK
+	bool "Preserve RVV 1.0 thread context via Zephyr tracing hooks"
+	depends on RISCV && ZLLM_RISCV_RVV && !RISCV_VECTOR
+	default y if ZLLM_RISCV_RVV_COMPAT
+	select TRACING
+	help
+	  Register thread switch, creation, and abort callbacks through
+	  CONFIG_TRACING_FORMAT_HEADER to save and restore all 32 RVV 1.0
+	  vector registers and CSRs (vstart, vxsat, vxrm, vl, vtype) across
+	  preemption and SMP thread migration on unmodified Zephyr kernels.
+
+config ZLLM_RISCV_RVV_MAX_VLEN
+	int "Maximum supported RVV VLEN in bits for hook context save area"
+	depends on ZLLM_RISCV_RVV_CTX_HOOK
+	default 512
+	range 128 2048
+
+config ZLLM_RISCV_RVV_CTX_MAX_THREADS
+	int "Maximum concurrent threads with saved RVV 1.0 hook context"
+	depends on ZLLM_RISCV_RVV_CTX_HOOK
+	default 32
+	range 4 128
+
+if ZLLM_RISCV_RVV_CTX_HOOK
+
+config TRACING_FORMAT_HEADER
+	default "zllm_rvv_tracing.h"
+
+endif
 
 config LLM_AXNPU
 	bool "AX8850 NPU via ivshmem-flat RPC to a companion Linux VM"
