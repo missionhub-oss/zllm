@@ -16,9 +16,14 @@
 #include <zephyr/kernel.h>
 #include <zephyr/sys/util.h>
 
+#include "cpu_ops.h"
 #include "llm_engine.h"
 #include "llm_sessions.h"
 #include "zllm_arena.h"
+#include "zllm_quant.h"
+#ifdef CONFIG_RISCV
+#include "rvv_runtime.h"
+#endif
 #ifdef CONFIG_LLM_DECODE_EXPERIMENTS
 #include "w4.h"
 #endif
@@ -1503,6 +1508,518 @@ ZTEST(zllm_rknpu_operators, test_npu_fp16_gemm_3core_fp32_irq)
 #endif
 #endif
 
+static int test_quant_rounding_and_packed_q8(void)
+{
+	/* Verify RNE rounding on positive and negative half-way midpoints. */
+	static float rne_in[32] __aligned(64);
+	static int8_t rne_q_arm[32] __aligned(64);
+	static int8_t rne_q_ops[32] __aligned(64);
+	float s_arm = 0.0f;
+	float s_ops = 0.0f;
+	float xsum_ops = 0.0f;
+
+	memset(rne_in, 0, sizeof(rne_in));
+	rne_in[0] = 127.0f; /* Forces scale = 1.0f exactly. */
+	rne_in[1] = 0.5f;   /* RNE -> 0 */
+	rne_in[2] = 1.5f;   /* RNE -> 2 */
+	rne_in[3] = 2.5f;   /* RNE -> 2 */
+	rne_in[4] = 3.5f;   /* RNE -> 4 */
+	rne_in[5] = -0.5f;  /* RNE -> 0 */
+	rne_in[6] = -1.5f;  /* RNE -> -2 */
+	rne_in[7] = -2.5f;  /* RNE -> -2 */
+	rne_in[8] = -3.5f;  /* RNE -> -4 */
+	rne_in[9] = -127.0f;
+
+	static const int8_t expected[10] = { 127, 0, 2, 2, 4, 0, -2, -2, -4, -127 };
+
+	quantize_x_q8_0_arm64(rne_in, rne_q_arm, &s_arm, 32U);
+	zllm_cpu_quantize_q8_32(rne_in, rne_q_ops, &s_ops, &xsum_ops, 32U);
+	if (fabsf(s_arm - 1.0f) > 1e-6f || fabsf(s_ops - 1.0f) > 1e-6f) {
+		printf("[zllm-test] rne scale mismatch: arm=%.6f ops=%.6f\n",
+		       (double)s_arm, (double)s_ops);
+		return -EIO;
+	}
+	for (uint32_t i = 0U; i < 10U; ++i) {
+		if (rne_q_arm[i] != expected[i] || rne_q_ops[i] != expected[i]) {
+			printf("[zllm-test] rne midpoint i=%u arm=%d ops=%d exp=%d\n",
+			       i, (int)rne_q_arm[i], (int)rne_q_ops[i], (int)expected[i]);
+			return -EIO;
+		}
+	}
+	if (fabsf(xsum_ops - 0.0f) > 1e-5f) {
+		printf("[zllm-test] rne xsum mismatch: got=%.6f\n", (double)xsum_ops);
+		return -EIO;
+	}
+
+	/* Verify INT32 accumulation does not overflow on extreme [-128, 127] products. */
+	static uint8_t ext_row[128U + 8U] __aligned(64);
+	static int8_t ext_xq[128] __aligned(64);
+	float ext_xs[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+	uint16_t one_f16 = f32_to_f16_bits(1.0f);
+
+	memset(ext_row, (uint8_t)(int8_t)-128, 128U);
+	memset(ext_xq, 127, 128U);
+	for (uint32_t b = 0U; b < 4U; ++b) {
+		memcpy(ext_row + 128U + b * 2U, &one_f16, sizeof(one_f16));
+	}
+	float ext_dot = zllm_cpu_dot_asmbin_q8_v2_q8(ext_row, ext_xq, ext_xs, 128U);
+	float ext_ref = (float)(128 * (-128) * 127);
+
+	if (fabsf(ext_dot - ext_ref) > 1.0f) {
+		printf("[zllm-test] extreme int8 dot got=%.1f ref=%.1f\n",
+		       (double)ext_dot, (double)ext_ref);
+		return -EIO;
+	}
+
+	/* Verify 4-row packed Q8_0 v2 single-token and 4-token batched matmul with r0 > 0 and ldo > m. */
+	const uint32_t m = 12U;
+	const uint32_t k = 256U;
+	const uint32_t nb = k / 32U;
+	const uint32_t stride_v2 = k + nb * 2U;
+	const uint32_t ldo = 20U;
+	static uint8_t w_raw[12U * (256U + 16U)] __aligned(64);
+	static uint8_t w_packed[12U * (256U + 16U)] __aligned(64);
+	static int8_t xq4[4U * 256U] __aligned(64);
+	static float xs1[4U * 8U] __aligned(64);
+	static float xs4[8U * 4U] __aligned(64);
+	static float out_single[12U] __aligned(64);
+	static float out_batch[4U * 20U] __aligned(64);
+	uint32_t rng = 0x12345678U;
+
+	for (uint32_t r = 0U; r < m; ++r) {
+		uint8_t *row = w_raw + r * stride_v2;
+
+		for (uint32_t c = 0U; c < k; ++c) {
+			((int8_t *)row)[c] = (int8_t)((int)(lcg_next(&rng) % 255U) - 127);
+		}
+		for (uint32_t b = 0U; b < nb; ++b) {
+			uint16_t hs = f32_to_f16_bits(0.003f + (float)(b + r) * 0.0002f);
+
+			memcpy(row + k + b * 2U, &hs, sizeof(hs));
+		}
+	}
+	for (uint32_t r = 0U; r < m; r += 4U) {
+		const uint8_t *ptrs[4] = {
+			w_raw + (r + 0U) * stride_v2,
+			w_raw + (r + 1U) * stride_v2,
+			w_raw + (r + 2U) * stride_v2,
+			w_raw + (r + 3U) * stride_v2,
+		};
+		zllm_cpu_pack_q8_v2_tile(w_packed + r * stride_v2, ptrs, k);
+	}
+	for (uint32_t t = 0U; t < 4U; ++t) {
+		for (uint32_t i = 0U; i < k; ++i) {
+			st_x[i] = rand_sym(&rng, 2.0f);
+		}
+		quantize_x_q8_0_arm64(st_x, xq4 + t * k, xs1 + t * nb, k);
+	}
+	for (uint32_t b = 0U; b < nb; ++b) {
+		for (uint32_t t = 0U; t < 4U; ++t) {
+			xs4[b * 4U + t] = xs1[t * nb + b];
+		}
+	}
+
+	memset(out_single, 0, sizeof(out_single));
+	memset(out_batch, 0, sizeof(out_batch));
+	matmul_q8_0_v2_packed_arm64(w_packed, xq4, xs1, out_single, k, 4U, 12U);
+	matmul_q8_0_packed_b4_arm64(w_packed, xq4, xs4, out_batch, k, 4U, 12U, ldo);
+
+	for (uint32_t r = 4U; r < 12U; ++r) {
+		float ref0 = zllm_cpu_dot_asmbin_q8_v2_q8(w_raw + r * stride_v2, xq4, xs1, k);
+
+		if (fabsf(out_single[r] - ref0) > 1e-3f) {
+			printf("[zllm-test] packed single r=%u got=%.6f ref=%.6f\n",
+			       r, (double)out_single[r], (double)ref0);
+			return -EIO;
+		}
+		for (uint32_t t = 0U; t < 4U; ++t) {
+			float reft = zllm_cpu_dot_asmbin_q8_v2_q8(w_raw + r * stride_v2,
+								  xq4 + t * k, xs1 + t * nb, k);
+
+			if (fabsf(out_batch[t * ldo + r] - reft) > 1e-3f) {
+				printf("[zllm-test] packed b4 t=%u r=%u got=%.6f ref=%.6f\n",
+				       t, r, (double)out_batch[t * ldo + r], (double)reft);
+				return -EIO;
+			}
+		}
+	}
+	return 0;
+}
+
+static int test_quant_formats_parity(void)
+{
+	const uint32_t k = 256U;
+	static float w_f32[256] __aligned(64);
+	static float deq_f32[256] __aligned(64);
+	static float x_f32[256] __aligned(64);
+	static int8_t xq[256] __aligned(64);
+	static float xs[8] __aligned(64);
+	static float xsum[8] __aligned(64);
+	static uint8_t qrow[512] __aligned(64);
+	uint32_t rng = 0xcafebabeU;
+
+	for (uint32_t i = 0U; i < k; ++i) {
+		w_f32[i] = rand_sym(&rng, 2.5f);
+		x_f32[i] = rand_sym(&rng, 1.8f);
+	}
+	/* Include FP16 subnormals and exact zero in the F16 weight vector test below. */
+	zllm_cpu_quantize_q8_32(x_f32, xq, xs, xsum, k);
+
+	static const enum zllm_wtype formats[] = {
+		ZLLM_WTYPE_Q8_0,
+		ZLLM_WTYPE_ASMBIN_Q8_V2,
+		ZLLM_WTYPE_ASMBIN_Q8_V1,
+		ZLLM_WTYPE_Q4_0,
+		ZLLM_WTYPE_ASMBIN_Q4_V4,
+		ZLLM_WTYPE_Q4_K,
+		ZLLM_WTYPE_V4_Q4K,
+		ZLLM_WTYPE_Q6_K,
+		ZLLM_WTYPE_TQ2_0,
+		ZLLM_WTYPE_Q1_0,
+		ZLLM_WTYPE_F16,
+		ZLLM_WTYPE_BF16,
+	};
+
+	for (size_t fi = 0U; fi < ARRAY_SIZE(formats); ++fi) {
+		enum zllm_wtype wt = formats[fi];
+
+		memset(qrow, 0, sizeof(qrow));
+		switch (wt) {
+		case ZLLM_WTYPE_Q8_0:
+			zllm_quantize_row_q8_0(w_f32, qrow, k);
+			break;
+		case ZLLM_WTYPE_ASMBIN_Q8_V2:
+			zllm_quantize_row_asmbin_q8_v2(w_f32, qrow, k);
+			break;
+		case ZLLM_WTYPE_ASMBIN_Q8_V1:
+			zllm_quantize_row_asmbin_q8_v1(w_f32, qrow, k);
+			break;
+		case ZLLM_WTYPE_Q4_0:
+			zllm_quantize_row_q4_0(w_f32, qrow, k);
+			break;
+		case ZLLM_WTYPE_ASMBIN_Q4_V4:
+			zllm_quantize_row_asmbin_q4_v4(w_f32, qrow, k);
+			break;
+		case ZLLM_WTYPE_Q4_K:
+			zllm_quantize_row_q4_k(w_f32, qrow, k);
+			break;
+		case ZLLM_WTYPE_V4_Q4K:
+			zllm_quantize_row_v4_q4k(w_f32, qrow, k);
+			break;
+		case ZLLM_WTYPE_Q6_K:
+			zllm_quantize_row_q6_k(w_f32, qrow, k);
+			break;
+		case ZLLM_WTYPE_TQ2_0:
+			zllm_quantize_row_tq2_0(w_f32, qrow, k);
+			break;
+		case ZLLM_WTYPE_Q1_0: {
+			/* Construct explicit cross-byte and single-bit patterns across two 128-elem blocks. */
+			uint16_t d0 = f32_to_f16_bits(0.75f);
+			uint16_t d1 = f32_to_f16_bits(1.25f);
+
+			memcpy(qrow, &d0, 2U);
+			for (uint32_t b = 0U; b < 16U; ++b) {
+				qrow[2U + b] = (uint8_t)((b == 0U) ? 0x01U : (0xa5U ^ (b * 17U)));
+			}
+			memcpy(qrow + 18U, &d1, 2U);
+			for (uint32_t b = 0U; b < 16U; ++b) {
+				qrow[20U + b] = (uint8_t)((b == 15U) ? 0x80U : (0x5aU ^ (b * 29U)));
+			}
+			break;
+		}
+		case ZLLM_WTYPE_F16: {
+			uint16_t *h = (uint16_t *)qrow;
+
+			for (uint32_t i = 0U; i < k; ++i) {
+				h[i] = f32_to_f16_bits(w_f32[i]);
+			}
+			/* Inject subnormals (+min, -max subnormal) and -0.0. */
+			h[0] = 0x0001U;
+			h[1] = 0x83ffU;
+			h[2] = 0x8000U;
+			break;
+		}
+		case ZLLM_WTYPE_BF16: {
+			uint16_t *b = (uint16_t *)qrow;
+
+			for (uint32_t i = 0U; i < k; ++i) {
+				b[i] = zllm_f32_to_bf16(w_f32[i]);
+			}
+			break;
+		}
+		default:
+			return -EINVAL;
+		}
+
+		if (zllm_dequant_row_f32(wt, qrow, deq_f32, k) != 0) {
+			return -EIO;
+		}
+
+		double ref_f32 = 0.0;
+		double ref_q8 = 0.0;
+
+		for (uint32_t i = 0U; i < k; ++i) {
+			ref_f32 += (double)deq_f32[i] * (double)x_f32[i];
+			ref_q8 += (double)deq_f32[i] * (double)((float)xq[i] * xs[i / 32U]);
+		}
+
+		float got = 0.0f;
+		double ref = ref_q8;
+		double tol = 2e-2;
+
+		switch (wt) {
+		case ZLLM_WTYPE_Q8_0:
+			got = zllm_cpu_dot_q8_0_q8(qrow, xq, xs, k);
+			break;
+		case ZLLM_WTYPE_ASMBIN_Q8_V2:
+			got = zllm_cpu_dot_asmbin_q8_v2_q8(qrow, xq, xs, k);
+			break;
+		case ZLLM_WTYPE_ASMBIN_Q8_V1:
+			got = zllm_cpu_dot_asmbin_q8_v1_q8(qrow, xq, xs, k);
+			break;
+		case ZLLM_WTYPE_Q4_0:
+			got = zllm_cpu_dot_q4_0_q8(qrow, xq, xs, k);
+			break;
+		case ZLLM_WTYPE_ASMBIN_Q4_V4:
+			got = zllm_cpu_dot_asmbin_q4_v4_q8(qrow, xq, xs, k);
+			break;
+		case ZLLM_WTYPE_Q4_K:
+			got = zllm_cpu_dot_q4_k_q8(qrow, xq, xs, xsum, k);
+			tol = 2e-1;
+			break;
+		case ZLLM_WTYPE_V4_Q4K:
+			got = zllm_cpu_dot_v4_q4k_q8(qrow, xq, xs, xsum, k);
+			tol = 2e-1;
+			break;
+		case ZLLM_WTYPE_Q6_K:
+			got = zllm_cpu_dot_q6_k_q8(qrow, xq, xs, k);
+			break;
+		case ZLLM_WTYPE_TQ2_0:
+			got = zllm_cpu_dot_tq2_0_q8(qrow, xq, xs, k);
+			break;
+		case ZLLM_WTYPE_Q1_0:
+			got = zllm_cpu_dot_q1_0_f32(qrow, x_f32, k);
+			ref = ref_f32;
+			tol = 1e-3;
+			break;
+		case ZLLM_WTYPE_F16:
+			got = zllm_cpu_dot_f16_f32(qrow, x_f32, k);
+			ref = ref_f32;
+			tol = 1e-3;
+			break;
+		case ZLLM_WTYPE_BF16:
+			got = zllm_cpu_dot_bf16_f32(qrow, x_f32, k);
+			ref = ref_f32;
+			tol = 1e-3;
+			break;
+		default:
+			break;
+		}
+
+		if (fabs((double)got - ref) > tol) {
+			printf("[zllm-test] quant dot parity fail wt=%s got=%.6f ref=%.6f tol=%.6f\n",
+			       zllm_wtype_name(wt), (double)got, ref, tol);
+			return -EIO;
+		}
+	}
+	return 0;
+}
+
+static int test_vector_math_and_deltanet(void)
+{
+	static const uint32_t lens[] = { 1U, 7U, 13U, 31U, 37U, 65U, 131U };
+	uint32_t rng = 0xfeedfaceU;
+
+	for (size_t li = 0U; li < ARRAY_SIZE(lens); ++li) {
+		uint32_t n = lens[li];
+		double ref_dot = 0.0;
+		double ref_ss = 0.0;
+
+		for (uint32_t i = 0U; i < n; ++i) {
+			st_x[i] = rand_sym(&rng, 2.0f);
+			st_w[i] = rand_sym(&rng, 2.0f);
+			ref_dot += (double)st_x[i] * (double)st_w[i];
+			ref_ss += (double)st_x[i] * (double)st_x[i];
+		}
+
+		if (fabs((double)zllm_cpu_dot_f32(st_x, st_w, n) - ref_dot) > 1e-3 ||
+		    fabs(zllm_cpu_sum_sq_f32(st_x, n) - ref_ss) > 1e-4) {
+			printf("[zllm-test] dot/sum_sq tail mismatch n=%u\n", n);
+			return -EIO;
+		}
+
+		/* In-place rmsnorm_scale with add_one=true. */
+		memcpy(st_out, st_x, n * sizeof(float));
+		zllm_cpu_rmsnorm_scale_f32(st_out, st_out, st_w, 0.75f, true, n);
+		for (uint32_t i = 0U; i < n; ++i) {
+			float ref = st_x[i] * 0.75f * (1.0f + st_w[i]);
+
+			if (fabsf(st_out[i] - ref) > 1e-4f) {
+				return -EIO;
+			}
+		}
+
+		/* Softmax sum == 1 and monotone ordering. */
+		memcpy(st_out, st_x, n * sizeof(float));
+		zllm_cpu_softmax_inplace(st_out, n);
+		double sm_sum = 0.0;
+
+		for (uint32_t i = 0U; i < n; ++i) {
+			if (!(st_out[i] > 0.0f) || st_out[i] > 1.0f + 1e-5f) {
+				return -EIO;
+			}
+			sm_sum += (double)st_out[i];
+		}
+		if (fabs(sm_sum - 1.0) > 1e-4) {
+			return -EIO;
+		}
+
+		/* SiLU*up and ReLU^2*up. */
+		zllm_cpu_silu_mul_to(st_out, st_x, st_w, n);
+		for (uint32_t i = 0U; i < n; ++i) {
+			float g = st_x[i];
+			float ref = (g / (1.0f + expf(-g))) * st_w[i];
+
+			if (fabsf(st_out[i] - ref) > 1e-4f) {
+				return -EIO;
+			}
+		}
+
+		zllm_cpu_relu2_glu_to(st_out, st_x, st_w, n);
+		for (uint32_t i = 0U; i < n; ++i) {
+			float g = st_x[i] > 0.0f ? st_x[i] : 0.0f;
+			float ref = (g * g) * st_w[i];
+
+			if (fabsf(st_out[i] - ref) > 1e-4f) {
+				return -EIO;
+			}
+		}
+	}
+
+	/* Tie-breaking and UINT32_MAX seed for zllm_cpu_max_logit_range. */
+	float tie_logits[19];
+
+	for (uint32_t i = 0U; i < 19U; ++i) {
+		tie_logits[i] = -3.0f;
+	}
+	tie_logits[5] = 4.25f;
+	tie_logits[12] = 4.25f;
+	tie_logits[18] = 4.25f;
+	if (zllm_cpu_max_logit_range(tie_logits, 0U, 19U, UINT32_MAX) != 5U ||
+	    zllm_cpu_max_logit_range(tie_logits, 6U, 19U, UINT32_MAX) != 12U) {
+		printf("[zllm-test] max_logit_range tie-break failed\n");
+		return -EIO;
+	}
+
+	/* Gated DeltaNet two-pass parity on odd dimensions (k=17, v=37). */
+	static float s_got[17U * 37U] __aligned(64);
+	static float s_ref[17U * 37U] __aligned(64);
+	static float k_vec[17] __aligned(64);
+	static float q_vec[17] __aligned(64);
+	static float delta_vec[37] __aligned(64);
+	static float kv_got[37] __aligned(64);
+	static float kv_ref[37] __aligned(64);
+	static float o_got[37] __aligned(64);
+	static float o_ref[37] __aligned(64);
+	const float decay = 0.85f;
+
+	for (uint32_t i = 0U; i < 17U * 37U; ++i) {
+		s_got[i] = rand_sym(&rng, 1.0f);
+		s_ref[i] = s_got[i];
+	}
+	for (uint32_t i = 0U; i < 17U; ++i) {
+		k_vec[i] = rand_sym(&rng, 1.0f);
+		q_vec[i] = rand_sym(&rng, 1.0f);
+	}
+	for (uint32_t i = 0U; i < 37U; ++i) {
+		delta_vec[i] = rand_sym(&rng, 1.0f);
+	}
+
+	zllm_cpu_deltanet_pass1(s_got, k_vec, decay, kv_got, 17U, 37U);
+	memset(kv_ref, 0, sizeof(kv_ref));
+	for (uint32_t ki = 0U; ki < 17U; ++ki) {
+		for (uint32_t vi = 0U; vi < 37U; ++vi) {
+			s_ref[ki * 37U + vi] *= decay;
+			kv_ref[vi] += k_vec[ki] * s_ref[ki * 37U + vi];
+		}
+	}
+	for (uint32_t vi = 0U; vi < 37U; ++vi) {
+		if (fabsf(kv_got[vi] - kv_ref[vi]) > 1e-4f) {
+			return -EIO;
+		}
+	}
+
+	zllm_cpu_deltanet_pass2(s_got, k_vec, delta_vec, q_vec, o_got, 17U, 37U);
+	memset(o_ref, 0, sizeof(o_ref));
+	for (uint32_t ki = 0U; ki < 17U; ++ki) {
+		for (uint32_t vi = 0U; vi < 37U; ++vi) {
+			s_ref[ki * 37U + vi] += k_vec[ki] * delta_vec[vi];
+			o_ref[vi] += q_vec[ki] * s_ref[ki * 37U + vi];
+		}
+	}
+	for (uint32_t vi = 0U; vi < 37U; ++vi) {
+		if (fabsf(o_got[vi] - o_ref[vi]) > 1e-4f) {
+			return -EIO;
+		}
+	}
+
+	/* SGEMM NN / NT / TN parity on non-multiple sizes (M=5, N=19, K=23). */
+	static float A_nn[5U * 23U], B_nn[23U * 19U], C_got[5U * 19U], C_ref[5U * 19U];
+	static float B_nt[19U * 23U], A_tn[23U * 5U];
+
+	for (uint32_t i = 0U; i < 5U * 23U; ++i) {
+		A_nn[i] = rand_sym(&rng, 1.0f);
+		A_tn[i] = A_nn[i];
+	}
+	for (uint32_t i = 0U; i < 23U * 19U; ++i) {
+		B_nn[i] = rand_sym(&rng, 1.0f);
+		B_nt[i] = B_nn[i];
+	}
+	zllm_cpu_sgemm_rows_nn(A_nn, B_nn, C_got, 0U, 5U, 19U, 23U, false);
+	for (uint32_t m = 0U; m < 5U; ++m) {
+		for (uint32_t n = 0U; n < 19U; ++n) {
+			double acc = 0.0;
+
+			for (uint32_t kk = 0U; kk < 23U; ++kk) {
+				acc += (double)A_nn[m * 23U + kk] * (double)B_nn[kk * 19U + n];
+			}
+			C_ref[m * 19U + n] = (float)acc;
+			if (fabsf(C_got[m * 19U + n] - C_ref[m * 19U + n]) > 1e-3f) {
+				return -EIO;
+			}
+		}
+	}
+
+	zllm_cpu_sgemm_rows_nt(A_nn, B_nt, C_got, 0U, 5U, 19U, 23U, false);
+	for (uint32_t m = 0U; m < 5U; ++m) {
+		for (uint32_t n = 0U; n < 19U; ++n) {
+			double acc = 0.0;
+
+			for (uint32_t kk = 0U; kk < 23U; ++kk) {
+				acc += (double)A_nn[m * 23U + kk] * (double)B_nt[n * 23U + kk];
+			}
+			if (fabsf(C_got[m * 19U + n] - (float)acc) > 1e-3f) {
+				return -EIO;
+			}
+		}
+	}
+
+	zllm_cpu_sgemm_rows_tn(A_tn, B_nn, C_got, 0U, 5U, 5U, 19U, 23U, false);
+	for (uint32_t m = 0U; m < 5U; ++m) {
+		for (uint32_t n = 0U; n < 19U; ++n) {
+			double acc = 0.0;
+
+			for (uint32_t kk = 0U; kk < 23U; ++kk) {
+				acc += (double)A_tn[kk * 5U + m] * (double)B_nn[kk * 19U + n];
+			}
+			if (fabsf(C_got[m * 19U + n] - (float)acc) > 1e-3f) {
+				return -EIO;
+			}
+		}
+	}
+	return 0;
+}
+
 ZTEST_SUITE(zllm_cpu_operators, NULL, NULL, NULL, NULL, NULL);
 
 ZTEST(zllm_cpu_operators, test_cpu_rmsnorm)
@@ -1533,4 +2050,49 @@ ZTEST(zllm_cpu_operators, test_cpu_sampling)
 ZTEST(zllm_cpu_operators, test_cpu_mini_transformer_bpe)
 {
 	zassert_equal(test_mini_transformer_and_tokenizer(), 0);
+}
+
+ZTEST(zllm_cpu_operators, test_cpu_quant_rounding_and_packed_q8)
+{
+	zassert_equal(test_quant_rounding_and_packed_q8(), 0);
+}
+
+ZTEST(zllm_cpu_operators, test_cpu_quant_formats_parity)
+{
+	zassert_equal(test_quant_formats_parity(), 0);
+}
+
+ZTEST(zllm_cpu_operators, test_cpu_vector_math_and_deltanet)
+{
+	zassert_equal(test_vector_math_and_deltanet(), 0);
+}
+
+ZTEST(zllm_cpu_operators, test_cpu_backend_info)
+{
+	const char *name = zllm_cpu_backend_name();
+
+	zassert_not_null(name, "CPU backend name must not be NULL");
+#ifdef CONFIG_RISCV
+	static const float probe_a[8] = { 1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f };
+	static const float probe_b[8] = { 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f };
+	float probe_dot = zllm_cpu_dot_f32(probe_a, probe_b, 8U);
+
+	zassert_true(fabsf(probe_dot - 36.0f) < 1e-4f, "RVV probe dot failed");
+	uint32_t vlen = zllm_riscv_rvv_vlen_bits();
+	uint64_t dispatches = zllm_riscv_rvv_dispatch_count();
+
+	printf("[zllm-test] riscv backend='%s' vlen=%u dispatches=%llu\n",
+	       name, vlen, (unsigned long long)dispatches);
+	if (zllm_riscv_rvv_available()) {
+		zassert_true(vlen >= 128U, "RVV active but VLEN < 128");
+		zassert_true(dispatches > 0ULL, "RVV active but dispatch count is 0");
+		zassert_not_null(strstr(name, "RVV-"),
+				 "Backend name should report RVV-<vlen>");
+	} else {
+		zassert_equal(vlen, 0U, "Scalar fallback must report VLEN 0");
+		zassert_equal(dispatches, 0ULL, "Scalar fallback must have 0 RVV dispatches");
+		zassert_not_null(strstr(name, "RV64GC"),
+				 "Scalar fallback should report RV64GC");
+	}
+#endif
 }

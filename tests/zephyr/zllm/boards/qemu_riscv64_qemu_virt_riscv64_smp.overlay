@@ -1,0 +1,13 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+
+/ {
+	cpus {
+		riscv,isa-base = "rv64i";
+		riscv,isa-extensions = "i", "m", "a", "f", "d", "c", "v",
+				       "zicsr", "zifencei", "zicntr",
+				       "zba", "zbb", "zbs", "zfhmin", "zfa",
+				       "zicbop", "zicbom", "zicboz", "zicond",
+				       "zihintpause", "zihintntl", "zawrs",
+				       "zvfhmin", "zvbb", "zvkb", "zvkt", "zkt";
+	};
+};
